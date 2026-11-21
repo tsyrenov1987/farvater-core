@@ -92,6 +92,20 @@ type BreakerConfig struct {
 	StormRails   int                // distinct tripped rails in the window that raise storm mode
 	StormExplore float64            // exploration share cap while a storm lasts
 	StormFanout  bool               // dial a third, diverse rail while a storm lasts
+
+	// A burst: resets on BurstRails distinct rails inside BurstMs. Measured on
+	// the fleet (fvlog 19–21.11, audit P-04), 40 % of path failures came so,
+	// three and more rails of one person within five seconds, and only 2 % of
+	// them beside a network change: one cause behind them all (the radio, the
+	// carrier's NAT), not a block on each rail. Each burst rail is avoided
+	// BurstCooldownMs, not the reset's 90 s, so the person's best path leads
+	// again in seconds. A rail gets this once per BurstRepeatMs: a reset on it
+	// after that is taken as its own and keeps the full cooldown, so a block
+	// that resets everything over and over still holds the rails off.
+	BurstMs         int64
+	BurstRails      int
+	BurstCooldownMs int64
+	BurstRepeatMs   int64
 }
 
 // DefaultBreakerConfig returns the design defaults.
@@ -109,12 +123,18 @@ func DefaultBreakerConfig() BreakerConfig {
 		StormRails:   2,
 		StormExplore: 0.6,
 		StormFanout:  true,
+
+		BurstMs:         5_000,
+		BurstRails:      3,
+		BurstCooldownMs: 10_000,
+		BurstRepeatMs:   120_000,
 	}
 }
 
 type tripEvent struct {
-	at  int64
-	sig BlockSig
+	at   int64
+	sig  BlockSig
+	path string // fleet trips only
 }
 
 type railBreaker struct {
@@ -122,6 +142,7 @@ type railBreaker struct {
 	trippedUntil int64
 	sig          BlockSig
 	soft         []tripEvent // soft signals still inside the window
+	burstAt      int64       // when a burst last shortened this rail's trip
 }
 
 // Breaker tracks block signatures per rail and across the fleet.
@@ -129,6 +150,7 @@ type Breaker struct {
 	cfg   BreakerConfig
 	rails map[string]*railBreaker
 	trips []tripEvent // fleet-wide trips, for storm detection
+	burst []string    // rails the last NoteSig shortened as a burst (TakeBurst)
 }
 
 // NewBreaker builds a breaker.
@@ -181,7 +203,7 @@ func (b *Breaker) NoteSig(path string, sig BlockSig, now int64) (bool, BlockSig)
 				kept = append(kept, e)
 			}
 		}
-		rb.soft = append(kept, tripEvent{now, sig})
+		rb.soft = append(kept, tripEvent{at: now, sig: sig})
 		if len(rb.soft) >= b.cfg.SoftTrips {
 			trip = true
 		}
@@ -196,9 +218,54 @@ func (b *Breaker) NoteSig(path string, sig BlockSig, now int64) (bool, BlockSig)
 	rb.trippedAt, rb.trippedUntil = now, now+cd
 	rb.sig = sig
 	rb.soft = rb.soft[:0]
-	b.trips = append(b.trips, tripEvent{now, sig})
+	b.trips = append(b.trips, tripEvent{at: now, sig: sig, path: path})
 	b.pruneTrips(now)
+	b.noteBurst(now)
 	return true, sig
+}
+
+// noteBurst shortens the trips of a burst (see BurstMs): when resets on
+// BurstRails distinct rails fall inside BurstMs, each of them still held on
+// its first reset since BurstRepeatMs is avoided BurstCooldownMs from its own
+// trip. It never lengthens a trip and never removes a rail.
+func (b *Breaker) noteBurst(now int64) {
+	b.burst = b.burst[:0]
+	if b.cfg.BurstRails < 2 || b.cfg.BurstMs <= 0 || b.cfg.BurstCooldownMs <= 0 {
+		return
+	}
+	cut := now - b.cfg.BurstMs
+	var in []string
+	seen := map[string]bool{}
+	for _, e := range b.trips {
+		if e.at >= cut && e.sig == SigReset && !seen[e.path] {
+			seen[e.path] = true
+			in = append(in, e.path)
+		}
+	}
+	if len(in) < b.cfg.BurstRails {
+		return
+	}
+	for _, p := range in {
+		rb := b.rails[p]
+		if rb == nil || rb.sig != SigReset || now >= rb.trippedUntil {
+			continue
+		}
+		if rb.burstAt > 0 && rb.trippedAt-rb.burstAt < b.cfg.BurstRepeatMs {
+			continue // its second reset in a row: its own, the full cooldown stands
+		}
+		if until := rb.trippedAt + b.cfg.BurstCooldownMs; until < rb.trippedUntil {
+			rb.trippedUntil = until
+			rb.burstAt = rb.trippedAt
+			b.burst = append(b.burst, p)
+		}
+	}
+}
+
+// TakeBurst returns the rails the last trip shortened as a burst, once.
+func (b *Breaker) TakeBurst() []string {
+	out := b.burst
+	b.burst = nil
+	return out
 }
 
 // Forgive takes back every trip and soft signal from since on: what the

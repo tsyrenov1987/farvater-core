@@ -961,6 +961,19 @@ func (b *Brain) count(r Receipt, now int64) {
 	}
 	if tripped, sig := b.Breaker.Note(r, now); tripped {
 		b.tripped(r.Path, sig, now)
+		b.burstBack(now)
+	}
+}
+
+// burstBack lets the rails of a reset burst (Breaker.noteBurst) lead again as
+// soon as their short cooldown ends: the dethroned leader among them is not
+// held off DemoteHoldMs for what one shared cause did to every rail.
+func (b *Brain) burstBack(now int64) {
+	for _, p := range b.Breaker.TakeBurst() {
+		if at, ok := b.demoted[p]; ok && now-at <= b.Breaker.cfg.BurstMs {
+			delete(b.demoted, p)
+		}
+		b.J.Add(now, "trip_burst", "breaker: resets on several rails at once, one cause: short cooldown", p)
 	}
 }
 
