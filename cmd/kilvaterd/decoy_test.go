@@ -93,3 +93,33 @@ func TestDecoyHeadNoBody(t *testing.T) {
 		t.Errorf("HEAD returned a body of %d bytes", len(body))
 	}
 }
+
+// A CDN in front (Yandex, "same as origin") caches only what says
+// "public, max-age"; with its default lifetime at 0 nothing else is kept. Static
+// assets of the decoy site carry it, as an nginx with an expires block for them
+// would; pages, errors and anything else, the tunnel's paths among them, do not.
+func TestDecoyStaticAssetsCacheable(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"index.html", "favicon.svg", "a.png", "x.ts"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := newNginxDecoy(http.FileServer(http.Dir(dir)))
+	for _, tc := range []struct {
+		method, path, want string
+	}{
+		{"GET", "/favicon.svg", decoyAssetCache},
+		{"HEAD", "/a.png", decoyAssetCache},
+		{"GET", "/missing.png", ""},  // a miss
+		{"GET", "/", ""},             // a page
+		{"GET", "/index.html", ""},   // a redirect to the page, not an asset
+		{"GET", "/x.ts", ""},         // the split tunnel's suffix
+		{"POST", "/favicon.svg", ""}, // 405
+	} {
+		resp := do(t, h, tc.method, tc.path)
+		if got := resp.Header.Get("Cache-Control"); got != tc.want {
+			t.Errorf("%s %s (%d): Cache-Control = %q, want %q", tc.method, tc.path, resp.StatusCode, got, tc.want)
+		}
+	}
+}

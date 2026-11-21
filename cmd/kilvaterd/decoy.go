@@ -3,7 +3,9 @@ package main
 import (
 	"io"
 	"net/http"
+	"path"
 	"strconv"
+	"strings"
 )
 
 // The HTTP-layer half of the server fingerprint, the counterpart of the TLS and
@@ -30,6 +32,19 @@ const (
 	nginx405Body = "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
 )
 
+// decoyAssetCache is the Cache-Control on the decoy site's static assets, as an
+// nginx with an expires block for them sends. A CDN in front set to cache "same
+// as origin" keeps only responses saying "public, max-age", so the site's
+// images get served from its edges like any site's, while pages and the
+// tunnel's own requests (whose paths end in no such extension) still go to us.
+const decoyAssetCache = "public, max-age=86400"
+
+// decoyAssets are the extensions decoyAssetCache applies to.
+var decoyAssets = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".svg": true, ".ico": true,
+	".css": true, ".js": true, ".woff": true, ".woff2": true,
+}
+
 // newNginxDecoy wraps a static file handler so its HTTP responses look like a
 // stock nginx's.
 func newNginxDecoy(files http.Handler) http.Handler {
@@ -42,6 +57,9 @@ func (d *nginxDecoy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "nginx")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
+		if decoyAssets[strings.ToLower(path.Ext(r.URL.Path))] {
+			w.Header().Set("Cache-Control", decoyAssetCache)
+		}
 		// Serve the file, but rewrite the Go handler's own error responses
 		// (notably its text/plain 404) into nginx's HTML pages.
 		d.files.ServeHTTP(&nginxErrorWriter{ResponseWriter: w, head: r.Method == http.MethodHead}, r)
@@ -88,6 +106,7 @@ func (w *nginxErrorWriter) WriteHeader(code int) {
 		}
 		h := w.Header()
 		h.Del("X-Content-Type-Options")
+		h.Del("Cache-Control") // nginx's expires skips error responses
 		h.Set("Content-Type", "text/html")
 		h.Set("Content-Length", strconv.Itoa(len(body)))
 		w.ResponseWriter.WriteHeader(code)
