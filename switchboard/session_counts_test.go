@@ -71,3 +71,26 @@ func TestSessionCountsLeaveSleepOut(t *testing.T) {
 		t.Fatalf("blocked %d slept %d drops.sleep %d, want 1, 1 and 1", st.Blocked, st.Slept, st.Drops.Sleep)
 	}
 }
+
+// Flows on a network without the internet are not blocked flows for the
+// session: the brain leaves them out (drop_netdown), and so does the count
+// the journal's half-hour windows are made of.
+func TestSessionCountsLeaveNetDownOut(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Ctx = "wifi"
+	s, err := New(cfg, threeDead(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.probe = func(context.Context, []string) bool { return false }
+	for _, p := range []string{"a", "b", "c", "a", "b", "c"} {
+		s.observe(wireFailed(p))
+	}
+	st := s.Status()
+	if st.Drops.NetDown == 0 {
+		t.Fatalf("drops.netdown 0: the test network never went down")
+	}
+	if st.Blocked+int64(st.Drops.NetDown) != 6 {
+		t.Fatalf("blocked %d drops.netdown %d, want them to make 6", st.Blocked, st.Drops.NetDown)
+	}
+}
