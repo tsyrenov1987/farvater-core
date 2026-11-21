@@ -154,6 +154,9 @@ func FetchVia(u string, dial func(ctx context.Context, network, addr string) (ne
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
+		if w := refusalWord(resp.Body); w != "" {
+			return nil, nil, fmt.Errorf("catalogue: HTTP %d: %s", resp.StatusCode, w)
+		}
 		return nil, nil, fmt.Errorf("catalogue: HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -161,6 +164,26 @@ func FetchVia(u string, dial func(ctx context.Context, network, addr string) (ne
 		return nil, nil, err
 	}
 	return body, ProviderFrom(resp.Header), nil
+}
+
+// refusalWord is the one word a refusal's body is, when it is only that:
+// Orden's server answers a code it will not serve with "expired", "revoked",
+// "monthly_limit" or "daily_limit" (fvlog 14–21.11: the apps, seeing only
+// "HTTP 403", took the saved catalogue, whose servers refuse the same key, and
+// retried it all week). A firewall's or another provider's page is not one
+// word, so the error stays "HTTP 403" for it and the apps keep the saved copy.
+func refusalWord(body io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(body, 33))
+	w := strings.TrimSpace(string(b))
+	if len(w) < 3 || len(w) > 24 {
+		return ""
+	}
+	for _, c := range w {
+		if (c < 'a' || c > 'z') && c != '_' {
+			return ""
+		}
+	}
+	return w
 }
 
 // ErrNoPaths says the body parsed but held no path a client can use. A

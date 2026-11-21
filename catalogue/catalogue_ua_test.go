@@ -44,3 +44,26 @@ func TestFetchSendsDeviceHeaders(t *testing.T) {
 		t.Fatalf("headers %v", got)
 	}
 }
+
+// A refusal that is one word carries it in the error, so the apps can tell
+// Orden's "expired" from a firewall's 403; any other body leaves the status alone.
+func TestFetchRefusalCarriesItsWord(t *testing.T) {
+	for body, want := range map[string]string{
+		"expired":                             "catalogue: HTTP 403: expired",
+		"daily_limit\n":                       "catalogue: HTTP 403: daily_limit",
+		"<html><body>Forbidden</body></html>": "catalogue: HTTP 403",
+		"Forbidden":                           "catalogue: HTTP 403",
+		"":                                    "catalogue: HTTP 403",
+		"error code: 1020":                    "catalogue: HTTP 403",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(403)
+			w.Write([]byte(body))
+		}))
+		_, err := Fetch(srv.URL)
+		srv.Close()
+		if err == nil || err.Error() != want {
+			t.Errorf("body %q: %v, want %q", body, err, want)
+		}
+	}
+}
