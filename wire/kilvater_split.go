@@ -48,6 +48,11 @@ const (
 	splitInFlight = 12
 	// What Write holds before it blocks, waiting for pieces to go up.
 	splitUpBuffer = 1 << 20
+	// While a piece is on its way up, a short one after it waits this long at
+	// most for more to gather (or for the buffer to fill a piece, or for the
+	// way to clear). A burst of small writes then goes as one request and not
+	// one each; a write on a quiet stream still goes at once.
+	splitGather = 40 * time.Millisecond
 	// A piece that gets no answer in this long breaks the stream.
 	splitPieceTimeout = 30 * time.Second
 	// The wait before a piece the server never took goes again (h2Unsent).
@@ -123,6 +128,7 @@ type splitConn struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
 	buf    []byte // sealed, not yet sent
+	flying int    // pieces sent and not yet answered
 	fin    bool   // the uplink is to end after buf
 	closed bool
 	err    error
@@ -202,8 +208,9 @@ func (c *splitConn) fail(err error) {
 }
 
 // sendLoop cuts the buffer into pieces and sends them, up to splitInFlight at
-// once. A piece goes as soon as there is anything to send; while the slots
-// are full, more gathers, so pieces grow with the rate.
+// once. On a quiet stream a piece goes as soon as there is anything to send;
+// while another is on its way, a short one gathers for up to splitGather, and
+// while the slots are full more gathers still, so pieces grow with the rate.
 func (c *splitConn) sendLoop() {
 	max := splitGetPiece
 	if c.post {
@@ -225,6 +232,13 @@ func (c *splitConn) sendLoop() {
 		for len(c.buf) == 0 && !c.fin && c.err == nil {
 			c.cond.Wait()
 		}
+		if c.flying > 0 && len(c.buf) < max && !c.fin && c.err == nil {
+			wake := time.AfterFunc(splitGather, c.cond.Broadcast)
+			for till := time.Now().Add(splitGather); c.flying > 0 && len(c.buf) < max && !c.fin && c.err == nil && time.Now().Before(till); {
+				c.cond.Wait()
+			}
+			wake.Stop()
+		}
 		if c.err != nil {
 			c.mu.Unlock()
 			return
@@ -233,13 +247,19 @@ func (c *splitConn) sendLoop() {
 		piece := bytes.Clone(c.buf[:n])
 		c.buf = c.buf[n:]
 		last := c.fin && len(c.buf) == 0
+		c.flying++
 		c.cond.Broadcast()
 		c.mu.Unlock()
 		wg.Add(1)
 		go func(seq uint64) {
 			defer wg.Done()
 			defer func() { <-slots }()
-			if err := c.send(seq, piece, last); err != nil {
+			err := c.send(seq, piece, last)
+			c.mu.Lock()
+			c.flying--
+			c.cond.Broadcast()
+			c.mu.Unlock()
+			if err != nil {
 				c.fail(err)
 			}
 		}(seq)
