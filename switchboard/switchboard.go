@@ -215,6 +215,10 @@ type Switchboard struct {
 // the config New is given.
 var labTune func(*Config)
 
+// labForeign, when set (only by the chaos lab's build), answers the zone
+// check's foreign sites in place of dialling them.
+var labForeign func(hosts []string) int
+
 // New builds wires for every supported path of the catalogue and a brain over them.
 func New(cfg Config, cat *catalogue.Catalogue) (*Switchboard, error) {
 	if labTune != nil {
@@ -224,6 +228,9 @@ func New(cfg Config, cat *catalogue.Catalogue) (*Switchboard, error) {
 		cfg.ControlProbes = cat.ControlProbes
 	}
 	s := &Switchboard{cfg: cfg, cat: cat, wires: map[string]wire.Wire{}, infos: map[string]brain.PathInfo{}, carried: map[string]*carried{}, started: time.Now(), savedAt: nowMs(), probe: probeWhite, count: probeCount, udpBack: map[string]int64{}, wantTill: map[string]int64{}, ruFailed: map[string]int64{}, letGone: make(chan struct{})}
+	if f := labForeign; f != nil {
+		s.count = func(_ context.Context, hosts []string) int { return f(hosts) }
+	}
 	s.newEpoch()
 	var infos []brain.PathInfo
 	hosts := make([]string, 0, len(cat.Paths))

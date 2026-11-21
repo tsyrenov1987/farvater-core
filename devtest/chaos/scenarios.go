@@ -260,10 +260,12 @@ var scenarios = []scenario{
 		white: map[int]bool{5: true}, ctx: "cell", run: func(r *runner) {
 			r.load("до списков", 20, 3, page, 15*sec)
 			r.fault(Blackhole, 0, 1, 2, 3, 4)
+			zoneOn.Store(true)
 			ph := r.load("белые списки", 60, 3, page, 15*sec)
 			r.check(r.leaderIn(5), "ведущий — вход через разрешённый адрес: %s", r.leaderName())
 			r.check(share(ph.Served, ph.Requests) >= 0.9, "доставлено %d/%d", ph.Served, ph.Requests)
 			r.all(OK)
+			zoneOn.Store(false)
 			after := r.load("списки сняли", 40, 3, page, 15*sec)
 			r.check(share(after.Served, after.Requests) >= 0.97, "после снятия доставлено %d/%d", after.Served, after.Requests)
 		}},
@@ -332,6 +334,7 @@ var scenarios = []scenario{
 		white: map[int]bool{5: true}, ctx: "cell", run: func(r *runner) {
 			r.load("до списков", 20, 3, page, 15*sec)
 			r.all(Blackhole)
+			zoneOn.Store(true)
 			r.loadFor("всё глухо", 20*sec, 2, page, 8*sec, nil)
 			on := r.count("restricted_on")
 			r.check(on >= 1, "ядро поняло, что сеть жива, а пути заглушены (restricted_on %d)", on)
@@ -532,6 +535,16 @@ func Run(name string) string {
 	}
 	mobile.SetMemoryFile("")
 	switchboard.SetLabTune(labTune)
+	// The zone check's foreign sites answer as the lab's network does: all of
+	// them on the open internet, none in a whitelist zone (zoneOn), whatever
+	// the machine running the lab can reach.
+	zoneOn.Store(sc.ctx == "cell" && len(sc.dead) > 0 && sc.white != nil)
+	switchboard.SetLabForeign(func(hosts []string) int {
+		if zoneOn.Load() {
+			return 0
+		}
+		return len(hosts)
+	})
 	for _, i := range sc.dead {
 		l.paths[i].set(Blackhole)
 	}
@@ -558,6 +571,9 @@ func Run(name string) string {
 
 // probeBytes counts what the origin was asked for by sweeps' probes.
 var probeBytes atomic.Int64
+
+// zoneOn: the lab's network is a whitelist zone now (see SetLabForeign).
+var zoneOn atomic.Bool
 
 // labTune sets the core up for the lab: its probe is the lab's origin, and
 // CHAOS_SWEEP picks the sweep settings compared: off, doubt (the core's
