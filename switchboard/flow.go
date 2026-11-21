@@ -507,7 +507,12 @@ func (f *flow) run(ctx context.Context, sess wire.Session, a *attempt, prelude [
 			if f.pin == "" && sleptMs(a.start) < brain.SleepGraceMs && a.m.askOnce(now) {
 				f.s.noteUnanswered(a.path, a.startMs)
 			}
-			if (sn.asked > 0 && now-sn.askedAt >= brain.AskMs || sn.cutQuiet >= brain.HeldMs || f.pin == "" && sn.heldBack()) && f.s.probeLost(a.path) >= a.startMs {
+			// A flow held back as a whole goes even when it began after
+			// the loss: a connect race or an explore put it on a path a
+			// sweep has already left, and shaping by volume would keep it
+			// there a minute all the same.
+			held := f.pin == "" && sn.heldBack()
+			if lost := f.s.probeLost(a.path); held && lost > 0 || (sn.asked > 0 && now-sn.askedAt >= brain.AskMs || sn.cutQuiet >= brain.HeldMs || held) && lost >= a.startMs {
 				a.condemned = true
 				cancel()
 				continue

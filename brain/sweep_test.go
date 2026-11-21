@@ -213,6 +213,36 @@ func TestSweepOfALeaderSuspectOnFlowsHeldBack(t *testing.T) {
 	if p := br.SweepDue(now); p != nil {
 		t.Fatalf("swept %v though the leader's own goodput is fresh and fast", p)
 	}
+
+	// A path measured fast is probed beside the leader, one measured slow is
+	// not (audit T-05): without the fast one, the sweep finds only the paths
+	// shaped like the leader and calls the network slow.
+	br = New(DefaultConfig(), "t", paths, 7)
+	now = warm(br, paths, 1000)
+	br.Pick(now, "x", DstTLS443)
+	lead = br.Leader()
+	var fast, poor string
+	for _, p := range paths {
+		switch {
+		case p.ID == lead:
+		case fast == "":
+			fast = p.ID
+		case poor == "":
+			poor = p.ID
+		}
+	}
+	for i := 0; i < 2; i++ {
+		br.NoteGoodput(fast, 8<<20, 100, now-100, now)
+		br.NoteGoodput(poor, BigBytes, BigBytes*1000/(16<<10), now-BigBytes*1000/(16<<10), now)
+	}
+	for i := 0; i < 2; i++ {
+		now += 3000
+		br.NoteSlow(lead, 20<<10, 2000, now-2500, now)
+	}
+	probed = br.SweepDue(now)
+	if !contains(probed, fast) || contains(probed, poor) || len(probed) != len(paths)-1 {
+		t.Fatalf("swept %v, want the leader %s and every path but %s (measured slow), %s (measured fast) among them", probed, lead, poor, fast)
+	}
 }
 
 // A doubt, or flows held back, on the network the device left say nothing of
@@ -338,6 +368,12 @@ func TestSweepOfALeaderThatLeavesRequestsUnanswered(t *testing.T) {
 	}
 	if at := br.ProbeLost(lead); at != now+1100 {
 		t.Fatalf("the leader that did not deliver its probe: ProbeLost %d, want %d", at, now+1100)
+	}
+	if at := br.ProbeLost(probed[2]); at != now+1100 {
+		t.Fatalf("another path whose probe was still out: ProbeLost %d, want %d", at, now+1100)
+	}
+	if at := br.ProbeLost(probed[1]); at != 0 {
+		t.Fatalf("the path that won the sweep: ProbeLost %d, want 0", at)
 	}
 	br.setLeader(lead, now+2000, "lead_test", "back")
 	if at := br.ProbeLost(lead); at != 0 {

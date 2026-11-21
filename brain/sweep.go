@@ -316,8 +316,16 @@ func (b *Brain) SweepDue(now int64) []string {
 			if p == b.leader {
 				continue
 			}
-			_, _, fresh := b.st[p].Goodput(now, b.cfg.GoodputFreshMs)
+			bps, _, fresh := b.st[p].Goodput(now, b.cfg.GoodputFreshMs)
 			_, n := b.st[p].Answer(now, b.cfg.GoodputFreshMs)
+			// A leader that holds flows back has no goodput of its own to
+			// weigh against a path measured fast: that path is the one to
+			// probe beside it, or the sweep finds only the slow ones and
+			// calls the network slow (audit T-05).
+			if held && fresh && bps >= b.cfg.SlowBps {
+				cands = append(cands, p)
+				continue
+			}
 			if (!(slow || held) || fresh) && (!lag || n >= lagSamples) {
 				measured++
 				continue
@@ -475,6 +483,14 @@ func (b *Brain) sweepVerdict(now int64) {
 		b.demoted[lead] = now
 		if probed && !ldone {
 			b.probeLost[lead] = now
+		}
+	}
+	// So has every other path whose probe was still out (or failed) when
+	// the best one's came back: a connect race or an explore can still put
+	// a flow on it after the sweep (audit T-05).
+	for p := range w.start {
+		if _, done := w.done[p]; !done && p != best && p != lead {
+			b.probeLost[p] = now
 		}
 	}
 	b.setLeader(best, now, "lead_sweep", why)
