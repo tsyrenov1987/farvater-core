@@ -499,11 +499,15 @@ func (f *flow) run(ctx context.Context, sess wire.Session, a *attempt, prelude [
 			// flow the path stopped inside a record HeldMs ago: the bytes the
 			// server wrote whole are not coming on a path that lost its probe,
 			// and the app otherwise waits for the stall watchdog (StallMs) and
-			// the breaker's trip after it.
+			// the breaker's trip after it. So is a flow the path holds back
+			// as a whole (heldBack): shaping by volume lets the bytes trickle,
+			// so it never stalls, and a download of a megabyte at 16 KB/s
+			// keeps the app waiting a minute on a path the sweep has already
+			// left for a faster one (audit T-05).
 			if f.pin == "" && sleptMs(a.start) < brain.SleepGraceMs && a.m.askOnce(now) {
 				f.s.noteUnanswered(a.path, a.startMs)
 			}
-			if (sn.asked > 0 && now-sn.askedAt >= brain.AskMs || sn.cutQuiet >= brain.HeldMs) && f.s.probeLost(a.path) >= a.startMs {
+			if (sn.asked > 0 && now-sn.askedAt >= brain.AskMs || sn.cutQuiet >= brain.HeldMs || f.pin == "" && sn.heldBack()) && f.s.probeLost(a.path) >= a.startMs {
 				a.condemned = true
 				cancel()
 				continue

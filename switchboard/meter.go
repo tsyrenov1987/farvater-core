@@ -236,6 +236,13 @@ type snapshot struct {
 	cutQuiet                                 int64
 }
 
+// heldBack reports whether the path has held the flow back as a whole:
+// brain.HeldMs and more inside the site's records, at under brain.HeldBps
+// over all of them. A flow that ran fast and slowed only lately is not.
+func (q snapshot) heldBack() bool {
+	return q.heldMs >= brain.HeldMs && q.heldDown*1000 < q.heldMs*brain.HeldBps
+}
+
 func (m *meter) snap() snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
