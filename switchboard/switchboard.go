@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -1298,26 +1297,17 @@ func (s *Switchboard) Status() Status {
 		Version: Version, UptimeSec: int64(time.Since(s.started).Seconds()),
 		Listen: s.cfg.Listen, Ctx: s.b.Ctx(), Catalogue: s.cat.Title, Leader: s.b.Leader(),
 		Flows: s.flows.Load(), Active: s.active.Load(), Retries: s.retries.Load(), Paced: s.paced.Load(), PacedMs: s.pacedMs.Load(), PacedMax: s.pacedMaxMs.Load(), UDP: s.udp.Load(), Direct: s.direct.Load(), Shed: s.shed.Load(), Dropped: s.b.Dropped,
-		Skipped: s.Skipped, Journal: len(s.b.J.Entries()), Served: s.served, Blocked: s.blocked, Slept: s.slept, Drops: s.b.Drops,
+		Skipped: s.Skipped, Journal: s.b.J.Len(), Served: s.served, Blocked: s.blocked, Slept: s.slept, Drops: s.b.Drops,
 		White: s.b.Restricted(), VKOpen: s.b.VKOpen(now), CDNOpen: s.b.CDNOpen(now),
 	}
-	exits := map[string]string{}
-	for _, e := range s.cat.Paths {
-		if e.Labels.Exit != "" {
-			exits[e.ID] = e.Labels.Exit
-		}
-	}
+	exits := s.exits()
 	for _, id := range s.order {
 		ps := s.b.State(id)
 		ansMs, ansN := ps.Answer(now, answerStatusMs)
 		sp := s.wires[id].Spec()
 		c := s.carried[id]
-		server := fmt.Sprintf("%s:%d", sp.Host, sp.Port)
-		if sp.Host == "" {
-			server = sp.Provider // a hosted call has no address of its own
-		}
 		st.Paths = append(st.Paths, PathStatus{
-			ID: id, Rail: sp.Rail(), Exit: exits[id], Server: server, Leader: id == s.b.Leader(),
+			ID: id, Rail: sp.Rail(), Exit: exits[id], Server: serverName(sp), Leader: id == s.b.Leader(),
 			DelivMean: ps.DelivMean(), FbMean: ps.FbMean(), Receipts: ps.Receipts,
 			Recent15m: ps.RecentReceipts(now, 15*60*1000), P90FirstByteMs: ps.P90FirstByteMs(),
 			Cut16: ps.Cut16, Parked: s.b.Diag.Parked(id, now), Tripped: tripName(s.b.Breaker.TrippedSig(id, now)),
@@ -1329,13 +1319,7 @@ func (s *Switchboard) Status() Status {
 			st.Paths[len(st.Paths)-1].Bond = bs.BondStats()
 		}
 	}
-	n := len(s.receipts)
-	if n > 50 {
-		n = 50
-	}
-	for _, r := range s.receipts[len(s.receipts)-n:] {
-		st.Recent = append(st.Recent, view(r))
-	}
+	st.Recent = s.recentViews()
 	return st
 }
 

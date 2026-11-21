@@ -445,6 +445,19 @@ func StatusJSON() string {
 	return toJSON(s.Status())
 }
 
+// ScreenStatusJSON is StatusJSON for an app's screen, which asks every two
+// seconds while it is in sight: the leader, the flow count, each path's row
+// and the latest receipts, without what only the journal reads. Under the same
+// names, so a reader of StatusJSON reads it as is; the journal keeps asking
+// StatusJSON.
+func ScreenStatusJSON() string {
+	s := current()
+	if s == nil {
+		return "{}"
+	}
+	return toJSON(s.Screen())
+}
+
 // ReceiptsJSON returns the receipt history, oldest first.
 func ReceiptsJSON() string {
 	s := current()

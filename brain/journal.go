@@ -25,6 +25,9 @@ func (j *Journal) Add(at int64, act, why, path string) {
 	}
 }
 
+// Len returns how many entries the journal holds, without copying them.
+func (j *Journal) Len() int { return len(j.entries) }
+
 // Entries returns a copy of the journal.
 func (j *Journal) Entries() []Entry { return append([]Entry(nil), j.entries...) }
 
