@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/net/http2"
 
@@ -167,5 +168,67 @@ func TestKilvaterSplitExtParsed(t *testing.T) {
 		if _, err := ParseURI("kilvater://" + hexKey + "@kv.test:443/connect?mode=split&ext=" + bad + "#x"); err == nil {
 			t.Fatalf("ext=%s passed", bad)
 		}
+	}
+}
+
+// A burst of small writes goes up as a few requests, not one each: the first
+// at once, the rest gathered while it is on its way.
+func TestKilvaterSplitGathersSmallWrites(t *testing.T) {
+	_, hexKey := kilTestKey(t)
+	var ups atomic.Int64
+	var got atomic.Int64
+	edge := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/u/") {
+			ups.Add(1)
+			for k, v := range r.Header {
+				if strings.HasPrefix(k, kilvater.SplitHeader) && k != kilvater.SplitFinHeader {
+					got.Add(int64(len(v[0])))
+				}
+			}
+			time.Sleep(30 * time.Millisecond)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	spec := kilTestSpec(hexKey)
+	spec.Mode = "split"
+	w, err := newKilWire(spec, splitDial(t, edge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	c, err := w.openSplit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const writes = 100
+	start := time.Now()
+	for i := 0; i < writes; i++ {
+		if _, err := c.Write(make([]byte, 200)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for got.Load() < writes*200*4/3 && time.Since(start) < 5*time.Second {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got.Load() < writes*200*4/3 {
+		t.Fatalf("only %d base64 characters went up", got.Load())
+	}
+	if n := ups.Load(); n > 4 {
+		t.Fatalf("%d requests for %d small writes: they did not gather", n, writes)
+	}
+	// A write on a quiet stream does not wait.
+	time.Sleep(50 * time.Millisecond)
+	before, at := ups.Load(), time.Now()
+	c.Write(make([]byte, 200))
+	for ups.Load() == before && time.Since(at) < time.Second {
+		time.Sleep(time.Millisecond)
+	}
+	if d := time.Since(at); d > splitGather/2 {
+		t.Fatalf("a write on a quiet stream went up after %v", d)
 	}
 }
