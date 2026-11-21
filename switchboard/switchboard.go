@@ -829,6 +829,7 @@ func (s *Switchboard) noteConnEnd(path string, end wire.ConnEnd, bytes int64, ma
 func (s *Switchboard) observe(r brain.Receipt) {
 	s.mu.Lock()
 	r.Ctx = s.b.Ctx()
+	netDown := s.b.Drops.NetDown
 	s.b.Observe(r)
 	if s.probeHost == "" || r.Dst != s.probeHost {
 		s.b.NoteQuiet(r)
@@ -837,6 +838,9 @@ func (s *Switchboard) observe(r brain.Receipt) {
 			// The brain does not hold these against the path (drop_sleep), nor do
 			// the session's counts: a phone asleep loses its flows whatever the path.
 			s.slept++
+		case s.b.Drops.NetDown > netDown:
+			// No path connects (drop_netdown): a network without the internet,
+			// not a block. Counted in drops.netdown, not in the session's blocked.
 		case r.Sig() != brain.SigNone:
 			s.blocked++
 		case r.FirstByte():
