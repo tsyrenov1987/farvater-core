@@ -80,11 +80,19 @@ var scenarios = []scenario{
 		r.check(ph.P50Ms <= 2000, "медиана куска %d мс (≤ 2 с)", ph.P50Ms)
 		r.check(r.leaderIn(3, 4, 5), "ведущий — быстрый путь: %s", r.leaderName())
 	}},
-	{name: "latency", about: "3 пути с задержкой +350 мс на ответ, 3 быстрых", run: func(r *runner) {
+	{name: "latency", about: "3 пути с задержкой +350 мс на ответ, 3 быстрых; медленного ведущего мозг сменяет не позже чем через MinLeadMs", run: func(r *runner) {
 		r.fault(Latency, 0, 1, 2)
 		ph := r.load("страницы", 80, 4, page, 15*sec)
 		r.check(ph.Served == ph.Requests, "доставлено %d/%d", ph.Served, ph.Requests)
-		r.check(r.leaderIn(3, 4, 5), "ведущий из быстрых: %s", r.leaderName())
+		// A probe on a +350 ms path takes about a second, right at the
+		// sweep's noise floor (bestMs+SweepGapMs): the sweep takes a fast
+		// path in some runs and holds the slow leader in others (аудит 21.11,
+		// main 1 run of 3). The held one goes on answer time (lead_lag) once
+		// it has led MinLeadMs; the check waits for that, not for luck.
+		if !r.leaderIn(3, 4, 5) {
+			r.loadFor("после MinLeadMs", 2*time.Minute, 2, page, 15*sec, nil)
+		}
+		r.check(r.leaderIn(3, 4, 5), "ведущий из быстрых: %s (lead_sweep %d, lead_lag %d)", r.leaderName(), r.count("lead_sweep"), r.count("lead_lag"))
 	}},
 	{name: "flaky_all", about: "на всех путях 30% соединений рвутся после ClientHello", run: func(r *runner) {
 		r.fault(Flaky, 0, 1, 2, 3, 4, 5)
