@@ -3,6 +3,8 @@ package mobile
 import (
 	"slices"
 	"testing"
+
+	"github.com/tsyrenov1987/farvater-core/catalogue"
 )
 
 // The apps show names in their own script; SetDirect matches by the ASCII form.
@@ -32,5 +34,18 @@ func TestDirectNeverCoversTheProbe(t *testing.T) {
 	)
 	if want := []string{"tbank.ru"}; !slices.Equal(got, want) {
 		t.Fatalf("withoutProbes = %q, want %q", got, want)
+	}
+}
+
+// Russian sites go direct unless the app says otherwise (Android's «only these
+// apps» mode), and a Reload's config follows the switch too.
+func TestRuDirectFollowsTheApp(t *testing.T) {
+	if !config(&catalogue.Catalogue{}, "127.0.0.1:1", "u", "p", "").RuDirect {
+		t.Fatal("RuDirect is off by default")
+	}
+	SetRuDirect(false)
+	defer SetRuDirect(true)
+	if config(&catalogue.Catalogue{}, "127.0.0.1:1", "u", "p", "").RuDirect {
+		t.Fatal("SetRuDirect(false) left RuDirect on")
 	}
 }

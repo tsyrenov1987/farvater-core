@@ -49,6 +49,7 @@ var (
 	memoryFile string
 	hosted     []wire.Kind
 	direct     []string
+	ruDirect   = true
 
 	running   *catalogue.Catalogue     // the catalogue sb runs (Reload compares against it)
 	life      context.Context          // sb's serving context
@@ -223,7 +224,7 @@ func config(cat *catalogue.Catalogue, listenOn, u, p, network string) switchboar
 	cfg.MemoryFile = memoryFile
 	cfg.Hosted = hosted
 	cfg.Direct = withoutProbes(direct, append([]string{DefaultProbeURL, FallbackProbeURL}, cat.ProbeURLs...))
-	cfg.RuDirect = true
+	cfg.RuDirect = ruDirect
 	// The leader's flows shared, in turn, with up to two proven paths of its
 	// group (brain/spread.go). Only paths the catalogue labels #group= take
 	// part, so the server decides: no labels, no spread.
@@ -272,6 +273,18 @@ func SetDirect(names string) {
 	mu.Lock()
 	defer mu.Unlock()
 	direct = switchboard.DirectNames(names)
+}
+
+// SetRuDirect turns off (or back on) sending Russian sites straight to the
+// network (switchboard Config.RuDirect, on by default). The Android app turns
+// it off when the person put only chosen apps in the tunnel: Android already
+// keeps every other app, banks included, off it, and the person chose those
+// apps to reach their sites, Yandex's too, through the paths. The apps call it
+// before Start; a Reload takes the value then current.
+func SetRuDirect(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	ruDirect = on
 }
 
 // withoutProbes leaves out the direct names that cover a delivery probe's
