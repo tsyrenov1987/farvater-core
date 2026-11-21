@@ -327,6 +327,16 @@ func (b *Brain) info(id string) PathInfo {
 	return PathInfo{ID: id}
 }
 
+// Escape is the runner-up a decision's Secondary is chosen as, from the paths
+// up now and outside exclude (the first of which is the one escaped from); ""
+// when there is none.
+func (b *Brain) Escape(now int64, exclude []string) string {
+	if len(exclude) == 0 {
+		return ""
+	}
+	return b.bestEscape(b.available(now), exclude, b.info(exclude[0]), now)
+}
+
 // bestEscape picks the connect-stage / storm runner-up: mostly by delivery, but
 // biased toward a rail unlike `from`, so a shared-SNI or same-IP sibling of a
 // failing primary is not chosen as its own backup.

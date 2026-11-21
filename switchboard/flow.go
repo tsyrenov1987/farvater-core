@@ -199,6 +199,9 @@ func (f *flow) serve(ctx context.Context) {
 	if dec.Tertiary != "" && dec.Tertiary != dec.Primary && dec.Tertiary != dec.Secondary {
 		order = append(order, dec.Tertiary) // storm mode: a third, diverse dial
 	}
+	if f.pin == "" {
+		order = s.spares(order) // a probe goes over its path or not at all
+	}
 
 	sess, a, err := f.dialRace(ctx, order, dec.StaggerMs, dec.Explore)
 	if err != nil {

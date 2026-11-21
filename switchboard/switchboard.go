@@ -879,6 +879,43 @@ func (s *Switchboard) pick(now int64, dst string, class brain.DstClass) brain.De
 	return s.b.Pick(now, dst, class)
 }
 
+// held reports whether the wire's own pacing would refuse path's handshake now.
+func (s *Switchboard) held(path string) bool {
+	w := s.wires[path]
+	p, ok := w.(wire.PacedWire)
+	return ok && w.NeedsHandshake() && p.HandshakeHeld()
+}
+
+// spares adds to order, for each path in it whose handshake is held, the
+// brain's next escape that is not held. The gate counts handshakes by server
+// name, and several lines can share one (kilvater through Russian doors): after
+// a storm of resets to it the brain, which does not see the gate, kept choosing
+// the same held pair, and the flow closed at once while other paths stood ready.
+// Only adds: the held paths stay in order and are passed over by the race.
+func (s *Switchboard) spares(order []string) []string {
+	n := 0
+	for _, id := range order {
+		if s.held(id) {
+			n++
+		}
+	}
+	ex := append([]string(nil), order...)
+	for n > 0 {
+		s.mu.Lock()
+		p := s.b.Escape(nowMs(), ex)
+		s.mu.Unlock()
+		if p == "" {
+			break
+		}
+		ex = append(ex, p)
+		if !s.held(p) {
+			order = append(order, p)
+			n--
+		}
+	}
+	return order
+}
+
 // pace waits for the governor's slot when dialling path means a handshake.
 func (s *Switchboard) pace(ctx context.Context, path string) error {
 	if !s.wires[path].NeedsHandshake() {
