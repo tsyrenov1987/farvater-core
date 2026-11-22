@@ -221,7 +221,11 @@ func (f *flow) serve(ctx context.Context) {
 			// may have died in silence, so the next flow dials a fresh one.
 			s.refresh(a.path, a.start)
 		}
-		if sawBytes || out == wire.OutcomeRemoteFin || out == wire.OutcomeClientFin || ctx.Err() != nil {
+		// The node said, before any byte, that it could not reach the target
+		// (de4 has no IPv6, 22.11: Telegram and Google v6 refused there by the
+		// thousand). Another path may reach it, and the app has seen nothing yet.
+		refused := !sawBytes && r.DstRefused
+		if sawBytes || (out == wire.OutcomeRemoteFin && !refused) || out == wire.OutcomeClientFin || ctx.Err() != nil {
 			return
 		}
 		// Failed before the first byte: the app has not seen anything yet, so
