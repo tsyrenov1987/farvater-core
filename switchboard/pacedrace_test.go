@@ -46,7 +46,7 @@ func TestAHandshakeQueuedByTheGovernorIsNotALostRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			f := &flow{s: s}
-			sess, a, err := f.dialRace(context.Background(), []string{lead, other}, 300, false)
+			sess, a, _, err := f.dialRace(context.Background(), []string{lead, other}, 300, false)
 			if err != nil {
 				t.Error(err)
 				return

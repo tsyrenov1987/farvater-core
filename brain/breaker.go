@@ -332,6 +332,14 @@ func (b *Breaker) TrippedSig(path string, now int64) BlockSig {
 	return b.rails[path].sig
 }
 
+// TrippedAt returns when a tripped rail tripped (0 when it is not tripped).
+func (b *Breaker) TrippedAt(path string, now int64) int64 {
+	if !b.Tripped(path, now) {
+		return 0
+	}
+	return b.rails[path].trippedAt
+}
+
 // TrippedLeftMs returns how long a tripped rail stays avoided as a primary (0
 // when it is not tripped): the countdown the apps show beside "bypassing".
 func (b *Breaker) TrippedLeftMs(path string, now int64) int64 {

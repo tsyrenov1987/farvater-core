@@ -203,7 +203,7 @@ func (f *flow) serve(ctx context.Context) {
 		order = s.spares(order) // a probe goes over its path or not at all
 	}
 
-	sess, a, err := f.dialRace(ctx, order, dec.StaggerMs, dec.Explore)
+	sess, a, order, err := f.dialRace(ctx, order, dec.StaggerMs, dec.Explore)
 	if err != nil {
 		return
 	}
@@ -285,8 +285,11 @@ type dialResult struct {
 // dialRace dials order[0]; if it is not ready within staggerMs, order[1] is
 // dialed too and the first ready session wins. Losers are closed; a loser
 // that failed on its own still yields a receipt (a canceled one does not).
-func (f *flow) dialRace(ctx context.Context, order []string, staggerMs int64, explore bool) (wire.Session, *attempt, error) {
-	results := make(chan dialResult, len(order))
+// When every dial in order has hung a stagger more or failed, a white path
+// joins once (Switchboard.lateWhite); the order returned has it, for the
+// flow's retries.
+func (f *flow) dialRace(ctx context.Context, order []string, staggerMs int64, explore bool) (wire.Session, *attempt, []string, error) {
+	results := make(chan dialResult, len(order)+1)
 	rctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 	var first *attempt
@@ -303,8 +306,21 @@ func (f *flow) dialRace(ctx context.Context, order []string, staggerMs int64, ex
 	}
 	launch(order[0], explore)
 	launched, finished := 1, 0
+	asked := f.pin != "" // a probe goes over its path or not at all
+	// more puts the late white path at the end of order, once.
+	more := func() bool {
+		if asked {
+			return false
+		}
+		asked = true
+		if p := f.s.lateWhite(order); p != "" {
+			order = append(order, p)
+			return true
+		}
+		return false
+	}
 	nextStagger := func() <-chan time.Time {
-		if launched < len(order) {
+		if launched < len(order) || !asked {
 			return time.After(time.Duration(staggerMs) * time.Millisecond)
 		}
 		return nil
@@ -314,7 +330,7 @@ func (f *flow) dialRace(ctx context.Context, order []string, staggerMs int64, ex
 		select {
 		case <-timer:
 			// The current dials are slow but not yet failed: add the next one.
-			if launched < len(order) {
+			if launched < len(order) || more() {
 				launch(order[launched], false)
 				launched++
 			}
@@ -335,13 +351,13 @@ func (f *flow) dialRace(ctx context.Context, order []string, staggerMs int64, ex
 				if out := first.out.Load(); r.a == first || !firstDone && out != 0 && out <= r.a.out.Load() {
 					f.s.noteRace(first.path, r.a != first, first.startMs)
 				}
-				return r.sess, r.a, nil
+				return r.sess, r.a, order, nil
 			}
 			// A dial the handshake pacing refused says nothing of the path.
 			if rctx.Err() == nil && !errors.Is(r.err, wire.ErrHandshakePaced) {
 				f.s.observe(r.a.dialFail(f, r.err))
 			}
-			if launched < len(order) {
+			if launched < len(order) || finished == launched && more() {
 				// A dial failed: bring the next one up immediately (Happy
 				// Eyeballs across rails), do not wait out the stagger.
 				launch(order[launched], false)
@@ -349,10 +365,10 @@ func (f *flow) dialRace(ctx context.Context, order []string, staggerMs int64, ex
 				timer = nextStagger()
 			}
 		case <-ctx.Done():
-			return nil, nil, ctx.Err()
+			return nil, nil, order, ctx.Err()
 		}
 	}
-	return nil, nil, errors.New("no path connected")
+	return nil, nil, order, errors.New("no path connected")
 }
 
 func (f *flow) drain(results chan dialResult, n int) {

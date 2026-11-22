@@ -47,7 +47,7 @@ func TestALeaderThatLosesTheConnectRaceIsInDoubt(t *testing.T) {
 	s.wires[other] = &streamWire{id: other, n: 100}
 	for i := 0; i < 2; i++ {
 		f := &flow{s: s}
-		sess, a, err := f.dialRace(context.Background(), []string{lead, other}, 30, false)
+		sess, a, _, err := f.dialRace(context.Background(), []string{lead, other}, 30, false)
 		if err != nil || a.path != other {
 			t.Fatalf("race %d: %v over %v, want the runner-up %s", i, err, a, other)
 		}
@@ -99,7 +99,7 @@ func TestALeaderWithAHeldHandshakeIsPassedOver(t *testing.T) {
 	start := time.Now()
 	for i := 0; i < 20; i++ {
 		f := &flow{s: s}
-		sess, a, err := f.dialRace(context.Background(), []string{lead, other}, 5000, false)
+		sess, a, _, err := f.dialRace(context.Background(), []string{lead, other}, 5000, false)
 		if err != nil || a.path != other {
 			t.Fatalf("race %d: %v over %v, want the runner-up %s", i, err, a, other)
 		}

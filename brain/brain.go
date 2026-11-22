@@ -691,6 +691,9 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		front := b.front(avail, now)
 		l, _ := b.bestBy(front, "", false, now)
 		why := "start: best by prior/memory"
+		if p := b.silencedWhite(avail, l, now); p != "" {
+			l, why = p, "restricted network: the allow-listed path leads, its trip came in a silence no plain path broke"
+		}
 		if p := b.answeredNow(front, now); p != "" {
 			l, why = p, "answers now"
 		}
@@ -808,13 +811,70 @@ func (b *Brain) whiteEscape(avail []string, now int64) string {
 	if b.leaderAnswers(now) {
 		return ""
 	}
+	return b.bestWhite(avail, nil)
+}
+
+// LateWhite is the third dial for a flow whose decision named none and whose
+// dials have all hung for two staggers or failed: the white path whiteEscape
+// kept out because the leader had answered a moment ago. When allow-listing
+// comes on under a leader, its old answer counts for LeadFreshMs, and the
+// first flows waited out their silent dials (19 s, chaos whitelist_cell,
+// 21.11.2026); a flow's own silent dials are fresher news. "" when a white
+// path is among dials already or none is up on this network.
+func (b *Brain) LateWhite(now int64, dials []string) string {
+	for _, p := range dials {
+		if b.info(p).White {
+			return ""
+		}
+	}
+	return b.bestWhite(b.available(now), dials)
+}
+
+// bestWhite is the allow-listed path of avail outside exclude that delivers
+// best, of those meant for this network.
+func (b *Brain) bestWhite(avail, exclude []string) string {
 	best, bestM := "", -1.0
 	for _, p := range avail {
-		if i := b.info(p); i.White && !b.offNet(i) && b.st[p].Mean() > bestM {
+		if i := b.info(p); i.White && !b.offNet(i) && !contains(exclude, p) && b.st[p].Mean() > bestM {
 			best, bestM = p, b.st[p].Mean()
 		}
 	}
 	return best
+}
+
+// silencedWhite returns, in a restricted network where the new leader would
+// be the plain path l, the best allow-listed path the breaker tripped while
+// every path was silent: no plain path has connected since its trip. The
+// lists held it back with the rest, and it is the one they let through; led
+// by a plain path they still silence, the first page waited for a late white
+// dial, ~5 s (chaos whitelist_all_silent, 21.11.2026). Once a plain path
+// connects after the trip, the trip is the white path's own and the lead goes
+// by the measure as before.
+func (b *Brain) silencedWhite(avail []string, l string, now int64) string {
+	if !b.Restricted() || l == "" || b.info(l).White {
+		return ""
+	}
+	best, bestM := "", -1.0
+	for _, p := range avail {
+		i := b.info(p)
+		at := b.Breaker.TrippedAt(p, now)
+		if !i.White || b.offNet(i) || at == 0 || b.plainConnectedSince(at) || b.st[p].Mean() <= bestM {
+			continue
+		}
+		best, bestM = p, b.st[p].Mean()
+	}
+	return best
+}
+
+// plainConnectedSince reports whether a path not entering through an
+// allow-listed address connected at or after at.
+func (b *Brain) plainConnectedSince(at int64) bool {
+	for _, p := range b.paths {
+		if !p.White && b.Diag.lastWireOK[p.ID] >= at {
+			return true
+		}
+	}
+	return false
 }
 
 // Pinned is the decision for a flow that must go over path and no other (a

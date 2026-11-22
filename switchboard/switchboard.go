@@ -915,6 +915,22 @@ func (s *Switchboard) spares(order []string) []string {
 	return order
 }
 
+// lateWhite is the brain's white path to join a race whose dials, order, have
+// all hung or failed (brain.LateWhite), passing over one whose handshake is
+// held; "" when there is none.
+func (s *Switchboard) lateWhite(order []string) string {
+	ex := append([]string(nil), order...)
+	for {
+		s.mu.Lock()
+		p := s.b.LateWhite(nowMs(), ex)
+		s.mu.Unlock()
+		if p == "" || !s.held(p) {
+			return p
+		}
+		ex = append(ex, p)
+	}
+}
+
 // pace waits for the governor's slot when dialling path means a handshake.
 func (s *Switchboard) pace(ctx context.Context, path string) error {
 	if !s.wires[path].NeedsHandshake() {

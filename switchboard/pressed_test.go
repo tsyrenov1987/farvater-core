@@ -101,7 +101,7 @@ func TestTightHoldsTheSweepBack(t *testing.T) {
 	// (TestALeaderThatLosesTheConnectRaceIsInDoubt); tight, none starts.
 	for i := 0; i < 2; i++ {
 		f := &flow{s: s}
-		sess, a, err := f.dialRace(context.Background(), []string{lead, other}, 30, false)
+		sess, a, _, err := f.dialRace(context.Background(), []string{lead, other}, 30, false)
 		if err != nil || a.path != other {
 			t.Fatalf("race %d: %v over %v, want the runner-up %s", i, err, a, other)
 		}
