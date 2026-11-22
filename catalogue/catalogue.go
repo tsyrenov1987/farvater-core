@@ -139,7 +139,7 @@ var Transport = func(dial func(ctx context.Context, network, addr string) (net.C
 // directly), bounded by timeout: the apps fetch through their running tunnel
 // first this way.
 func FetchVia(u string, dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) ([]byte, *Provider, error) {
-	cl := &http.Client{Timeout: timeout, Transport: Transport(dial)}
+	cl := &http.Client{Timeout: timeout, Transport: Transport(dial), CheckRedirect: noDowngrade}
 	req, _ := http.NewRequest("GET", u, nil)
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Accept", "application/farvater-catalogue+json, text/plain;q=0.9, */*;q=0.5")
@@ -164,6 +164,19 @@ func FetchVia(u string, dial func(ctx context.Context, network, addr string) (ne
 		return nil, nil, err
 	}
 	return body, ProviderFrom(resp.Header), nil
+}
+
+// noDowngrade follows redirects as Go does, except from https to anything
+// else: a subscription asked over https must not end up read over plain http,
+// where anyone on the path can swap the servers in it (Mythos M-004).
+func noDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("catalogue: stopped after 10 redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("catalogue: redirect from https to %s refused", req.URL.Scheme)
+	}
+	return nil
 }
 
 // refusalWord is the one word a refusal's body is, when it is only that:
