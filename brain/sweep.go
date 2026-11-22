@@ -143,6 +143,19 @@ func (b *Brain) heldSince(since int64) int {
 	return n
 }
 
+// LeaderHeldMs: a flow on the leader held back this recently says the network
+// is slow on the leader as well.
+const LeaderHeldMs = 30_000
+
+// LeaderHeld reports whether a flow on the leader was held back (NoteSlow)
+// within LeaderHeldMs. A flow held back on a path that lost a sweep is then no
+// slower than it would be on the leader, and closing it only starts its
+// download over at the same speed (audit T-05, lab 22.11: a network slow on
+// every path cut one download in twenty mid-way).
+func (b *Brain) LeaderHeld(now int64) bool {
+	return b.leader != "" && b.heldSince(now-LeaderHeldMs) > 0
+}
+
 // AskBytes and AskMs: a flow that answered every request within AskMs, then
 // sent AskBytes or more and has heard nothing back for AskMs while the app
 // waits, is left unanswered by its path. Fewer bytes are an HTTP/2

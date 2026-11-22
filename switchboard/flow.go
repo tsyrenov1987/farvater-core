@@ -529,8 +529,11 @@ func (f *flow) run(ctx context.Context, sess wire.Session, a *attempt, prelude [
 			// A flow held back as a whole goes even when it began after
 			// the loss: a connect race or an explore put it on a path a
 			// sweep has already left, and shaping by volume would keep it
-			// there a minute all the same.
-			held := f.pin == "" && sn.heldBack()
+			// there a minute all the same. Not while flows on the leader
+			// are held back as well (brain.LeaderHeld): the network is slow
+			// on every path, and the flow closed here would only start its
+			// download over on the leader at the same speed.
+			held := f.pin == "" && sn.heldBack() && !f.s.leaderHeld(now)
 			if lost := f.s.probeLost(a.path); held && lost > 0 || (sn.asked > 0 && now-sn.askedAt >= brain.AskMs || sn.cutQuiet >= brain.HeldMs || held) && lost >= a.startMs {
 				a.condemned = true
 				cancel()

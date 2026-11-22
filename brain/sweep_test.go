@@ -577,3 +577,36 @@ func TestSweepCalledOffWhenTheNetworkIsSlow(t *testing.T) {
 		}
 	}
 }
+
+// LeaderHeld: a flow on the leader held back within LeaderHeldMs says the
+// network is slow there too (audit T-05, lab 22.11); a flow held back on
+// another path, one begun before the leader led, or one older than the
+// window does not.
+func TestLeaderHeld(t *testing.T) {
+	paths := sweepPaths()
+	br := New(DefaultConfig(), "t", paths, 7)
+	now := warm(br, paths, 1000)
+	br.Pick(now, "x", DstTLS443)
+	lead := br.Leader()
+	now += 3000
+	if br.LeaderHeld(now) {
+		t.Fatal("held with no flow held back")
+	}
+	for _, p := range paths {
+		if p.ID != lead {
+			br.NoteSlow(p.ID, 20<<10, 2000, now-2500, now)
+			break
+		}
+	}
+	br.NoteSlow(lead, 20<<10, 2000, br.leaderSince-1, now)
+	if br.LeaderHeld(now) {
+		t.Fatal("held on a flow held back on another path or begun before the leader led")
+	}
+	br.NoteSlow(lead, 20<<10, 2000, now-2500, now)
+	if !br.LeaderHeld(now) || !br.LeaderHeld(now+LeaderHeldMs-1) {
+		t.Fatal("not held right after a flow on the leader was held back")
+	}
+	if br.LeaderHeld(now + LeaderHeldMs) {
+		t.Fatalf("still held %d ms after the last flow on the leader was held back", LeaderHeldMs)
+	}
+}

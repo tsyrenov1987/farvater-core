@@ -1037,6 +1037,17 @@ func (s *Switchboard) probeLost(path string) int64 {
 	return s.b.ProbeLost(path)
 }
 
+// leaderHeld reports whether a flow on the leader was held back lately
+// (brain.LeaderHeld): the network is slow there too.
+func (s *Switchboard) leaderHeld(now int64) bool {
+	if s.b == nil {
+		return false // a bare test switchboard
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.LeaderHeld(now)
+}
+
 func (s *Switchboard) noteAnswered(path string, startMs int64) {
 	if s.b == nil {
 		return // a bare test switchboard

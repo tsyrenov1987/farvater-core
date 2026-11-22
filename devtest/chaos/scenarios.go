@@ -135,6 +135,19 @@ var scenarios = []scenario{
 		r.check(true, "после возврата: срывов %d; доставлено %d/%d, с первой попытки %d, три подряд через %d мс",
 			r.count("trip")+r.count("lead_trip")-trips, back.Served, back.Requests, back.FirstTry, back.RecoverMs)
 	}},
+	{name: "slow_after_sweep", manual: true, about: "аудит T-05: замер скорости отметил проигравших, потом медленная вся сеть (CHAOS_LINK_KBPS КБ/с на всех): рвутся ли загрузки на середине", run: func(r *runner) {
+		r.fault(Throttle, 0, 1, 2, 3, 4)
+		r.load("страницы", 40, 4, page, 20*sec)
+		r.load("загрузки по 1 МБ", 6, 2, bulk, 90*sec)
+		lead := r.leaderName()
+		r.all(OK)
+		r.l.link.set(int64(envInt("CHAOS_LINK_KBPS", 48))<<10, time.Duration(envInt("CHAOS_LINK_RTT", 150))*time.Millisecond)
+		trips := r.count("trip") + r.count("lead_trip")
+		ph := r.load("по 192 КБ в медленной сети", 20, 2, []int{192 << 10}, 90*sec)
+		r.l.link.set(0, 0)
+		r.check(true, "ведущий после замера %s, в конце %s; доставлено %d/%d, с первой попытки %d, попыток %d, медиана %d мс, p95 %d мс, срывов путей %d",
+			lead, r.leaderName(), ph.Served, ph.Requests, ph.FirstTry, ph.Attempts, ph.P50Ms, ph.P95Ms, r.count("trip")+r.count("lead_trip")-trips)
+	}},
 	{name: "radio_gaps", manual: true, about: "прогрев, потом 90 с рваной сотовой сети: радио молча пропадает на CHAOS_GAP_S с и возвращается на CHAOS_UP_S с, без RST; потом сеть ровная", run: func(r *runner) {
 		r.load("прогрев", 30, 3, page, 15*sec)
 		trips := r.count("trip") + r.count("lead_trip")
