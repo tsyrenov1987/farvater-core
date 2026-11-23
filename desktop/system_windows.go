@@ -131,13 +131,28 @@ func Up(o Options) (*System, error) {
 		{"netsh", "interface", "ipv4", "add", "route", "0.0.0.0/1", tunName, TunAddr, "metric=1"},
 		{"netsh", "interface", "ipv4", "add", "route", "128.0.0.0/1", tunName, TunAddr, "metric=1"},
 		{"netsh", "interface", "ipv4", "add", "route", DNSAddr + "/32", tunName, TunAddr, "metric=1"},
-		{"netsh", "interface", "ipv6", "set", "address", tunName, TunAddr6},
-		{"netsh", "interface", "ipv6", "add", "route", "::/1", tunName, "metric=1"},
-		{"netsh", "interface", "ipv6", "add", "route", "8000::/1", tunName, "metric=1"},
 	}
 	for _, st := range steps {
 		if out, err := run(st[0], st[1:]...); err != nil {
 			return fail(fmt.Errorf("%s: %v %s", strings.Join(st, " "), err, out))
+		}
+	}
+	// IPv6 goes into the tunnel too. A Windows with IPv6 switched off
+	// (DisabledComponents, which zapret guides and "speed-up" tweaks set)
+	// refuses these steps; it has no IPv6 to leak either, so the tunnel goes
+	// on with IPv4 alone. With a real IPv6 address on the network the failure
+	// still stops the tunnel: that traffic would go around it.
+	for _, st := range [][]string{
+		{"netsh", "interface", "ipv6", "set", "address", tunName, TunAddr6},
+		{"netsh", "interface", "ipv6", "add", "route", "::/1", tunName, "metric=1"},
+		{"netsh", "interface", "ipv6", "add", "route", "8000::/1", tunName, "metric=1"},
+	} {
+		if out, err := run(st[0], st[1:]...); err != nil {
+			if hasGlobalIPv6(idx) {
+				return fail(fmt.Errorf("%s: %v %s", strings.Join(st, " "), err, out))
+			}
+			logf("up: no IPv6 on this machine (%s: %v %s); tunnel on IPv4 only", strings.Join(st, " "), err, strings.TrimSpace(out))
+			break
 		}
 	}
 	s.lanRoutes(idx, hop)
@@ -223,6 +238,35 @@ func adapterDNS(idx int) []netip.Addr {
 		return up
 	}
 	return nil
+}
+
+// hasGlobalIPv6 tells whether the network interface has a global IPv6
+// address, that is, IPv6 traffic that could go around the tunnel.
+func hasGlobalIPv6(idx int) bool {
+	size := uint32(16 << 10)
+	for range 3 {
+		buf := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_INET6, windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST|windows.GAA_FLAG_SKIP_DNS_SERVER, 0, first, &size)
+		if err == windows.ERROR_BUFFER_OVERFLOW {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		for a := first; a != nil; a = a.Next {
+			if int(a.IfIndex) != idx {
+				continue
+			}
+			for u := a.FirstUnicastAddress; u != nil; u = u.Next {
+				if ip, ok := netip.AddrFromSlice(u.Address.IP()); ok && isGlobal6(ip) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // defaultRoute is the IPv4 default route Windows uses: the lowest route metric
