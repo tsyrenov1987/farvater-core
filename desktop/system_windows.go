@@ -158,10 +158,27 @@ func Up(o Options) (*System, error) {
 	s.lanRoutes(idx, hop)
 	s.state.Firewall = true
 	s.save()
-	if err := blockOtherDNS(upstream); err != nil {
-		return fail(err)
+	// The firewall answers "catastrophic failure" while its service is busy,
+	// right after the machine starts or the previous tunnel went down; a
+	// minute later the same rule goes in. So: a few tries, and if it still
+	// refuses, the name policy alone keeps names off the network's server.
+	var fwErr error
+	for try := range 3 {
+		if try > 0 {
+			_, _ = run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+fwDNSRule)
+			time.Sleep(2 * time.Second)
+		}
+		if fwErr = blockOtherDNS(upstream); fwErr == nil {
+			break
+		}
+		logf("up: %v", fwErr)
 	}
-	setDNSPolicy(upstream, logf)
+	if !setDNSPolicy(upstream, logf) && fwErr != nil {
+		return fail(fwErr)
+	}
+	if fwErr != nil {
+		logf("up: the firewall refused the DNS rule; names go by the name policy alone")
+	}
 	if o.KillSwitch {
 		logf("kill switch on Windows: routing only (no firewall allow-list yet)")
 	}
@@ -351,14 +368,15 @@ const (
 	dnsPolicyGPKey = `SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`
 )
 
-// setDNSPolicy writes the rule. A failure only leaves the old behaviour, so
-// it does not stop the connection. With no network server known the rule is
-// not written: a crash would leave the machine without names.
-func setDNSPolicy(upstream []netip.Addr, logf func(string, ...any)) {
+// setDNSPolicy writes the rule and tells whether it is in place. A failure
+// only leaves the old behaviour, so it does not stop the connection. With no
+// network server known the rule is not written: a crash would leave the
+// machine without names.
+func setDNSPolicy(upstream []netip.Addr, logf func(string, ...any)) bool {
 	if len(upstream) == 0 {
 		delDNSPolicy()
 		logf("dns policy: the network has no dns server, no rule")
-		return
+		return false
 	}
 	servers := []string{DNSAddr}
 	for _, a := range upstream {
@@ -367,7 +385,7 @@ func setDNSPolicy(upstream []netip.Addr, logf func(string, ...any)) {
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, dnsPolicyKey, registry.SET_VALUE)
 	if err != nil {
 		logf("dns policy: %v", err)
-		return
+		return false
 	}
 	defer k.Close()
 	for _, err := range []error{
@@ -378,7 +396,7 @@ func setDNSPolicy(upstream []netip.Addr, logf func(string, ...any)) {
 	} {
 		if err != nil {
 			logf("dns policy: %v", err)
-			return
+			return false
 		}
 	}
 	if gp, err := registry.OpenKey(registry.LOCAL_MACHINE, dnsPolicyGPKey, registry.ENUMERATE_SUB_KEYS); err == nil {
@@ -388,6 +406,7 @@ func setDNSPolicy(upstream []netip.Addr, logf func(string, ...any)) {
 		gp.Close()
 	}
 	logf("dns policy: every name to %s", strings.Join(servers, ", "))
+	return true
 }
 
 func delDNSPolicy() { _ = registry.DeleteKey(registry.LOCAL_MACHINE, dnsPolicyKey) }
