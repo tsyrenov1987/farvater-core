@@ -108,6 +108,13 @@ type System interface {
 	Down()
 }
 
+// nodeKeeper is a System that routes the catalogue's servers past itself
+// (Windows: a filtering antivirus opens the paths' connections without the
+// core's pin); it hears of the servers a fresh catalogue brings.
+type nodeKeeper interface {
+	KeepNodes(nodes []netip.Addr)
+}
+
 // follower is a System that reports the machine moving to another network.
 type follower interface {
 	Follow(ctx context.Context, changed func(network string))
@@ -443,6 +450,7 @@ type live struct {
 	cat    *catalogue.Catalogue
 	life   context.Context
 	cancel context.CancelFunc
+	keep   nodeKeeper // the tunnel, once up, when it routes the servers
 }
 
 func (l *live) current() *switchboard.Switchboard {
@@ -539,6 +547,11 @@ func (s *Session) run(ctx context.Context) {
 		return
 	}
 	defer sys.Down()
+	if k, ok := sys.(nodeKeeper); ok {
+		l.mu.Lock()
+		l.keep = k
+		l.mu.Unlock()
+	}
 	serve := func(ctx context.Context, c net.Conn) { l.current().ServeConn(ctx, c) }
 	if err := s.hooks.Serve(ctx, sys, serve, l.user, l.pass, s.logf); err != nil {
 		s.fail(ctx, reasonTunnel, err.Error())
@@ -664,7 +677,11 @@ func (s *Session) replace(ctx context.Context, l *live, cat *catalogue.Catalogue
 	l.mu.Lock()
 	oldLife, oldCancel := l.life, l.cancel
 	l.sb, l.cat, l.life, l.cancel = next, cat, life, cancel
+	keep := l.keep
 	l.mu.Unlock()
+	if keep != nil {
+		keep.KeepNodes(desktop.NodeAddrs(cat))
+	}
 	if n := strings.TrimSuffix(old.Ctx(), brain.RestrictedSuffix); n != "" {
 		next.SetNetwork(n) // the machine moved while the new one was built
 	}

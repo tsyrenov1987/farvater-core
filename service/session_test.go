@@ -23,7 +23,24 @@ const (
 	pathB = "vless://00000000-0000-0000-0000-000000000000@192.0.2.2:9?security=tls&sni=example.com&type=tcp#b"
 )
 
-type fakeSystem struct{ down atomic.Int32 }
+type fakeSystem struct {
+	down atomic.Int32
+
+	mu   sync.Mutex
+	kept [][]netip.Addr // KeepNodes calls
+}
+
+func (f *fakeSystem) KeepNodes(nodes []netip.Addr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kept = append(f.kept, nodes)
+}
+
+func (f *fakeSystem) keptNodes() [][]netip.Addr {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.kept)
+}
 
 func (f *fakeSystem) ReadPacket([]byte) (int, error) { select {} }
 func (f *fakeSystem) WritePacket([]byte) error       { return nil }
@@ -310,6 +327,33 @@ func TestCatalogueSwapsUnderTheTunnel(t *testing.T) {
 	}
 	if !strings.Contains(s.status(), `"paths"`) {
 		t.Fatalf("status = %s", s.status())
+	}
+}
+
+// The tunnel hears of the servers a fresh catalogue brings (their routes past
+// it on Windows), and only when the paths changed.
+func TestCatalogueSwapGivesTheTunnelItsServers(t *testing.T) {
+	w := newWorld(t)
+	s := session(t, w, true)
+	s.Connect()
+	waitState(t, s, "on")
+	s.mu.Lock()
+	l := s.live
+	s.mu.Unlock()
+	before := l.current()
+	w.refreshNow(t, s, func(*Session) bool { return true })
+	time.Sleep(50 * time.Millisecond)
+	if k := w.sys.keptNodes(); len(k) != 0 {
+		t.Fatalf("same paths, KeepNodes %v", k)
+	}
+	w.mu.Lock()
+	w.body = pathA + "\n" + pathB
+	w.mu.Unlock()
+	w.refreshNow(t, s, func(*Session) bool { return l.current() != before })
+	k := w.sys.keptNodes()
+	want := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
+	if len(k) != 1 || !slices.Equal(k[0], want) {
+		t.Fatalf("KeepNodes %v, want once with %v", k, want)
 	}
 }
 

@@ -52,8 +52,9 @@ const (
 )
 
 type saved struct {
-	Firewall bool       `json:"firewall"`
-	LAN      [][]string `json:"lan,omitempty"` // netsh commands that undo the private-range routes
+	Firewall bool        `json:"firewall"`
+	LAN      [][]string  `json:"lan,omitempty"`   // netsh commands that undo the private-range routes
+	Hosts    []hostRoute `json:"hosts,omitempty"` // the servers' own routes (routeServers)
 }
 
 // pinned is the physical interface the core's sockets leave by, 0 while no
@@ -93,9 +94,11 @@ type System struct {
 	logf func(string, ...any)
 	*tunPackets
 
-	mu    sync.Mutex // state, down: Down and Follow's re-pinning
+	mu    sync.Mutex // state, down, hop, nodes: Down, Follow's re-pinning, KeepNodes
 	state saved
 	down  bool
+	hop   string       // next hop on the pinned interface, "" when unknown
+	nodes []netip.Addr // the catalogue's servers (routeServers)
 }
 
 // Up creates the tunnel, pins the core's sockets to the physical interface,
@@ -156,6 +159,8 @@ func Up(o Options) (*System, error) {
 		}
 	}
 	s.lanRoutes(idx, hop)
+	s.hop, s.nodes = hop, slices.Clone(o.Nodes)
+	s.routeServers(s.nodes)
 	s.state.Firewall = true
 	s.save()
 	// The firewall answers "catastrophic failure" while its service is busy,
@@ -488,8 +493,11 @@ func (s *System) move(ctx context.Context, idx int, hop string) bool {
 	}
 	setDNSPolicy(upstream, s.logf)
 	undoLAN(s.state)
-	s.state.LAN = nil
+	undoHosts(s.state)
+	s.state.LAN, s.state.Hosts = nil, nil
 	s.lanRoutes(idx, hop)
+	s.hop = hop
+	s.routeServers(s.nodes)
 	s.save()
 	s.logf("moved to interface %d, dns %v", idx, upstream)
 	return true
@@ -568,6 +576,7 @@ func (s *System) Down() {
 		s.dev.Close()
 	}
 	undoLAN(s.state)
+	undoHosts(s.state)
 	flushDNS()
 	_ = os.Remove(filepath.Join(StateDir, "state.json"))
 }
@@ -580,6 +589,7 @@ func Off() error {
 		var st saved
 		_ = json.Unmarshal(b, &st)
 		undoLAN(st)
+		undoHosts(st)
 	}
 	flushDNS()
 	err := os.Remove(filepath.Join(StateDir, "state.json"))
