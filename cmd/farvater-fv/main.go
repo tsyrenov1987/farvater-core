@@ -10,12 +10,22 @@
 // VpnService.protect itself, so for every socket the core opens it sends the
 // descriptor over the -protect abstract unix socket to the VPN process, which
 // protects it and acks. That reuses the exact fd-over-IPC bridge olcRTC uses.
+//
+// The switchboard runs with the settings the phone apps give it (mobile.config):
+// group spread, background sweeps with the catalogue's probe, memory of each
+// network kept in a file. The host steers the running core over stdin, one
+// command per line: "net <name>" (the device moved to another network: the
+// whitelist gates and the brain's memory follow it without a restart),
+// "blocked 1" / "blocked 0", "save". The end of stdin means the host is gone:
+// the core saves what it learned and exits rather than outlive it.
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -39,6 +49,7 @@ func main() {
 	ctxName := flag.String("ctx", "default", "network context name for receipts")
 	protect := flag.String("protect", "", "abstract unix socket the host listens on to protect() each path fd (empty = off)")
 	admin := flag.String("admin", "", "admin JSON address (empty = off)")
+	memory := flag.String("memory", "", "file that keeps what the brain learned of each network (empty = off)")
 	verbose := flag.Bool("v", false, "log every receipt")
 	flag.Parse()
 
@@ -62,9 +73,18 @@ func main() {
 
 	cfg := switchboard.DefaultConfig()
 	cfg.Listen = *listen
-	cfg.Ctx = *ctxName
+	cfg.Ctx = contextName(*ctxName)
 	cfg.User, cfg.Pass = *user, *pass
 	cfg.Brain = brain.DefaultConfig()
+	// As the phone apps run it (mobile.config): the leader's flows shared with
+	// up to two proven paths of its #group, sweeps with the catalogue's probe,
+	// memory of each network across restarts.
+	cfg.Brain.Spread = 3
+	cfg.ProbeURL = defaultProbeURL
+	if len(cat.ProbeURLs) > 0 {
+		cfg.ProbeURL = cat.ProbeURLs[0]
+	}
+	cfg.MemoryFile = *memory
 	if *verbose {
 		cfg.Log = logger.Printf
 	}
@@ -80,6 +100,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		steer(os.Stdin, sb, logger)
+		logger.Printf("stdin closed: host gone, exiting")
+		stop()
+	}()
 	if *admin != "" {
 		go func() {
 			if err := sb.ServeAdmin(ctx, *admin); err != nil {
@@ -87,9 +112,51 @@ func main() {
 			}
 		}()
 	}
-	if err := sb.Serve(ctx); err != nil {
+	err = sb.Serve(ctx)
+	if serr := sb.SaveMemory(); serr != nil {
+		logger.Printf("memory: %v", serr)
+	}
+	if err != nil && ctx.Err() == nil {
 		logger.Fatal(err)
 	}
+}
+
+// defaultProbeURL is mobile.DefaultProbeURL: the volume probe when the
+// catalogue names none.
+const defaultProbeURL = "https://speed.cloudflare.com/__down?bytes=262144"
+
+// steer reads the host's commands, one per line, until r ends.
+func steer(r io.Reader, sb *switchboard.Switchboard, logger *log.Logger) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		cmd, arg, _ := strings.Cut(strings.TrimSpace(sc.Text()), " ")
+		switch cmd {
+		case "net":
+			sb.SetNetwork(contextName(arg))
+		case "blocked":
+			sb.SetBlocked(strings.TrimSpace(arg) == "1")
+		case "save":
+			if err := sb.SaveMemory(); err != nil {
+				logger.Printf("memory: %v", err)
+			}
+		case "":
+		default:
+			logger.Printf("unknown command %q", cmd)
+		}
+	}
+}
+
+// contextName is mobile.contextName: the apps' network names onto the core's
+// network keys ("wifi" or "wifi:<gateway hash>", "cell", "wired").
+func contextName(network string) string {
+	n := strings.ToLower(strings.TrimSpace(network))
+	switch n {
+	case "cellular", "mobile":
+		return "cell"
+	case "ethernet":
+		return "wired"
+	}
+	return n
 }
 
 // protector hands each path socket to the VPN process for VpnService.protect
