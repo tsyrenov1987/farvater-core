@@ -247,6 +247,12 @@ func dialSecureVia(ctx context.Context, g *hsGate, s PathSpec, http11, paced boo
 	name := s.ServerSNI()
 	var slot time.Time
 	var err error
+	// A path to an address is asked before anything goes out to it; one to a
+	// host name once the connection shows which address it is.
+	ip := net.ParseIP(s.Host)
+	if s.TURN == nil && ip != nil && !g.admit(ip, name) {
+		return nil, ErrHandshakePaced
+	}
 	if paced {
 		if slot, err = g.reserve(ctx, name, s.Fingerprint); err != nil {
 			return nil, err
@@ -263,6 +269,15 @@ func dialSecureVia(ctx context.Context, g *hsGate, s PathSpec, http11, paced boo
 			g.cancel(name, slot) // no ClientHello went out
 		}
 		return nil, err
+	}
+	if s.TURN == nil && ip == nil {
+		if a, ok := c.RemoteAddr().(*net.TCPAddr); ok && !g.admit(a.IP, name) {
+			c.Close()
+			if paced {
+				g.cancel(name, slot)
+			}
+			return nil, ErrHandshakePaced
+		}
 	}
 	gap := g.begin(name)
 	var u *utls.UConn

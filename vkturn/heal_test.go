@@ -76,6 +76,8 @@ func (a testSessAddr) String() string { return string(a[:]) }
 
 const testPeerIdle = 3 * time.Second
 
+var testServerPads atomic.Bool
+
 func newTestServer(t *testing.T, psk []byte) *testServer {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -91,7 +93,13 @@ func newTestServer(t *testing.T, psk []byte) *testServer {
 			if err != nil {
 				return
 			}
+			// A server before W-010 does not read RTP padding: such a frame
+			// does not open. One since does, and answers it in kind.
 			sid, payload, err := sealer.Open(buf[:n])
+			padded := false
+			if testServerPads.Load() {
+				sid, payload, padded, err = sealer.OpenPad(buf[:n])
+			}
 			if err != nil {
 				continue
 			}
@@ -111,7 +119,11 @@ func newTestServer(t *testing.T, psk []byte) *testServer {
 				s.peers[sid] = append(s.peers[sid], me)
 			}
 			if len(payload) == 0 { // keepalive: echo it like the server does
-				pc.WriteTo(sealer.Seal(nil, me.st, sid, nil), from)
+				if padded {
+					pc.WriteTo(sealer.SealPad(nil, me.st, sid, nil), from)
+				} else {
+					pc.WriteTo(sealer.Seal(nil, me.st, sid, nil), from)
+				}
 			}
 			s.mu.Unlock()
 			if len(payload) > 0 {
@@ -218,8 +230,11 @@ func (s *testServer) SetWriteDeadline(time.Time) error { return nil }
 func fastHeal(t *testing.T) {
 	old := []time.Duration{healEvery, chanSilent, fresh, stallAfter, giveUp, retryFirst}
 	healEvery, chanSilent, fresh, stallAfter, giveUp, retryFirst = 200*time.Millisecond, 3*time.Second, 2*time.Second, 2*time.Second, 30*time.Second, time.Second
+	gap := openGap
+	openGap = func() time.Duration { return 0 }
 	t.Cleanup(func() {
 		healEvery, chanSilent, fresh, stallAfter, giveUp, retryFirst = old[0], old[1], old[2], old[3], old[4], old[5]
+		openGap = gap
 	})
 }
 
@@ -251,6 +266,12 @@ func openTest(t *testing.T, tweak ...func()) (*Tunnel, *testServer, net.Conn) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tun.Close() })
+	// The session starts on the first channel up; the tests want both.
+	for dl := time.Now().Add(5 * time.Second); tun.Channels() < 2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(dl) {
+			t.Fatalf("channels %d, want 2", tun.Channels())
+		}
+	}
 	c, err := tun.Dial(context.Background(), "127.0.0.1:2090")
 	if err != nil {
 		t.Fatal(err)

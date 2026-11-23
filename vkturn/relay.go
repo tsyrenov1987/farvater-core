@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	mrand "math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ type channel struct {
 	st       *Stream
 	wmu      sync.Mutex // one sender at a time: st's seq/ts and the wire order (FV-012)
 	pace     *pacer
+	weight   float64 // its share of a light load, see pick
 	sent     atomic.Int64
 	recv     atomic.Int64
 	errs     atomic.Int32 // writes failed in a row
@@ -55,10 +57,13 @@ var (
 
 // slot is one creds entry and the channel it carries, if any.
 // timings are the heal knobs, copied into each conn when it opens.
-type timings struct{ every, silent, fresh, stall, giveUp, retryFirst, retryMax time.Duration }
+type timings struct {
+	every, silent, fresh, stall, giveUp, retryFirst, retryMax time.Duration
+	ka, kaJitter, kaAfterProbe                                time.Duration
+}
 
 func curTimings() timings {
-	return timings{healEvery, chanSilent, fresh, stallAfter, giveUp, retryFirst, retryMax}
+	return timings{healEvery, chanSilent, fresh, stallAfter, giveUp, retryFirst, retryMax, kaEvery, kaJitter, kaAfterProbe}
 }
 
 type slot struct {
@@ -85,7 +90,20 @@ type relayConn struct {
 	rr     atomic.Uint32
 	heals  atomic.Int32
 	echo   atomic.Bool // the server answers keepalives
+	pad    atomic.Bool // and reads RTP padding: it answered a padded keepalive in kind
 	tm     timings
+}
+
+// The channels of one session are not opened in one burst (W-002): the first
+// at once, each next one openGap after the one before. The session starts on
+// the first that comes up and the rest join it as they do. A variable so
+// tests can run without the wait.
+var openGap = func() time.Duration { return 250*time.Millisecond + mrand.N(650*time.Millisecond) }
+
+type opened struct {
+	i   int
+	ch  *channel
+	err error
 }
 
 // dialRelays opens one channel per creds entry; channels that fail are
@@ -102,71 +120,94 @@ func dialRelays(ctx context.Context, server string, psk []byte, creds []Creds, b
 	}
 	c := &relayConn{sealer: sealer, server: srv, bits: bitsPerChan, in: make(chan []byte, 4096), done: make(chan struct{}), tm: curTimings()}
 	rand.Read(c.sid[:])
-	chans := make([]*channel, len(creds))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	abandoned := false
-	var firstErr error
-	for i, cr := range creds {
-		c.slots = append(c.slots, &slot{creds: cr, backoff: c.tm.retryFirst})
-		wg.Add(1)
-		go func(i int, cr Creds) {
-			defer wg.Done()
-			ch, err := openChannel(cr, srv, bitsPerChan)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
+	none := make([]*channel, len(creds))
+	c.chans.Store(&none)
+	for _, cr := range creds {
+		c.slots = append(c.slots, &slot{creds: cr, backoff: c.tm.retryFirst, fixing: true})
+	}
+	res := make(chan opened, len(creds))
+	gaps := make([]time.Duration, len(creds))
+	for i := 1; i < len(gaps); i++ {
+		gaps[i] = openGap()
+	}
+	go func() {
+		for i, cr := range creds {
+			if gaps[i] > 0 {
+				t := time.NewTimer(gaps[i])
+				select {
+				case <-t.C:
+				case <-c.done:
+					t.Stop()
 				}
-				mu.Unlock()
-				return
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if abandoned {
-				ch.close()
-				return
+			if c.closed() {
+				res <- opened{i: i, err: net.ErrClosed}
+				continue
 			}
-			chans[i] = ch
-		}(i, cr)
-	}
-	all := make(chan struct{})
-	go func() { wg.Wait(); close(all) }()
-	select {
-	case <-all:
-	case <-ctx.Done():
-		mu.Lock()
-		abandoned = true
-		for _, ch := range chans {
-			if ch != nil {
-				ch.close()
-			}
+			go func() {
+				ch, err := openChannel(cr, srv, bitsPerChan)
+				res <- opened{i, ch, err}
+			}()
 		}
-		mu.Unlock()
-		return nil, ctx.Err()
-	}
-	up := 0
-	for i, ch := range chans {
-		if ch != nil {
-			up++
-		} else {
-			c.slots[i].nextTry = time.Now().Add(c.tm.retryFirst)
-		}
-	}
-	if up == 0 {
-		// Say why: a quota the relay answers with (486), a credential it no
-		// longer takes (401), or no answer at all read very differently.
-		return nil, fmt.Errorf("vkturn: no relay allocation came up: %w", firstErr)
-	}
-	c.chans.Store(&chans)
-	c.heard.Store(time.Now().UnixNano())
-	for _, ch := range chans {
-		if ch != nil {
-			c.start(ch)
+	}()
+	// Say why when none comes up: a quota the relay answers with (486), a
+	// credential it no longer takes (401), or no answer at all read very
+	// differently.
+	var firstErr error
+	for left := len(creds); left > 0; left-- {
+		select {
+		case r := <-res:
+			if !c.join(r) {
+				if firstErr == nil {
+					firstErr = r.err
+				}
+				continue
+			}
+			c.heard.Store(time.Now().UnixNano())
+			go func(left int) {
+				for ; left > 0; left-- {
+					c.join(<-res)
+				}
+			}(left - 1)
+			go c.heal()
+			return c, nil
+		case <-ctx.Done():
+			c.Close()
+			go func(left int) {
+				for ; left > 0; left-- {
+					c.join(<-res)
+				}
+			}(left)
+			return nil, ctx.Err()
 		}
 	}
-	go c.heal()
-	return c, nil
+	c.Close()
+	return nil, fmt.Errorf("vkturn: no relay allocation came up: %w", firstErr)
+}
+
+// join puts a channel the session was opened with into its slot and reports
+// whether it did. One that failed is left to heal, as a channel that died is;
+// one that comes up after the session closed is given back.
+func (c *relayConn) join(r opened) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sl := c.slots[r.i]
+	sl.fixing = false
+	if c.closed() {
+		if r.ch != nil {
+			r.ch.close()
+		}
+		return false
+	}
+	if r.err != nil {
+		sl.nextTry = time.Now().Add(c.tm.retryFirst)
+		return false
+	}
+	next := append([]*channel(nil), *c.chans.Load()...)
+	next[r.i] = r.ch
+	c.chans.Store(&next)
+	c.start(r.ch)
+	return true
 }
 
 func (c *relayConn) start(ch *channel) {
@@ -289,7 +330,8 @@ func openChannel(cr Creds, srv *net.UDPAddr, bits int) (*channel, error) {
 		pc.Close()
 		return nil, err
 	}
-	ch := &channel{creds: cr, underlay: pc, client: cl, relay: relay, st: NewStream(), pace: newPacer(bits)}
+	ch := &channel{creds: cr, underlay: pc, client: cl, relay: relay, st: NewStream(), pace: newPacer(bits),
+		weight: 0.5 + 0.5*mrand.Float64()}
 	ch.lastRecv.Store(time.Now().UnixNano())
 	return ch, nil
 }
@@ -328,10 +370,21 @@ func (c *relayConn) Stats() (sent, recv []int64) {
 }
 
 func (c *relayConn) send(ch *channel, payload []byte) error {
+	return c.sendPkt(ch, payload, false)
+}
+
+// sendPkt is send; pad adds RTP padding, which only a server since W-010
+// reads.
+func (c *relayConn) sendPkt(ch *channel, payload []byte, pad bool) error {
 	n := len(payload) + Overhead
 	ch.pace.take(n) // outside wmu: a paced sender must not hold up the others' lock
 	ch.wmu.Lock()
-	pkt := c.sealer.Seal(make([]byte, 0, n), ch.st, c.sid, payload)
+	var pkt []byte
+	if pad {
+		pkt = c.sealer.SealPad(make([]byte, 0, n+MaxPad), ch.st, c.sid, payload)
+	} else {
+		pkt = c.sealer.Seal(make([]byte, 0, n), ch.st, c.sid, payload)
+	}
 	_, err := ch.relay.WriteTo(pkt, c.server)
 	ch.wmu.Unlock()
 	ch.sent.Add(int64(len(pkt)))
@@ -351,9 +404,12 @@ func (c *relayConn) readLoop(ch *channel) {
 			return
 		}
 		ch.recv.Add(int64(n))
-		sid, payload, err := c.sealer.Open(buf[:n])
+		sid, payload, padded, err := c.sealer.OpenPad(buf[:n])
 		if err != nil || sid != c.sid {
 			continue
+		}
+		if padded {
+			c.pad.Store(true)
 		}
 		now := time.Now().UnixNano()
 		ch.lastRecv.Store(now)
@@ -369,15 +425,39 @@ func (c *relayConn) readLoop(ch *channel) {
 	}
 }
 
+// kaEvery is the mean keepalive interval and kaJitter how far one may fall
+// to either side of it (W-002: an idle channel is not a packet every 5.0 s).
+// The longest stays well under the server's peerIdle (15 s) and chanSilent.
+// padProbe: until the server is known to read RTP padding, this keepalive of
+// a channel and every padProbe-th after it goes out padded. A server since
+// W-010 answers it padded, and from then on every keepalive of the session is
+// padded, each of its own size; an older server drops it (the frame does not
+// open), so the next plain one follows after kaAfterProbe.
+var (
+	kaEvery      = 5 * time.Second
+	kaJitter     = 1500 * time.Millisecond
+	kaAfterProbe = 2 * time.Second
+)
+
+const padProbe = 12
+
 // keepalive lets the server learn every channel's relay address and keeps
 // it fresh even while the session is idle.
 func (c *relayConn) keepalive(ch *channel) {
-	t := time.NewTicker(5 * time.Second)
+	t := time.NewTimer(0)
 	defer t.Stop()
-	for {
-		if c.send(ch, nil) != nil {
+	<-t.C
+	for i := 0; ; i++ {
+		pad := c.pad.Load()
+		probe := !pad && c.echo.Load() && i%padProbe == 2
+		if c.sendPkt(ch, nil, pad || probe) != nil {
 			return
 		}
+		wait := c.tm.ka - c.tm.kaJitter + mrand.N(2*c.tm.kaJitter)
+		if probe {
+			wait = c.tm.kaAfterProbe + mrand.N(c.tm.kaAfterProbe/2)
+		}
+		t.Reset(wait)
 		select {
 		case <-c.done:
 			return
@@ -386,13 +466,21 @@ func (c *relayConn) keepalive(ch *channel) {
 	}
 }
 
-// pick returns the channel with the most pacing room, starting the scan
-// round-robin so equal channels share the load.
+// pick returns a channel with pacing room for a datagram, drawn by the
+// channels' weights, so the load is not split evenly (W-002: a call's streams
+// do not run at one rate) and yet no channel is left out: one that died
+// silently takes only its share of the datagrams until heal replaces it.
+// One the server has not been heard on for a third of chanSilent, while it
+// was on another, sits the draw out, so the loss heal has yet to see is not
+// the dead channel's whole share. When none has room it is the one with the
+// most, so at full load every channel still carries all its pacing allows.
 func (c *relayConn) pick() *channel {
 	chans := *c.chans.Load()
 	start := int(c.rr.Add(1))
 	var best, any *channel
-	bestLevel := 0.0
+	var room [16]*channel
+	n, sum, bestLevel := 0, 0.0, 0.0
+	quiet := c.heard.Load() - int64(c.tm.silent/3)
 	for i := 0; i < len(chans); i++ {
 		ch := chans[(start+i)%len(chans)]
 		if ch == nil {
@@ -404,8 +492,25 @@ func (c *relayConn) pick() *channel {
 		if ch.dead.Load() {
 			continue
 		}
-		if l := ch.pace.level(); best == nil || l > bestLevel {
+		l := ch.pace.level()
+		if best == nil || l > bestLevel {
 			best, bestLevel = ch, l
+		}
+		if l >= pickRoom && ch.weight > 0 && n < len(room) && ch.lastRecv.Load() >= quiet {
+			room[n] = ch
+			n++
+			sum += ch.weight
+		}
+	}
+	if n == 1 {
+		return room[0]
+	}
+	if n > 1 {
+		x := mrand.Float64() * sum
+		for _, ch := range room[:n] {
+			if x -= ch.weight; x < 0 {
+				return ch
+			}
 		}
 	}
 	if best == nil {
@@ -413,6 +518,10 @@ func (c *relayConn) pick() *channel {
 	}
 	return best
 }
+
+// pickRoom is the pacing room, in bytes, that makes a channel a candidate
+// for the weighted draw: a full datagram and its overhead.
+const pickRoom = mtu + Overhead + 64
 
 // WriteTo sends one KCP datagram. A send that fails is a lost datagram, which
 // KCP resends, never an error: kcp keeps the first write error it gets and

@@ -32,6 +32,13 @@ import (
 //
 // Wires that handshake once per flow (REALITY, plain TLS) are counted but not
 // held: two handshakes a minute would be the end of them.
+//
+// The names are also counted by the address they go to (W-004): the paths of
+// one entry differ only in the server name, and a client that sends one
+// address dozens of different names in a minute reads as a scan of it. So a
+// name the address has not had in hsWindow is refused (ErrHandshakePaced) once
+// hsAddrNames others have gone to it in that time, whatever the wire; a name
+// already among them goes on as before.
 
 // ErrHandshakePaced is returned instead of a connection when the handshake
 // was not made because of pacing. It says nothing about the path.
@@ -57,6 +64,9 @@ const (
 	// the same rate. The gap still holds.
 	hsSplitPerWindow = 12
 	hsFPHold         = 10 * time.Minute
+	// More than a sweep puts on one address at once (brain.SweepMax and its
+	// spread), so a sweep's probes are not the ones refused.
+	hsAddrNames = 12
 )
 
 type hsName struct {
@@ -77,6 +87,7 @@ func (h *hsName) perWindow() int {
 type hsGate struct {
 	mu     sync.Mutex
 	names  map[string]*hsName
+	addrs  map[string]map[string]time.Time // address → name → its last handshake there
 	now    func() time.Time
 	jitter func() time.Duration
 }
@@ -84,6 +95,7 @@ type hsGate struct {
 func newHSGate() *hsGate {
 	return &hsGate{
 		names:  map[string]*hsName{},
+		addrs:  map[string]map[string]time.Time{},
 		now:    time.Now,
 		jitter: func() time.Duration { return rand.N(hsGapJitter) },
 	}
@@ -146,6 +158,7 @@ func (g *hsGate) forget() {
 		}
 	}
 	g.names = map[string]*hsName{}
+	g.addrs = map[string]map[string]time.Time{}
 	for n, l := range limits {
 		g.names[n] = &hsName{limit: l}
 	}
@@ -243,6 +256,36 @@ func (g *hsGate) cancel(name string, slot time.Time) {
 			return
 		}
 	}
+}
+
+// admit notes a handshake with name about to go to the address ip and reports
+// whether it may: not when the address would have had more than hsAddrNames
+// different names in hsWindow. A loopback address is on no filter's way.
+func (g *hsGate) admit(ip net.IP, name string) bool {
+	if ip == nil || ip.IsLoopback() {
+		return true
+	}
+	addr := ip.String()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	seen := g.addrs[addr]
+	if seen == nil {
+		seen = map[string]time.Time{}
+		g.addrs[addr] = seen
+	}
+	if _, ok := seen[name]; !ok {
+		for n, t := range seen {
+			if now.Sub(t) >= hsWindow {
+				delete(seen, n)
+			}
+		}
+		if len(seen) >= hsAddrNames {
+			return false
+		}
+	}
+	seen[name] = now
+	return true
 }
 
 // begin notes a handshake to name starting now and returns the milliseconds

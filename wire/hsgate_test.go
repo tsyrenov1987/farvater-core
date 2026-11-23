@@ -3,6 +3,7 @@ package wire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -367,5 +368,46 @@ func TestHandshakeGateAllow(t *testing.T) {
 	}
 	if err := reserveNow(g, "other.example", "chrome"); !errors.Is(err, ErrHandshakePaced) {
 		t.Fatalf("other name keeps hsPerWindow: %v", err)
+	}
+}
+
+// W-004: one address does not get more than hsAddrNames different server
+// names in a window, whatever the wire; the names it already had go on.
+func TestHandshakeGateNamesPerAddress(t *testing.T) {
+	g := newHSGate()
+	now := time.Unix(1000, 0)
+	g.now = func() time.Time { return now }
+	a, b := net.IPv4(203, 0, 113, 7), net.IPv4(203, 0, 113, 8)
+	name := func(i int) string { return fmt.Sprintf("n%d.example", i) }
+	for i := 0; i < hsAddrNames; i++ {
+		if !g.admit(a, name(i)) {
+			t.Fatalf("name %d refused under the limit", i)
+		}
+		now = now.Add(time.Second)
+	}
+	if g.admit(a, "one-more.example") {
+		t.Fatal("a name over the limit was let to the address")
+	}
+	if !g.admit(a, name(3)) {
+		t.Fatal("a name the address already had was refused")
+	}
+	if !g.admit(b, "one-more.example") {
+		t.Fatal("another address was held to this one's count")
+	}
+	if !g.admit(net.IPv4(127, 0, 0, 1), "x") || !g.admit(nil, "x") {
+		t.Fatal("loopback or no address counted")
+	}
+	// The oldest name leaves the window: one new name fits, not two. name(3)
+	// was renewed, so it is not among those that left.
+	now = time.Unix(1000, 0).Add(hsWindow + 500*time.Millisecond)
+	if !g.admit(a, "new-1.example") {
+		t.Fatal("no room after the oldest name left the window")
+	}
+	if g.admit(a, "new-2.example") {
+		t.Fatal("room for two when one name left")
+	}
+	g.forget()
+	if !g.admit(a, "new-2.example") {
+		t.Fatal("forget kept the address count")
 	}
 }
