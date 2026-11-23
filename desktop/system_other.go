@@ -25,3 +25,6 @@ func Off() error { return nil }
 var _ = netip.Addr{}
 
 func toolPath(name string) string { return name }
+
+// flushDNS is Windows' only: there the system's cache outlived the switch.
+func flushDNS() {}

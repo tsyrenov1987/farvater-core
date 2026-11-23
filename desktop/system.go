@@ -65,10 +65,13 @@ func pinResolver(servers []netip.Addr) {
 		return
 	}
 	var next atomic.Uint32
+	cache := newDNSCache() // a new network's servers start with nothing kept
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		d := wire.NewDialer(3 * time.Second)
-		s := servers[int(next.Add(1))%len(servers)]
-		return d.DialContext(ctx, network, netip.AddrPortFrom(s, 53).String())
+		return cache.conn(ctx, network, func(ctx context.Context) (net.Conn, error) {
+			d := wire.NewDialer(3 * time.Second)
+			s := servers[int(next.Add(1))%len(servers)]
+			return d.DialContext(ctx, network, netip.AddrPortFrom(s, 53).String())
+		}), nil
 	}}
 }
 

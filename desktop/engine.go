@@ -88,6 +88,7 @@ func Start(ctx context.Context, dev Packets, serve Conns, user, pass string, log
 		ep.Close()
 		st.Close()
 	}()
+	flushDNS() // the tunnel answers names now: forget the network's
 	return e, nil
 }
 

@@ -588,3 +588,6 @@ func systemDNS() []netip.Addr {
 
 // toolPath: launchd starts the service with the system's own PATH.
 func toolPath(name string) string { return name }
+
+// flushDNS is Windows' only: there the system's cache outlived the switch.
+func flushDNS() {}

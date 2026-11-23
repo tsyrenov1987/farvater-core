@@ -348,6 +348,19 @@ func setDNSPolicy(upstream []netip.Addr, logf func(string, ...any)) {
 
 func delDNSPolicy() { _ = registry.DeleteKey(registry.LOCAL_MACHINE, dnsPolicyKey) }
 
+var dnsFlush = windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache")
+
+// flushDNS empties Windows' name cache (ipconfig /flushdns). Once the tunnel
+// answers names (Start), names cached from the network before would have
+// apps dial real addresses, which reach the switchboard without their names
+// (no direct list, no CDN by name); going down, the tunnel's stand-in
+// addresses (TTL 60) would have them dial 100.64/10 with no tunnel left.
+func flushDNS() {
+	if dnsFlush.Find() == nil {
+		_, _, _ = dnsFlush.Call()
+	}
+}
+
 // defaultRoutes says which IPv4 default routes the machine has now; "" when
 // it has none. The tunnel's own are /1, so they are not in it.
 func defaultRoutes() (string, error) {
@@ -492,6 +505,7 @@ func (s *System) Down() {
 		s.dev.Close()
 	}
 	undoLAN(s.state)
+	flushDNS()
 	_ = os.Remove(filepath.Join(StateDir, "state.json"))
 }
 
@@ -504,6 +518,7 @@ func Off() error {
 		_ = json.Unmarshal(b, &st)
 		undoLAN(st)
 	}
+	flushDNS()
 	err := os.Remove(filepath.Join(StateDir, "state.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
