@@ -173,3 +173,32 @@ func TestJoinRoundTrip(t *testing.T) {
 		t.Fatal("short JOIN parsed")
 	}
 }
+
+// Legs of one name ending together: the stats handed to OnLegEnd are the
+// caller's own, not the map the bond keeps adding to (kilvaterd died on this
+// with "concurrent map iteration and map write").
+func TestBondLegEndStatsNotShared(t *testing.T) {
+	a, b := NewBond(), NewBond()
+	b.OnLegEnd = func(st LegStats) {
+		for i := 0; i < 2000; i++ {
+			for range st.Ends {
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	var xs []net.Conn
+	for i := 0; i < 16; i++ {
+		x, y := net.Pipe()
+		xs = append(xs, x)
+		wg.Add(2)
+		go func() { defer wg.Done(); a.RunLegNamed(x, false, "r") }()
+		go func() { defer wg.Done(); b.RunLegNamed(y, true, "r") }()
+	}
+	time.Sleep(50 * time.Millisecond)
+	for _, x := range xs {
+		go x.Close()
+	}
+	wg.Wait()
+	a.Close()
+	b.Close()
+}
