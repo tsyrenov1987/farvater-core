@@ -565,6 +565,8 @@ func (b *Bond) RunLegSpare(rw io.ReadWriteCloser, accept bool, name string, spar
 		a.add(st)
 	} else {
 		c := st
+		c.Ends = nil // st goes to OnLegEnd outside the lock: keep a map of our own
+		c.add(LegStats{Ends: st.Ends})
 		b.gone[l.name] = &c
 	}
 	cb, ok := b.OnLegEnd, l.accepted
