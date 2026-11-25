@@ -330,6 +330,14 @@ func ErrClass(err error) string {
 		return "timeout"
 	}
 	m := strings.ToLower(err.Error())
+	// An HTTP answer other than 200 on a leg (a CDN edge or the front in its
+	// way answering 502, 403, 429...) is named by its code: under "other" a
+	// leg refused by the CDN and one refused by the node read the same.
+	if i := strings.Index(m, "answered "); i >= 0 && len(m) >= i+12 {
+		if c := m[i+9 : i+12]; c[0] >= '1' && c[0] <= '5' && c[1] >= '0' && c[1] <= '9' && c[2] >= '0' && c[2] <= '9' {
+			return "http" + c
+		}
+	}
 	for _, w := range [][2]string{
 		{"quota", "quota"}, {"486", "quota"}, {"unauthorized", "auth"}, {"401", "auth"}, {"stale", "auth"},
 		{"no relay allocation", "alloc"}, {"all retransmissions", "noanswer"},

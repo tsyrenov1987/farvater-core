@@ -2,6 +2,7 @@ package wire
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"net"
 	"os"
@@ -31,6 +32,20 @@ func TestKilvaterLiveLab(t *testing.T) {
 	}
 	port, _ := strconv.Atoi(p)
 	upBytes, _ := strconv.Atoi(os.Getenv("KILLIVE_UP"))
+	// KILLIVE_CA: a PEM file the entry's certificate is verified against, for
+	// a stand on one machine with a certificate of its own (tools/kvrec).
+	if ca := os.Getenv("KILLIVE_CA"); ca != "" {
+		pem, err := os.ReadFile(ca)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			t.Fatal("KILLIVE_CA: no certificate in the file")
+		}
+		labRoots = pool
+		defer func() { labRoots = nil }()
+	}
 	if os.Getenv("KILLIVE_NORESUME") == "1" {
 		KilvaterResume = false
 		defer func() { KilvaterResume = true }()
@@ -45,6 +60,43 @@ func TestKilvaterLiveLab(t *testing.T) {
 	sess, err := w.Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// KILLIVE_FLOWS=n: n short flows one after another to an echo target
+	// (KILLIVE_TARGET), a request of 300–900 bytes and its answer each, a
+	// pause of up to KILLIVE_GAP_MS between them — what a page of small
+	// requests is to the tunnel, where the transfers above are one long flow.
+	if n, _ := strconv.Atoi(os.Getenv("KILLIVE_FLOWS")); n > 0 {
+		gap, _ := strconv.Atoi(os.Getenv("KILLIVE_GAP_MS"))
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				if sess, err = w.Dial(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := make([]byte, 300+i*37%600)
+			fctx, stop := context.WithCancel(ctx)
+			up := make(chan []byte)
+			got := &firstByte{start: time.Now(), at: make(chan time.Duration, 1)}
+			done := make(chan struct{})
+			go func() { sess.Run(fctx, Target{Host: host, Port: port}, req, up, got, nopMeter{}); close(done) }()
+			select {
+			case <-got.at:
+			case <-done:
+				t.Fatalf("flow %d ended with no answer", i)
+			}
+			close(up)
+			stop()
+			<-done
+			if gap > 0 {
+				time.Sleep(time.Duration(gap*(1+i%5)/5) * time.Millisecond)
+			}
+		}
+		t.Logf("%d flows done", n)
+		if idle, _ := strconv.Atoi(os.Getenv("KILLIVE_IDLE_S")); idle > 0 {
+			time.Sleep(time.Duration(idle) * time.Second) // the connection left to itself
+			t.Logf("idle %d s done", idle)
+		}
+		return
 	}
 	start := time.Now()
 	up := make(chan []byte)
