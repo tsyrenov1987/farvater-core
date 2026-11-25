@@ -306,7 +306,10 @@ func TestHealOneSilent(t *testing.T) {
 	var healed atomic.Bool
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		if !echoes(c, 3, 2*time.Second) {
+		// Until the client finds the deaf channel silent (chanSilent), KCP
+		// retransmits keep landing on it in turn and an echo may take that
+		// long; the stream is broken only if it outlives the detection.
+		if !echoes(c, 3, chanSilent+2*time.Second) {
 			t.Fatal("stream broke while one channel was still good")
 		}
 		if tun.Heals() >= 1 && tun.Channels() == 2 {
