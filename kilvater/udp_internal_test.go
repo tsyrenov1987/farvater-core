@@ -20,7 +20,7 @@ func TestUDPRefusesPrivateTargetByDefault(t *testing.T) {
 		upW.Close()
 		(&Server{}).udp(context.Background(), target, upR, &down, nil)
 
-		typ, body, err := ReadFrame(&down, nil)
+		typ, body, err := readSkipPad(&down)
 		if err != nil || typ != FrameClose || len(body) != 1 || body[0] != CloseForbidden {
 			t.Fatalf("%s: want CLOSE(2), got type=%d body=%v err=%v", target, typ, body, err)
 		}

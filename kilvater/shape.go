@@ -124,6 +124,44 @@ func newShaper(w io.Writer, mode PadMode, idle time.Duration) *Shaper {
 func (s *Shaper) WriteData(p []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.writeDataLocked(p)
+}
+
+// WriteDataThen is WriteData with tail, frames made already, sent in the
+// same Write as the last piece of p: the flow's last bytes and its CLOSE
+// leave as one record, not a record of 5 bytes after them (KS-009). The
+// pieces before the last are cut exactly as WriteData cuts them.
+func (s *Shaper) WriteDataThen(p, tail []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hw := &holdLast{w: s.w}
+	s.w = hw
+	err := s.writeDataLocked(p)
+	s.w = hw.w
+	if err != nil {
+		return err
+	}
+	_, err = s.w.Write(append(hw.held, tail...))
+	return err
+}
+
+// holdLast passes every Write on but the last, which it keeps.
+type holdLast struct {
+	w    io.Writer
+	held []byte
+}
+
+func (h *holdLast) Write(p []byte) (int, error) {
+	if h.held != nil {
+		if _, err := h.w.Write(h.held); err != nil {
+			return 0, err
+		}
+	}
+	h.held = append([]byte{}, p...)
+	return len(p), nil
+}
+
+func (s *Shaper) writeDataLocked(p []byte) error {
 	s.active = true
 	if s.early > 0 {
 		s.early--

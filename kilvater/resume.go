@@ -609,14 +609,24 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 			if len(rest) == 0 { // downEOF, and the client has been sent it all
 				se.mu.Unlock()
 				sh.Close() // stop idle PAD so CLOSE is the last frame
-				WriteFrame(down, FrameClose, []byte{CloseOK})
+				down.Write(CloseFrames(CloseOK))
 				return
 			}
 			if len(rest) > 32<<10 {
 				rest = rest[:32<<10]
 			}
 			chunk = append(chunk[:0], rest...)
+			last := se.downEOF && sent+uint64(len(chunk)) == se.down.End()
 			se.mu.Unlock()
+			if last {
+				// The target is done and this is the rest of it: the CLOSE
+				// goes out in the same record as the last bytes (KS-009).
+				sh.Close()
+				if sh.WriteDataThen(chunk, CloseFrames(CloseOK)) == nil {
+					ks.addDown(len(chunk))
+				}
+				return
+			}
 			if err := sh.WriteData(chunk); err != nil {
 				return
 			}

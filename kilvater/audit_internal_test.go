@@ -53,7 +53,7 @@ func TestTCPRefusesOwnAddress(t *testing.T) {
 	upR, upW := io.Pipe()
 	upW.Close()
 	s.tcp(context.Background(), ln.Addr().String(), upR, &down, nil)
-	typ, body, err := ReadFrame(&down, nil)
+	typ, body, err := readSkipPad(&down)
 	if err != nil || typ != FrameClose || len(body) != 1 || body[0] != CloseForbidden {
 		t.Fatalf("want CLOSE(2), got type=%d body=%v err=%v", typ, body, err)
 	}

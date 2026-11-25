@@ -331,7 +331,7 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 	case NetUDP:
 		s.udp(ctx, addr, up, down, ks)
 	default:
-		WriteFrame(down, FrameClose, []byte{1})
+		down.Write(CloseFrames(1))
 	}
 }
 
@@ -349,7 +349,7 @@ func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io
 	if err != nil {
 		s.log("dial %s: %v", addr, err)
 		s.Metrics.dialFail(closeCode(err))
-		WriteFrame(down, FrameClose, []byte{closeCode(err)})
+		down.Write(CloseFrames(closeCode(err)))
 		return
 	}
 	se := s.sess.add(key, remote, s.resumeWindow(), s.ResumeMaxBytesPerKey)
@@ -365,7 +365,7 @@ func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io
 // key that opened it.
 func (s *Server) resume(body []byte, label string, up io.Reader, down io.Writer, ks *keyStat) {
 	if len(body) < SessionIDLen+8 {
-		WriteFrame(down, FrameClose, []byte{CloseGone})
+		down.Write(CloseFrames(CloseGone))
 		return
 	}
 	var sid SessionID
@@ -374,13 +374,13 @@ func (s *Server) resume(body []byte, label string, up io.Reader, down io.Writer,
 	se := s.sess.get(sessKey{label, sid})
 	if se == nil {
 		s.sess.gone.Add(1)
-		WriteFrame(down, FrameClose, []byte{CloseGone})
+		down.Write(CloseFrames(CloseGone))
 		return
 	}
 	gen, upDone, err := se.attach(from)
 	if err != nil {
 		s.sess.gone.Add(1)
-		WriteFrame(down, FrameClose, []byte{CloseGone})
+		down.Write(CloseFrames(CloseGone))
 		return
 	}
 	s.sess.resumed.Add(1)
@@ -396,7 +396,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	if err != nil {
 		s.log("dial %s: %v", addr, err)
 		s.Metrics.dialFail(closeCode(err))
-		WriteFrame(down, FrameClose, []byte{closeCode(err)})
+		down.Write(CloseFrames(closeCode(err)))
 		return
 	}
 	defer remote.Close()
@@ -464,7 +464,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			}
 			if err != nil {
 				sh.Close() // stop idle PAD so CLOSE is the last frame
-				WriteFrame(down, FrameClose, []byte{0})
+				down.Write(CloseFrames(0))
 				cancel()
 				return
 			}
@@ -489,7 +489,7 @@ func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	if err != nil {
 		s.log("dial udp %s: %v", addr, err)
 		s.Metrics.dialFail(closeCode(err))
-		WriteFrame(down, FrameClose, []byte{closeCode(err)})
+		down.Write(CloseFrames(closeCode(err)))
 		return
 	}
 	defer remote.Close()
@@ -562,7 +562,7 @@ func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Wri
 				}
 			}
 			if err != nil {
-				WriteFrame(down, FrameClose, []byte{0})
+				down.Write(CloseFrames(0))
 				cancel()
 				return
 			}

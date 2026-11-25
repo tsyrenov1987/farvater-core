@@ -81,6 +81,17 @@ func WritePad(w io.Writer) error {
 	return WriteFrame(w, FramePad, make([]byte, 16+int(n[0])))
 }
 
+// CloseFrames is a CLOSE with a PAD of a random 24–279 bytes before it, to
+// go out in one Write: a CLOSE alone is a DATA frame of 5 bytes, a record
+// of one fixed size at the end of every flow (KS-009). Every client skips a
+// PAD wherever it comes, so the CLOSE reads as before.
+func CloseFrames(code byte) []byte {
+	var n [1]byte
+	rand.Read(n[:])
+	b := AppendFrame(make([]byte, 0, 290), FramePad, make([]byte, 24+int(n[0])))
+	return AppendFrame(b, FrameClose, []byte{code})
+}
+
 // ReadFrame reads one frame into buf (grown as needed) and returns its type and body.
 func ReadFrame(r io.Reader, buf []byte) (byte, []byte, error) {
 	var h [4]byte

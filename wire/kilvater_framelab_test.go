@@ -138,7 +138,22 @@ func (f *frameTally) snapshot() map[string]int {
 type loggedConn struct {
 	tallyConn
 	wl *writeLog
+	rl *writeLog // the frames each Read carried: a Read of tls.Conn never spans two records
 	mu sync.Mutex
+}
+
+func (c *loggedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.rl == nil {
+		c.down.feed(p[:n])
+		return n, err
+	}
+	before := c.down.snapshot()
+	c.down.feed(p[:n])
+	if n > 0 {
+		c.rl.add(c.down, before)
+	}
+	return n, err
 }
 
 func (c *loggedConn) Write(p []byte) (int, error) {
@@ -173,6 +188,7 @@ func TestKilvaterFrameLab(t *testing.T) {
 	}
 	up, down := &frameTally{n: map[string]int{}, skip: 24}, &frameTally{n: map[string]int{}}
 	wl := &writeLog{n: map[string]int{}}
+	rl := &writeLog{n: map[string]int{}}
 	tlsDial := func(ctx context.Context) (net.Conn, error) {
 		rc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		if err != nil {
@@ -183,7 +199,7 @@ func TestKilvaterFrameLab(t *testing.T) {
 			rc.Close()
 			return nil, err
 		}
-		return &loggedConn{tallyConn: tallyConn{tc, up, down}, wl: wl}, nil
+		return &loggedConn{tallyConn: tallyConn{tc, up, down}, wl: wl, rl: rl}, nil
 	}
 	spec := kilTestSpec(os.Getenv("KILFRAME_KEY"))
 	spec.Fingerprint = ""
@@ -228,7 +244,7 @@ func TestKilvaterFrameLab(t *testing.T) {
 			time.Sleep(time.Duration(30*(1+i%5)) * time.Millisecond)
 		}
 		time.Sleep(300 * time.Millisecond)
-		t.Logf("%d flows\n  frames down:%s\n  frames up:%s\n  client writes:%s", nf, down, up, wl)
+		t.Logf("%d flows\n  frames down:%s\n  frames up:%s\n  client writes:%s\n  server records:%s", nf, down, up, wl, rl)
 		return
 	}
 	n, _ := strconv.Atoi(os.Getenv("KILFRAME_UP"))

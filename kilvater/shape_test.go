@@ -219,3 +219,77 @@ func TestShaperSitePieces(t *testing.T) {
 		t.Fatalf("%d full pieces and %d short ones, want 100 and 50", full, short)
 	}
 }
+
+// writeRec keeps each Write apart, as each would be one TLS record.
+type writeRec struct{ w [][]byte }
+
+func (r *writeRec) Write(p []byte) (int, error) {
+	r.w = append(r.w, append([]byte{}, p...))
+	return len(p), nil
+}
+
+// KS-009: the last bytes of a flow and its CLOSE leave in one Write, the
+// CLOSE behind a PAD, and a reader gets the same bytes and then the CLOSE.
+func TestWriteDataThenCloseInLastWrite(t *testing.T) {
+	for _, mode := range []PadMode{PadOff, PadModerate, PadHeavy, PadSite} {
+		for _, n := range []int{1, 700, 5000, 40000} {
+			rec := &writeRec{}
+			sh := NewShaper(rec, mode)
+			sh.Close()
+			p := bytes.Repeat([]byte{7}, n)
+			if err := sh.WriteDataThen(p, CloseFrames(CloseOK)); err != nil {
+				t.Fatal(err)
+			}
+			last := rec.w[len(rec.w)-1]
+			if !bytes.HasSuffix(last, []byte{FrameClose, 0, 0, 1, CloseOK}) || len(last) < 5+4+24+1 {
+				t.Fatalf("%v n=%d: last write %d bytes, not data+PAD+CLOSE", mode, n, len(last))
+			}
+			r := bytes.NewReader(bytes.Join(rec.w, nil))
+			var got []byte
+			var buf []byte
+			for {
+				typ, body, err := ReadFrame(r, buf)
+				if err != nil {
+					t.Fatalf("%v n=%d: %v", mode, n, err)
+				}
+				if typ == FrameData {
+					got = append(got, body...)
+				}
+				if typ == FrameClose {
+					if len(body) != 1 || body[0] != CloseOK || r.Len() != 0 {
+						t.Fatalf("%v n=%d: bad CLOSE", mode, n)
+					}
+					break
+				}
+				buf = body[:0]
+			}
+			if !bytes.Equal(got, p) {
+				t.Fatalf("%v n=%d: got %d bytes", mode, n, len(got))
+			}
+		}
+	}
+}
+
+func TestCloseFramesSizeVaries(t *testing.T) {
+	seen := map[int]bool{}
+	for range 200 {
+		b := CloseFrames(CloseDialFail)
+		if b[0] != FramePad || len(b) < 4+24+5 || len(b) > 4+279+5 {
+			t.Fatalf("bad CloseFrames len %d", len(b))
+		}
+		seen[len(b)] = true
+	}
+	if len(seen) < 50 {
+		t.Fatalf("only %d sizes", len(seen))
+	}
+}
+
+// readSkipPad reads the next frame that is not a PAD, as every client does.
+func readSkipPad(r io.Reader) (byte, []byte, error) {
+	for {
+		typ, body, err := ReadFrame(r, nil)
+		if err != nil || typ != FramePad {
+			return typ, body, err
+		}
+	}
+}
