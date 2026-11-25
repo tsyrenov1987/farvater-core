@@ -92,7 +92,30 @@ func (r h2BodyReader) Read(p []byte) (int, error) {
 	n := copy(p[:min(len(p), b.piece)], b.buf)
 	b.buf = b.buf[:copy(b.buf, b.buf[n:])]
 	b.cond.Broadcast()
+	if len(b.buf) == 0 && b.werr == io.EOF {
+		// The last of the body and its end together: the Transport puts
+		// END_STREAM on this DATA frame instead of an empty one of its own,
+		// one record where there were two.
+		return n, io.EOF
+	}
 	return n, nil
+}
+
+// WriteClose writes p and ends the body in one step, so a Read cannot take p
+// before the end is known and the two leave as one DATA frame (see Read).
+func (b *h2Body) WriteClose(p []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rerr != nil {
+		return b.rerr
+	}
+	if b.werr != nil {
+		return io.ErrClosedPipe
+	}
+	b.buf = append(b.buf, p...)
+	b.werr = io.EOF
+	b.cond.Broadcast()
+	return nil
 }
 
 func (r h2BodyReader) Close() error {

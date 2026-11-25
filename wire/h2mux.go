@@ -685,6 +685,22 @@ func (s *h2MuxStream) CloseWrite() error {
 	return s.up.Close()
 }
 
+// WriteClose writes p as the last of the request body and ends it. With a
+// gathering body the two go out as one DATA frame carrying END_STREAM;
+// through a pipe they stay a write and a close.
+func (s *h2MuxStream) WriteClose(p []byte) error {
+	if s.up == nil {
+		return io.ErrClosedPipe
+	}
+	if b, ok := s.up.(*h2Body); ok {
+		return b.WriteClose(p)
+	}
+	if _, err := s.Write(p); err != nil {
+		return err
+	}
+	return s.up.Close()
+}
+
 func (s *h2MuxStream) Close() error {
 	if s.up != nil {
 		s.up.Close()

@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +88,68 @@ type tallyConn struct {
 	up, down *frameTally
 }
 
+// writeLog names the frames each Write of the client carried: one Write is
+// one TLS record (or more, past 16 KiB), which is what an observer counts.
+type writeLog struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (l *writeLog) add(f *frameTally, before map[string]int) {
+	f.mu.Lock()
+	diff := []string{}
+	for k, v := range f.n {
+		if d := v - before[k]; d > 0 {
+			diff = append(diff, fmt.Sprintf("%dx %s", d, strings.Join(strings.Fields(k), " ")))
+		}
+	}
+	f.mu.Unlock()
+	sort.Strings(diff)
+	l.mu.Lock()
+	l.n[strings.Join(diff, " + ")]++
+	l.mu.Unlock()
+}
+
+func (l *writeLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keys := make([]string, 0, len(l.n))
+	for k := range l.n {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return l.n[keys[i]] > l.n[keys[j]] })
+	s := ""
+	for _, k := range keys {
+		s += fmt.Sprintf("\n    %5d  %s", l.n[k], k)
+	}
+	return s
+}
+
+func (f *frameTally) snapshot() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := make(map[string]int, len(f.n))
+	for k, v := range f.n {
+		m[k] = v
+	}
+	return m
+}
+
+type loggedConn struct {
+	tallyConn
+	wl *writeLog
+	mu sync.Mutex
+}
+
+func (c *loggedConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	before := c.up.snapshot()
+	c.up.feed(p)
+	c.wl.add(c.up, before)
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
 func (c tallyConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.down.feed(p[:n])
@@ -109,6 +172,7 @@ func TestKilvaterFrameLab(t *testing.T) {
 		t.Skip("needs a stand: KILFRAME_ADDR")
 	}
 	up, down := &frameTally{n: map[string]int{}, skip: 24}, &frameTally{n: map[string]int{}}
+	wl := &writeLog{n: map[string]int{}}
 	tlsDial := func(ctx context.Context) (net.Conn, error) {
 		rc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		if err != nil {
@@ -119,7 +183,7 @@ func TestKilvaterFrameLab(t *testing.T) {
 			rc.Close()
 			return nil, err
 		}
-		return tallyConn{tc, up, down}, nil
+		return &loggedConn{tallyConn: tallyConn{tc, up, down}, wl: wl}, nil
 	}
 	spec := kilTestSpec(os.Getenv("KILFRAME_KEY"))
 	spec.Fingerprint = ""
@@ -137,6 +201,36 @@ func TestKilvaterFrameLab(t *testing.T) {
 	}
 	host, p, _ := net.SplitHostPort(os.Getenv("KILFRAME_TARGET"))
 	port, _ := strconv.Atoi(p)
+	// KILFRAME_FLOWS=n: n short flows, as in TestKilvaterLiveLab, and the
+	// client's writes named frame by frame.
+	if nf, _ := strconv.Atoi(os.Getenv("KILFRAME_FLOWS")); nf > 0 {
+		for i := 0; i < nf; i++ {
+			if i > 0 {
+				if sess, err = w.Dial(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := make([]byte, 300+i*37%600)
+			fctx, stop := context.WithCancel(ctx)
+			upc := make(chan []byte)
+			got := &firstByte{start: time.Now(), at: make(chan time.Duration, 1)}
+			done := make(chan struct{})
+			go func() { sess.Run(fctx, Target{Host: host, Port: port}, req, upc, got, nopMeter{}); close(done) }()
+			select {
+			case <-got.at:
+			case <-done:
+				t.Fatalf("flow %d ended with no answer", i)
+			}
+			time.Sleep(20 * time.Millisecond) // the rest of the answer
+			close(upc)
+			stop()
+			<-done
+			time.Sleep(time.Duration(30*(1+i%5)) * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		t.Logf("%d flows\n  frames down:%s\n  frames up:%s\n  client writes:%s", nf, down, up, wl)
+		return
+	}
 	n, _ := strconv.Atoi(os.Getenv("KILFRAME_UP"))
 	src := make(chan []byte)
 	done := make(chan struct{})

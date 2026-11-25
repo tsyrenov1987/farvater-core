@@ -166,6 +166,7 @@ func TestH2ShaperChromePriorities(t *testing.T) {
 	write(g.request(7, true, 16384, goRequest("GET", "/i.png", "u=2, i")...))
 	serverEnds(t, s, c, 3, 5, 7)
 	write(g.request(9, false, 16384, goRequest("POST", "/connect", "u=1, i")...))
+	s.flushHeld() // the POST's HEADERS wait for a body this test never sends
 
 	for _, f := range readShaped(t, c.all()) {
 		h, ok := f.(*http2.MetaHeadersFrame)

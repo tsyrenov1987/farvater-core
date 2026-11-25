@@ -160,7 +160,9 @@ type h2Shaper struct {
 	encBuf  bytes.Buffer
 	block   []byte // a header block gathered across CONTINUATION frames
 	blockID uint32
-	blockES bool // END_STREAM was on the block's HEADERS frame
+	blockES bool        // END_STREAM was on the block's HEADERS frame
+	hdrHeld []byte      // a request's HEADERS waiting for its first DATA (see holdHeaders)
+	hdrT    *time.Timer // sends hdrHeld alone if no DATA comes in time
 
 	// Streams the priorities are worked out from. The read side sees the
 	// server end them.
@@ -200,6 +202,12 @@ func (s *h2Shaper) Write(p []byte) (int, error) {
 		b = s.wbuf
 	}
 	out := s.out[:0]
+	if len(s.hdrHeld) > 0 {
+		out = append(out, s.hdrHeld...)
+		s.hdrHeld = s.hdrHeld[:0]
+		s.hdrT.Stop()
+	}
+	hold := s.preface && holdHeaders(b)
 	if !s.preface {
 		if len(b) < len(http2.ClientPreface) {
 			s.keep(b)
@@ -236,6 +244,19 @@ func (s *h2Shaper) Write(p []byte) (int, error) {
 		b = b[9+n:]
 	}
 	s.keep(b)
+	if hold && len(out) > 0 {
+		// The HEADERS of a request with a body wait for the body's first
+		// DATA and leave in one write with it, as a browser's small POST
+		// does, not as a record of their own (KS-009).
+		s.hdrHeld = append(s.hdrHeld[:0], out...)
+		s.out = out[:0]
+		if s.hdrT == nil {
+			s.hdrT = time.AfterFunc(h2HeaderHold, s.flushHeld)
+		} else {
+			s.hdrT.Reset(h2HeaderHold)
+		}
+		return len(p), nil
+	}
 	if len(out) > 0 {
 		if _, err := s.Conn.Write(out); err != nil {
 			s.werr = err
@@ -244,6 +265,37 @@ func (s *h2Shaper) Write(p []byte) (int, error) {
 	}
 	s.out = out[:0]
 	return len(p), nil
+}
+
+// h2HeaderHold is how long a request's HEADERS wait for the first DATA of
+// its body. The Transport writes that DATA as soon as the body has bytes,
+// so in practice the wait ends within microseconds.
+const h2HeaderHold = 4 * time.Millisecond
+
+// holdHeaders reports whether b, one Write of the Transport, is exactly one
+// whole HEADERS frame that ends its block but not its stream: the start of
+// a request whose body follows.
+func holdHeaders(b []byte) bool {
+	if len(b) < 9 {
+		return false
+	}
+	n := int(b[0])<<16 | int(b[1])<<8 | int(b[2])
+	return len(b) == 9+n && b[3] == h2FrameHeaders &&
+		b[4]&h2FlagEndHeaders != 0 && b[4]&h2FlagEndStream == 0
+}
+
+// flushHeld sends held HEADERS that no DATA came to join.
+func (s *h2Shaper) flushHeld() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if len(s.hdrHeld) == 0 || s.werr != nil {
+		return
+	}
+	_, err := s.Conn.Write(s.hdrHeld)
+	s.hdrHeld = s.hdrHeld[:0]
+	if err != nil {
+		s.werr = err
+	}
 }
 
 // keep holds b, the unfinished tail of what was written, for the next Write.

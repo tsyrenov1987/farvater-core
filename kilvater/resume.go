@@ -179,6 +179,24 @@ func (s *Shaper) WriteFrame(typ byte, body []byte) error {
 	return WriteFrame(s.w, typ, body)
 }
 
+// EndFrames is what a client sends when it is done with a resumable flow: a
+// PAD of a random size, then END, as one piece, so the last record of a flow
+// is neither a fixed size nor one of 4 bytes. A server of any version skips
+// the PAD and reads END as before.
+func EndFrames() []byte {
+	var n [1]byte
+	rand.Read(n[:])
+	b := AppendFrame(make([]byte, 0, 300), FramePad, make([]byte, 24+int(n[0])))
+	return AppendFrame(b, FrameEnd, nil)
+}
+
+// WriteRaw writes b, frames made already, under the shaper's lock.
+func (s *Shaper) WriteRaw(w func([]byte) error, b []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return w(b)
+}
+
 // writeAckPad writes an ACK and a PAD in one Write, so the ACK that opens a
 // stream is not a record of one fixed size.
 func writeAckPad(w io.Writer, taken uint64) error {

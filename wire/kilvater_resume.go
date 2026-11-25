@@ -363,7 +363,16 @@ func (r *kilResume) Close() error {
 	// path, that does not answer.
 	time.AfterFunc(kilEndWait, func() { st.Close() })
 	go func() {
-		sh.WriteFrame(kilvater.FrameEnd, nil)
+		end := kilvater.EndFrames()
+		if wc, ok := st.(interface{ WriteClose([]byte) error }); ok {
+			// END and the end of the request body as one DATA frame with
+			// END_STREAM: one record at the close of a flow, not two small
+			// ones (KS-009).
+			sh.WriteRaw(wc.WriteClose, end)
+			sh.Close()
+			return
+		}
+		sh.WriteRaw(func(b []byte) error { _, err := st.Write(b); return err }, end)
 		sh.Close()
 		if cw, ok := st.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
