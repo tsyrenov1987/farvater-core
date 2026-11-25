@@ -294,7 +294,7 @@ func (r *kilResume) Read(p []byte) (int, error) {
 			}
 			r.taken += uint64(len(body))
 			t, ack := r.taken, false
-			if r.peer && t-r.ackedDown >= kilvater.ResumeAckStep {
+			if r.peer && t-r.ackedDown >= kilvater.ResumeAckStepDown {
 				r.ackedDown, ack = t, true
 			}
 			r.mu.Unlock()

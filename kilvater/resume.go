@@ -46,9 +46,20 @@ const (
 	// come to ~10 (docs/KILVATER.md §8). The step is the receiver's alone, so
 	// a peer on either step works with one on the other.
 	ResumeAckStep = 256 << 10
+	// ResumeAckStepDown is the client's step for what the server sends it,
+	// the download. At 256 KiB a download of 8 MiB drew 31 FLOWACKs, each a
+	// record of 43 bytes against the flow, where a browser sends 8–9 records
+	// up in all (KS-006, measured). Twice the step halves them. It needs the
+	// server's window to be at least four steps, so it is paired with
+	// ServerResumeWindow; against a server still on 1 MiB it works, with
+	// only two steps of room.
+	ResumeAckStepDown = 512 << 10
 	// ResumeWindow is how many unconfirmed bytes a side holds per direction
 	// before it stops sending.
 	ResumeWindow = 1 << 20
+	// ServerResumeWindow is the server's default window for what it sends a
+	// client: four of the client's download steps (ResumeAckStepDown).
+	ServerResumeWindow = 4 * ResumeAckStepDown
 )
 
 // SessionID names a resumable flow. It is random and travels only inside TLS.
@@ -701,7 +712,7 @@ func (s *Server) resumeWindow() int {
 	if s.ResumeWindow >= 4*ResumeAckStep {
 		return s.ResumeWindow
 	}
-	return ResumeWindow
+	return ServerResumeWindow
 }
 
 // ResumeStats is what the session table has done and holds now.

@@ -82,7 +82,7 @@ type Server struct {
 	// client to come back on another stream (resume.go). Zero turns resumption
 	// off: the session option in OPEN is ignored and every flow ends with its
 	// stream, as before. ResumeWindow is how many bytes from the target the
-	// server holds per flow until the client confirms them (0: ResumeWindow
+	// server holds per flow until the client confirms them (0: ServerResumeWindow
 	// of the package). ResumeMaxKept and ResumeMaxBytes bound what waiting
 	// flows may cost: past either, a flow that loses its stream is not kept.
 	ResumeGrace    time.Duration
