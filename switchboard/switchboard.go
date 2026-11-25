@@ -457,23 +457,35 @@ func (s *Switchboard) refresh(path string, at time.Time) {
 // the network changed is ignored. A path that answered while the check was out
 // is not shut out: the network is up, and the brain stays where it is (its
 // restricted variant would start over without the leader that answered).
+// Neutral foreign sites (ControlProbes) are dialled beside the allow-listed
+// ones: when they answer too, the internet is open and only the paths are
+// down (a node or its route is out, as in the Hop179 outage of 24.11), so the
+// network is up but not restricted. Without them every Wi-Fi with paths down
+// read as a whitelist zone (KS-002).
 func (s *Switchboard) checkRestricted(ctxAtStart string) {
 	ctx, cancel := context.WithTimeout(context.Background(), whiteProbeTimeout)
 	defer cancel()
-	up := s.probe(ctx, s.cfg.WhiteProbes)
+	wc := make(chan bool, 1)
+	go func() { wc <- s.probe(ctx, s.cfg.WhiteProbes) }()
+	foreign := 0
+	if len(s.cfg.ControlProbes) > 0 {
+		foreign = s.count(ctx, s.cfg.ControlProbes)
+	}
+	up := <-wc
+	open := foreign >= brain.VerdictOpenAnswers
 	s.mu.Lock()
 	s.probing = false
 	same := s.b.Ctx() == ctxAtStart
 	answered := s.b.AnsweredSince(s.probedAt)
 	switch {
-	case up && same && answered:
+	case up && same && (answered || open):
 		s.b.NetworkUp(nowMs())
 	case up && same:
 		s.b.EnterRestricted(nowMs())
 	}
 	ctxNow := s.b.Ctx()
 	s.mu.Unlock()
-	s.logf("no path connects; allow-listed sites answer: %v; a path answered since: %v; network %s", up && same, answered, ctxNow)
+	s.logf("no path connects; allow-listed sites answer: %v; foreign sites answering: %d of %d; a path answered since: %v; network %s", up && same, foreign, len(s.cfg.ControlProbes), answered, ctxNow)
 }
 
 // checkZone asks a cellular network directly, past the paths, whether it is a

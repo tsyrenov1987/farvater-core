@@ -184,3 +184,41 @@ func waitCtx(t *testing.T, s *Switchboard, want string) {
 	}
 	t.Fatalf("ctx %q, want %q", s.Status().Ctx, want)
 }
+
+// KS-002: with every path down but neutral foreign sites answering directly,
+// the internet is open and only the paths are out (a node's route down): the
+// network is up, not a whitelist zone. One foreign answer is not enough to
+// tell, and none at all is a zone as before.
+func TestRestrictedCheckOpenInternetIsNotAZone(t *testing.T) {
+	for _, tc := range []struct {
+		foreign int
+		want    string
+	}{{5, "wifi:0a1b2c3d"}, {2, "wifi:0a1b2c3d"}, {1, "wifi:0a1b2c3d:wl"}, {0, "wifi:0a1b2c3d:wl"}} {
+		cfg := DefaultConfig()
+		cfg.Ctx = "wifi:0a1b2c3d"
+		s, err := New(cfg, threeDead(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var asked atomic.Int32
+		s.count = func(_ context.Context, hosts []string) int { asked.Add(1); return tc.foreign }
+		s.probe = func(context.Context, []string) bool { return true }
+		s.observe(wireFailed("a"))
+		s.observe(wireFailed("b"))
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			s.mu.Lock()
+			done := !s.probing && s.probedAt != 0
+			s.mu.Unlock()
+			if done {
+				break
+			}
+		}
+		if tc.want != cfg.Ctx {
+			waitCtx(t, s, tc.want)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if st := s.Status(); st.Ctx != tc.want || asked.Load() == 0 {
+			t.Fatalf("foreign %d: ctx %q, foreign asked %d times; want %q", tc.foreign, st.Ctx, asked.Load(), tc.want)
+		}
+	}
+}
