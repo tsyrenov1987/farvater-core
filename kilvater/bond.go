@@ -78,6 +78,7 @@ var (
 	bondChunk      = MaxFrame - 8 // payload of one SEQ
 	bondHedgeAfter = 400 * time.Millisecond
 	bondTick       = 20 * time.Millisecond
+	bondIdleTick   = 2 * time.Second // the tick of a bond with nothing in flight: a kick wakes it sooner
 	bondRateEvery  = 250 * time.Millisecond
 	bondLegCapMin  = 64 << 10
 	bondLegCapInit = 256 << 10
@@ -192,6 +193,8 @@ type Bond struct {
 	err       error
 	quit      chan struct{}
 	now       func() time.Time
+	wake      chan struct{} // kicks the parked ticker
+	parked    bool          // the ticker found nothing to do and waits for a kick
 
 	// counts, for Stats
 	gone      map[string]*LegStats // the legs that ended, by name
@@ -356,10 +359,10 @@ func ErrClass(err error) string {
 
 // NewBond makes one end of a bond.
 func NewBond() *Bond {
-	b := &Bond{legs: map[*bondLeg]struct{}{}, ooo: map[uint64][]byte{}, quit: make(chan struct{}), now: time.Now}
+	b := &Bond{legs: map[*bondLeg]struct{}{}, ooo: map[uint64][]byte{}, quit: make(chan struct{}), wake: make(chan struct{}, 1), now: time.Now}
 	b.cond = sync.NewCond(&b.mu)
 	b.progress = b.now()
-	go b.ticker()
+	go b.ticker(bondTick, bondIdleTick)
 	return b
 }
 
@@ -411,6 +414,7 @@ func (b *Bond) Write(p []byte) (int, error) {
 		b.nextOff += uint64(k)
 		p = p[k:]
 		n += k
+		b.kickLocked()
 		b.cond.Broadcast()
 	}
 	return n, nil
@@ -451,6 +455,7 @@ func (b *Bond) Read(p []byte) (int, error) {
 		b.ready[0] = b.ready[0][n:]
 	}
 	b.read += uint64(n)
+	b.kickLocked()
 	if b.read-b.ackRead >= uint64(bondWindow/4) {
 		b.ackForce = true // the window opened: say so before the tick
 		b.wantAckLocked()
@@ -555,6 +560,7 @@ func (b *Bond) RunLegSpare(rw io.ReadWriteCloser, accept bool, name string, spar
 		return false
 	}
 	b.legs[l] = struct{}{}
+	b.kickLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()
 	wdone := make(chan struct{})
@@ -649,6 +655,7 @@ func (b *Bond) reader(l *bondLeg) {
 			}
 			b.mu.Lock()
 			l.accepted = true
+			b.kickLocked()
 			if !b.peerFinSet {
 				b.peerFinSet, b.peerFin = true, binary.BigEndian.Uint64(body)
 				b.ackForce = true
@@ -681,6 +688,7 @@ func (b *Bond) recv(l *bondLeg, off uint64, data []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.accepted = true
+	b.kickLocked()
 	l.rcvd += uint64(len(data))
 	if l.rcvd-l.rcvdAcked >= uint64(bondAckEvery) {
 		l.ackDue = true
@@ -742,6 +750,7 @@ func (b *Bond) ack(l *bondLeg, rcv, read uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.accepted = true
+	b.kickLocked()
 	if rcv > b.nextOff {
 		rcv = b.nextOff
 	}
@@ -794,6 +803,7 @@ func (b *Bond) legAck(l *bondLeg, got uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.counts = true
+	b.kickLocked()
 	if got > l.sent {
 		got = l.sent
 	}
@@ -1106,8 +1116,8 @@ func (b *Bond) restLocked(l *bondLeg, now time.Time) {
 
 // ticker wakes the writers for hedging, sends ACKs nothing else carried, and
 // sizes each leg's share from what it delivered.
-func (b *Bond) ticker() {
-	t := time.NewTicker(bondTick)
+func (b *Bond) ticker(tick, idleTick time.Duration) {
+	t := time.NewTicker(tick)
 	defer t.Stop()
 	lastRate := b.now()
 	for {
@@ -1170,6 +1180,57 @@ func (b *Bond) ticker() {
 			}
 		}
 		b.cond.Broadcast()
+		idle := b.idleLocked()
+		b.parked = idle
 		b.mu.Unlock()
+		if !idle {
+			continue
+		}
+		// Nothing is in flight and nothing waits to be said: until one of the
+		// two ends moves there is no hedge to send, no ACK owed and no rate to
+		// take, so the tick only costs wakeups (fifty a second for each open
+		// bond). Wait for a kick; the slow tick is a net under a missed one.
+		t.Reset(idleTick)
+		select {
+		case <-b.quit:
+			return
+		case <-b.wake:
+		case <-t.C:
+		}
+		t.Reset(tick)
+		lastRate = b.now() // the rates are taken over the time the bond worked
+	}
+}
+
+// idleLocked reports whether a tick has nothing to do until one of the ends
+// moves: no chunk is queued or out, no ACK is owed, no leg's rate is due.
+// Every move that ends this (a write, a read, a frame off a leg, a leg
+// joining) kicks the ticker.
+func (b *Bond) idleLocked() bool {
+	if len(b.legs) == 0 {
+		return true // no leg to hedge on or to carry an ACK
+	}
+	if len(b.pending) > 0 || len(b.unacked) > 0 || len(b.retx) > 0 {
+		return false
+	}
+	if b.rcvNext != b.ackRcv || b.read != b.ackRead || b.ackForce {
+		return false
+	}
+	for l := range b.legs {
+		if l.rcvd != l.rcvdAcked || l.ackDue || l.busy || l.acked > 0 || (l.counts && len(l.marks) > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// kickLocked wakes the ticker if it is parked.
+func (b *Bond) kickLocked() {
+	if b.parked {
+		b.parked = false
+		select {
+		case b.wake <- struct{}{}:
+		default:
+		}
 	}
 }
