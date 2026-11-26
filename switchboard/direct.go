@@ -80,16 +80,24 @@ func (s *Switchboard) isDirect(host string) bool {
 // tunnel (iOS keeps a packet tunnel's own traffic out of it, Android excludes
 // the app), so the site sees the device's own address. No receipt is written:
 // such a flow says nothing about any path.
-func (s *Switchboard) serveDirect(ctx context.Context, c net.Conn, req socksRequest) {
-	defer c.Close()
+//
+// A failed dial is no answer to the app, as with a Russian site: it reports
+// false, the site goes over the paths for ruRetry and the caller carries this
+// flow there. Refusing it would leave a listed site that the device's own
+// network cannot reach unopenable, every one of its connections refused.
+func (s *Switchboard) serveDirect(ctx context.Context, c net.Conn, req socksRequest) bool {
 	d := wire.NewDialer(s.cfg.DialTimeout)
 	r, err := d.DialContext(ctx, "tcp", req.String())
 	if err != nil {
-		s.logf("direct %s: %v", req, err)
-		_ = replySocks5(c, 4) // host unreachable
-		return
+		if ctx.Err() == nil {
+			s.ruFail(req.Host)
+			s.logf("direct %s: %v; over the paths for %s", req, err, s.ruRetry())
+		}
+		return false
 	}
+	defer c.Close()
 	s.pipeDirect(ctx, c, r)
+	return true
 }
 
 // pipeDirect answers the app and copies both ways between it and r, the

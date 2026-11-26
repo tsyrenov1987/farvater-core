@@ -146,9 +146,19 @@ func (s *Switchboard) ruDirect(host string) bool {
 			return false
 		}
 	}
+	return !s.failedDirect(host)
+}
+
+// failedDirect reports whether a direct dial to host failed in the last
+// ruRetry: the site goes over the paths until then.
+func (s *Switchboard) failedDirect(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if a, err := netip.ParseAddr(host); err == nil {
+		host = a.Unmap().String()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ruFailed[host] <= nowMs()
+	return s.ruFailed[host] > nowMs()
 }
 
 // serveRuDirect dials a Russian site over the device's own network, as

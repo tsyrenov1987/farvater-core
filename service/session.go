@@ -425,6 +425,7 @@ func (s *Session) config(cat *catalogue.Catalogue, user, pass, network string) s
 	}
 	cfg.RuDirect, cfg.DirectName = true, desktop.DirectName
 	cfg.RuDialTimeout, cfg.RuRetryAfter = desktop.RuDialTimeout, desktop.RuRetryAfter
+	cfg.Log = directFailures(s.logf)
 	cfg.ProbeURL = defaultProbe
 	if len(cat.ProbeURLs) > 0 {
 		cfg.ProbeURL = cat.ProbeURLs[0]
@@ -763,4 +764,19 @@ func withoutProbes(names, probeURLs []string) []string {
 		}
 	}
 	return out
+}
+
+// directFailures passes on only the switchboard's lines about a failed
+// direct dial (a listed or Russian site the computer's own network did not
+// reach): the one thing service.log cannot tell otherwise, without a receipt
+// line for every flow.
+func directFailures(logf func(string, ...any)) func(string, ...any) {
+	return func(format string, args ...any) {
+		for _, p := range []string{"direct %s: %v", "ru direct %s: %v", "udp ru direct %s: %v"} {
+			if strings.HasPrefix(format, p) {
+				logf(format, args...)
+				return
+			}
+		}
+	}
 }

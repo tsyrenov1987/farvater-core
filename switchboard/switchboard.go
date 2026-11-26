@@ -171,7 +171,7 @@ type Switchboard struct {
 	count    func(ctx context.Context, hosts []string) int
 	udpBack  map[string]int64 // path → until when UDP tries it last (udp.go)
 	wantTill map[string]int64 // hosted path → until when it is wanted up (Hosted)
-	ruFailed map[string]int64 // Russian site → until when it goes over the paths (ru.go)
+	ruFailed map[string]int64 // listed or Russian site → until when it goes over the paths (ru.go)
 
 	probeHosts []string // the delivery probes' hosts: never sent around the paths
 
@@ -826,8 +826,7 @@ func (s *Switchboard) handle(ctx context.Context, c net.Conn) {
 	if s.refused(c) {
 		return
 	}
-	if s.isDirect(req.Host) {
-		s.serveDirect(ctx, c, req)
+	if s.isDirect(req.Host) && !s.failedDirect(req.Host) && s.serveDirect(ctx, c, req) {
 		return
 	}
 	if s.ruDirect(req.Host) && s.serveRuDirect(ctx, c, req) {

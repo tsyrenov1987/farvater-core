@@ -2,9 +2,12 @@ package switchboard
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,7 +139,10 @@ func TestDirectFlowGoesAroundThePaths(t *testing.T) {
 	}
 }
 
-func TestDirectFlowToAClosedPortIsRefused(t *testing.T) {
+// A listed site the device's own network cannot reach is carried over the
+// paths, now and for ruRetry after, not refused: refusing it left a listed
+// site unopenable (ORDEN-V8YRG-AQX7N, "socks: refused" on o.dns-shop.ru).
+func TestDirectFlowThatCannotDialGoesOverThePaths(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -144,10 +150,28 @@ func TestDirectFlowToAClosedPortIsRefused(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 	s, addr := directBoard(t, "localhost")
-	if _, status := socksTo(t, addr, "localhost", port); status != 4 {
-		t.Fatalf("reply status %d, want 4 (host unreachable)", status)
+	var logged []string
+	var mu sync.Mutex
+	s.cfg.Log = func(f string, a ...any) { mu.Lock(); logged = append(logged, fmt.Sprintf(f, a...)); mu.Unlock() }
+	if _, status := socksTo(t, addr, "localhost", port); status != 0 {
+		t.Fatalf("reply status %d, want 0 (taken over the paths)", status)
 	}
-	if st := s.Status(); st.Direct != 0 || len(st.Recent) != 0 {
-		t.Fatalf("direct=%d receipts=%d; want 0, 0", st.Direct, len(st.Recent))
+	waitFor(t, func() bool { return s.Status().Flows == 1 })
+	if st := s.Status(); st.Direct != 0 {
+		t.Fatalf("direct=%d; want 0", st.Direct)
+	}
+	if !s.failedDirect("localhost") || !s.isDirect("localhost") {
+		t.Fatal("want the listed site held over the paths after its failed dial")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(logged, func(l string) bool { return strings.HasPrefix(l, "direct localhost:") }) {
+		t.Fatalf("logged %q; want the failed direct dial", logged)
+	}
+	s.mu.Lock()
+	s.ruFailed["localhost"] = nowMs() - 1
+	s.mu.Unlock()
+	if s.failedDirect("localhost") {
+		t.Fatal("the site still over the paths after its time")
 	}
 }
