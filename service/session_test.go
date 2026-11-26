@@ -593,3 +593,16 @@ func TestDirectListSwapsWithoutReconnecting(t *testing.T) {
 		t.Fatal("the list did not outlive the service")
 	}
 }
+
+// A computer takes the lead to a quicker path sooner than a phone does
+// (desktop.Quick); a catalogue's "#lag=" line still has the last word.
+func TestComputerLag(t *testing.T) {
+	s := session(t, newWorld(t), false)
+	cat, err := catalogue.Parse([]byte("vless://00000000-0000-0000-0000-000000000000@127.0.0.1:9?security=tls&sni=example.com&type=tcp#dead"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := s.config(cat, "u", "p", "").Brain; b.LagMs != desktop.LagMs || b.LagFactor != desktop.LagFactor || b.LagGapMs != desktop.LagGapMs {
+		t.Fatalf("computer lag %d/%v/%d", b.LagMs, b.LagFactor, b.LagGapMs)
+	}
+}

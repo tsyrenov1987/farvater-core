@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,7 +64,46 @@ type Catalogue struct {
 	// tell a whitelist zone from the open internet (switchboard.Config): a
 	// "#control=host,host" line of a plain list.
 	ControlProbes []string `json:"control_probes,omitempty"`
-	Source        string   `json:"-"`
+	// Lag replaces the brain's answer-time rule (brain.Config LagMs,
+	// LagFactor, LagGapMs): a "#lag=<ms>,<factor>,<gap ms>" line of a plain
+	// list, so the provider can tune how eagerly a quicker path takes the
+	// lead without a new build. nil: the client's own values.
+	Lag    *Lag   `json:"lag,omitempty"`
+	Source string `json:"-"`
+}
+
+// Lag is the answer-time rule: a leader whose median answer is over Ms gives
+// the lead to a path answering Factor times and GapMs sooner.
+type Lag struct {
+	Ms     int64   `json:"ms"`
+	Factor float64 `json:"factor"`
+	GapMs  int64   `json:"gap_ms"`
+}
+
+// The bounds a "#lag=" line must keep, or it is ignored: below them the lead
+// would follow the noise of a few answers (journals, 26.11: at 100 ms / x1.3 /
+// 40 ms a third of the switches were not borne out by the next summary).
+const (
+	lagMinMs, lagMaxMs     = 50, 5000
+	lagMinFactor, lagMaxFa = 1.1, 10.0
+	lagMinGapMs, lagMaxGap = 20, 5000
+)
+
+// ParseLag reads "<ms>,<factor>,<gap ms>"; ok is false when it is malformed
+// or out of bounds.
+func ParseLag(v string) (*Lag, bool) {
+	f := strings.Split(v, ",")
+	if len(f) != 3 {
+		return nil, false
+	}
+	ms, err1 := strconv.ParseInt(strings.TrimSpace(f[0]), 10, 64)
+	fa, err2 := strconv.ParseFloat(strings.TrimSpace(f[1]), 64)
+	gap, err3 := strconv.ParseInt(strings.TrimSpace(f[2]), 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil ||
+		ms < lagMinMs || ms > lagMaxMs || !(fa >= lagMinFactor && fa <= lagMaxFa) || gap < lagMinGapMs || gap > lagMaxGap {
+		return nil, false
+	}
+	return &Lag{Ms: ms, Factor: fa, GapMs: gap}, true
 }
 
 // Load reads a catalogue from a URL or a local file path.
@@ -280,6 +320,12 @@ func Parse(body []byte) (*Catalogue, error) {
 			}
 			continue
 		}
+		if v, ok := strings.CutPrefix(line, "#lag="); ok {
+			if l, ok := ParseLag(v); ok {
+				c.Lag = l
+			}
+			continue
+		}
 		if line == "#white" {
 			white = true
 			continue
@@ -320,7 +366,7 @@ func Merge(cs []*Catalogue) *Catalogue {
 	uris, ids, probes := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for i, c := range cs {
 		if i == 0 {
-			out.Title, out.Fingerprint, out.RefreshSec, out.ControlProbes = c.Title, c.Fingerprint, c.RefreshSec, c.ControlProbes
+			out.Title, out.Fingerprint, out.RefreshSec, out.ControlProbes, out.Lag = c.Title, c.Fingerprint, c.RefreshSec, c.ControlProbes, c.Lag
 		}
 		kept := map[string]string{} // id in c → id in out
 		for _, e := range c.Paths {

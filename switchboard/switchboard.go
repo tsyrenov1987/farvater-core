@@ -226,6 +226,9 @@ func New(cfg Config, cat *catalogue.Catalogue) (*Switchboard, error) {
 	if len(cat.ControlProbes) > 0 {
 		cfg.ControlProbes = cat.ControlProbes
 	}
+	if l := cat.Lag; l != nil {
+		cfg.Brain.LagMs, cfg.Brain.LagFactor, cfg.Brain.LagGapMs = l.Ms, l.Factor, l.GapMs
+	}
 	s := &Switchboard{cfg: cfg, cat: cat, wires: map[string]wire.Wire{}, infos: map[string]brain.PathInfo{}, carried: map[string]*carried{}, started: time.Now(), savedAt: nowMs(), probe: probeWhite, count: probeCount, udpBack: map[string]int64{}, wantTill: map[string]int64{}, ruFailed: map[string]int64{}, letGone: make(chan struct{})}
 	if f := labForeign; f != nil {
 		s.count = func(_ context.Context, hosts []string) int { return f(hosts) }

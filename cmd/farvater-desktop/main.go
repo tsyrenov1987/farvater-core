@@ -142,6 +142,7 @@ func connect(args []string, logger *log.Logger) error {
 	cfg.User, cfg.Pass = rand.Text(), rand.Text()
 	cfg.RuDirect, cfg.DirectName = true, desktop.DirectName
 	cfg.RuDialTimeout, cfg.RuRetryAfter = desktop.RuDialTimeout, desktop.RuRetryAfter
+	desktop.Quick(&cfg.Brain)
 	cfg.ProbeURL = probeURL
 	if len(cat.ProbeURLs) > 0 {
 		cfg.ProbeURL = cat.ProbeURLs[0]

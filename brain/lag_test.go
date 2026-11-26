@@ -149,3 +149,59 @@ func TestSlowLeaderIsNotLeftForAnIdlePathThatAnswersQuicker(t *testing.T) {
 			br.Leader(), br.J.Count("lead_lag"), idle)
 	}
 }
+
+// The computer's rule (desktop.Quick: 150 ms / x1.5 / 60 ms): a leader
+// answering in 220 ms gives the lead to paths answering in 110 ms, where the
+// phones' 300 ms / x2 / 250 ms keeps it.
+func TestComputerLagHandsOverAt220ms(t *testing.T) {
+	pc := DefaultConfig()
+	pc.LagMs, pc.LagFactor, pc.LagGapMs = 150, 1.5, 60
+	ans := map[string]int64{"a": 220, "b": 220, "c": 220, "d": 110, "e": 110, "f": 110}
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want int64
+	}{{"phone", DefaultConfig(), 220}, {"computer", pc, 110}} {
+		tried := 0
+		for seed := uint64(1); seed <= 20; seed++ {
+			br := New(tc.cfg, "t", lagPaths(), seed)
+			now := int64(1000)
+			br.Pick(now, "x", DstTLS443)
+			if ans[br.Leader()] != 220 {
+				continue
+			}
+			tried++
+			for i := 0; i < 120; i++ {
+				now += 2000
+				d := br.Pick(now, "x", DstTLS443)
+				br.Observe(page(d.Primary, now+ans[d.Primary], ans[d.Primary]))
+			}
+			if got := ans[br.Leader()]; got != tc.want {
+				t.Fatalf("%s, seed %d: leader answers in %d ms, want %d", tc.name, seed, got, tc.want)
+			}
+		}
+		if tried == 0 {
+			t.Fatalf("%s: no seed started on a 220 ms leader", tc.name)
+		}
+	}
+}
+
+// Under the computer's rule, paths that answer alike with jitter (150–210 ms)
+// do not pass the lead around.
+func TestComputerLagIgnoresJitter(t *testing.T) {
+	pc := DefaultConfig()
+	pc.LagMs, pc.LagFactor, pc.LagGapMs = 150, 1.5, 60
+	for seed := uint64(1); seed <= 10; seed++ {
+		br := New(pc, "t", lagPaths(), seed)
+		now := int64(1000)
+		for i := 0; i < 300; i++ {
+			now += 2000
+			d := br.Pick(now, "x", DstTLS443)
+			ms := 150 + int64((i*37+int(seed)*11)%61)
+			br.Observe(page(d.Primary, now+ms, ms))
+		}
+		if n := br.J.Count("lead_lag"); n != 0 {
+			t.Fatalf("seed %d: lead_lag %d times among paths answering alike", seed, n)
+		}
+	}
+}

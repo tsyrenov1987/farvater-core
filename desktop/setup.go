@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tsyrenov1987/farvater-core/brain"
 	"github.com/tsyrenov1987/farvater-core/catalogue"
 )
 
@@ -17,6 +18,23 @@ const (
 	RuDialTimeout = 10 * time.Second
 	RuRetryAfter  = 30 * time.Second
 )
+
+// The answer-time rule on a computer (brain.Config LagMs, LagFactor,
+// LagGapMs; the phones keep 300 ms / x2 / 250 ms): games and calls feel every
+// 100 ms, and a computer's quicker path stays quicker. In the fleet's journals
+// (18.10–26.11) on Windows a path picked by this rule still answered sooner in
+// the next summary 7 times in 10, by 124 ms on average; on phones the gain was
+// mostly noise. A catalogue's "#lag=" line overrides it.
+const (
+	LagMs     = 150
+	LagFactor = 1.5
+	LagGapMs  = 60
+)
+
+// Quick sets the computer's answer-time rule on cfg.
+func Quick(cfg *brain.Config) {
+	cfg.LagMs, cfg.LagFactor, cfg.LagGapMs = LagMs, LagFactor, LagGapMs
+}
 
 // Explain turns the worker's answers about a code (/hsub in orden-worker) into
 // what the code's owner can act on; nil means the error says nothing about the

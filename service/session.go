@@ -425,6 +425,7 @@ func (s *Session) config(cat *catalogue.Catalogue, user, pass, network string) s
 	}
 	cfg.RuDirect, cfg.DirectName = true, desktop.DirectName
 	cfg.RuDialTimeout, cfg.RuRetryAfter = desktop.RuDialTimeout, desktop.RuRetryAfter
+	desktop.Quick(&cfg.Brain)
 	cfg.Log = directFailures(s.logf)
 	cfg.ProbeURL = defaultProbe
 	if len(cat.ProbeURLs) > 0 {

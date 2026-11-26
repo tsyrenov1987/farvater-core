@@ -144,3 +144,27 @@ func TestControlProbesLine(t *testing.T) {
 		t.Fatalf("%d paths, want 1", len(c.Paths))
 	}
 }
+
+// A "#lag=" line sets the answer-time rule; one out of bounds or malformed is
+// ignored, and a merge keeps the first catalogue's.
+func TestLagLine(t *testing.T) {
+	c, err := Parse([]byte("#lag=150, 1.5, 60\n" + l1 + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Lag == nil || *c.Lag != (Lag{Ms: 150, Factor: 1.5, GapMs: 60}) || len(c.Paths) != 1 {
+		t.Fatalf("lag %+v, %d paths", c.Lag, len(c.Paths))
+	}
+	for _, bad := range []string{"10,1.5,60", "150,1.0,60", "150,1.5,5", "150,1.5", "a,b,c", "150,NaN,60", "9999,1.5,60"} {
+		b, err := Parse([]byte("#lag=" + bad + "\n" + l1 + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Lag != nil {
+			t.Fatalf("#lag=%s taken as %+v", bad, b.Lag)
+		}
+	}
+	if m := Merge([]*Catalogue{c, {Paths: c.Paths}}); m.Lag == nil || m.Lag.Ms != 150 {
+		t.Fatalf("merged lag %+v", m.Lag)
+	}
+}
