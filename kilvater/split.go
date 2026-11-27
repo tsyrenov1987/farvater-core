@@ -344,11 +344,17 @@ func splitPiece(r *http.Request) ([]byte, bool, error) {
 
 // keepalive writes a PAD frame through w after every quiet spell of d, and
 // serialises the writes so a PAD never lands inside another frame.
+//
+// Once stop returns nothing writes through w again: w ends at the handler's
+// ResponseWriter, which net/http recycles as soon as the handler returns, and
+// a PAD let through after that dereferences a nil bufio.Writer and takes the
+// whole process down (ams1 kilvaterd-ycdn, 27.11 03:28Z).
 type keepalive struct {
-	mu   sync.Mutex
-	w    io.Writer
-	last time.Time
-	done chan struct{}
+	mu      sync.Mutex
+	w       io.Writer
+	last    time.Time
+	done    chan struct{}
+	stopped bool
 }
 
 func newKeepalive(w io.Writer, d time.Duration) *keepalive {
@@ -362,7 +368,7 @@ func newKeepalive(w io.Writer, d time.Duration) *keepalive {
 				return
 			case <-t.C:
 				k.mu.Lock()
-				if time.Since(k.last) >= d {
+				if !k.stopped && time.Since(k.last) >= d {
 					WritePad(k.w)
 					k.last = time.Now()
 				}
@@ -376,8 +382,19 @@ func newKeepalive(w io.Writer, d time.Duration) *keepalive {
 func (k *keepalive) Write(p []byte) (int, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.stopped {
+		return 0, io.ErrClosedPipe
+	}
 	k.last = time.Now()
 	return k.w.Write(p)
 }
 
-func (k *keepalive) stop() { close(k.done) }
+// stop waits out a write in progress and refuses every later one.
+func (k *keepalive) stop() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.stopped {
+		k.stopped = true
+		close(k.done)
+	}
+}
