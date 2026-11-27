@@ -100,6 +100,9 @@ type Prefs struct {
 	// Direct is the person's own list of sites that go around the tunnel
 	// (Steam's downloads, say), as typed: switchboard.DirectNames reads it.
 	Direct string `json:"direct,omitempty"`
+	// Apps is the person's list of programs that go around the tunnel
+	// (Windows), as typed: desktop.AppNames reads it.
+	Apps string `json:"apps,omitempty"`
 }
 
 // System is the machine routed into the tunnel (*desktop.System).
@@ -198,6 +201,7 @@ func New(dir string, hooks Hooks, logf func(string, ...any)) *Session {
 		if err := json.Unmarshal(b, &s.prefs); err != nil {
 			logf("prefs: %v", err)
 		}
+		desktop.SetApps(desktop.AppNames(s.prefs.Apps))
 	}
 	return s
 }
@@ -745,6 +749,18 @@ func (s *Session) setDirect(text string) []string {
 		l.swap.Unlock()
 	}
 	return switchboard.DirectNames(text)
+}
+
+// setApps keeps the person's list of programs around the tunnel. The engine
+// reads it for every new connection, so nothing is reconnected.
+func (s *Session) setApps(text string) []string {
+	names := desktop.AppNames(text)
+	s.mu.Lock()
+	s.prefs.Apps = text
+	s.writePrefs()
+	s.mu.Unlock()
+	desktop.SetApps(names)
+	return names
 }
 
 // withoutProbes leaves out the direct names that cover a delivery probe's

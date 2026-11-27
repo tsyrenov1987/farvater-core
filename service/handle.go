@@ -50,6 +50,8 @@ func (s *Session) Handle(line []byte) []byte {
 		s.setAutostart(r.On)
 	case "direct":
 		return toJSON(map[string]any{"ok": true, "names": s.setDirect(r.Input)})
+	case "apps":
+		return toJSON(map[string]any{"ok": true, "names": s.setApps(r.Input)})
 	default:
 		return toJSON(map[string]any{"ok": false, "error": "unknown op"})
 	}
@@ -114,7 +116,7 @@ func (s *Session) prefsReply() map[string]any {
 	if p.Provider != nil {
 		provider = string(toJSON(p.Provider))
 	}
-	return map[string]any{"source": p.Source, "title": p.Title, "paths": p.Paths, "updatedMs": p.UpdatedMs, "provider": provider, "autostart": p.Autostart, "direct": p.Direct}
+	return map[string]any{"source": p.Source, "title": p.Title, "paths": p.Paths, "updatedMs": p.UpdatedMs, "provider": provider, "autostart": p.Autostart, "direct": p.Direct, "apps": p.Apps}
 }
 
 func (s *Session) setAutostart(on bool) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"slices"
@@ -590,6 +591,25 @@ func TestDirectListSwapsWithoutReconnecting(t *testing.T) {
 		t.Fatalf("prefs = %v", p)
 	}
 	if !strings.Contains(New(dir, newWorld(t).hooks(), t.Logf).prefs.Direct, "steampowered") {
+		t.Fatal("the list did not outlive the service")
+	}
+}
+
+// The list of programs around the tunnel is kept, read back and outlives
+// the service, with no reconnect.
+func TestAppsList(t *testing.T) {
+	dir := t.TempDir()
+	w := newWorld(t)
+	s := New(dir, w.hooks(), t.Logf)
+	t.Cleanup(func() { s.Close(false); desktop.SetApps(nil) })
+	out := call(t, s, `{"op":"apps","input":"C:\\Games\\Steam\\steam.exe\nDiscord"}`)
+	if out["ok"] != true || fmt.Sprint(out["names"]) != "[steam.exe discord.exe]" {
+		t.Fatalf("apps = %v", out)
+	}
+	if p := call(t, s, `{"op":"prefs"}`); !strings.Contains(p["apps"].(string), "Discord") {
+		t.Fatalf("prefs = %v", p)
+	}
+	if !strings.Contains(New(dir, newWorld(t).hooks(), t.Logf).prefs.Apps, "steam.exe") {
 		t.Fatal("the list did not outlive the service")
 	}
 }

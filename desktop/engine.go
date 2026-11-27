@@ -13,7 +13,9 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -27,6 +29,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
+
+	"github.com/tsyrenov1987/farvater-core/wire"
 )
 
 // Addresses inside the tunnel. The system's DNS server is DNSAddr: queries never
@@ -163,6 +167,10 @@ func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
+	if exe, yes := e.around(protoTCP, id); yes {
+		go e.bypassTCP(r, exe, host, id.LocalPort)
+		return
+	}
 	var wq waiter.Queue
 	ep, err := r.CreateEndpoint(&wq)
 	if err != nil {
@@ -192,8 +200,13 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 	}
 	isDNS := dst == dnsAddr && id.LocalPort == 53
 	host, name, ok := "", false, true
+	exe, around := "", false
 	if !isDNS {
-		if host, name, ok = e.target(dst); !ok || id.LocalPort == 443 {
+		if host, name, ok = e.target(dst); !ok {
+			return true
+		}
+		// A listed program's datagrams go straight out, QUIC too: no path carries them.
+		if exe, around = e.around(protoUDP, id); !around && id.LocalPort == 443 {
 			return true // QUIC: refused, apps fall back to TCP (the switchboard would refuse it too)
 		}
 	}
@@ -203,12 +216,126 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 	c := gonet.NewUDPConn(&wq, ep)
-	if isDNS {
+	if around {
+		go e.bypassUDP(c, exe, host, id.LocalPort)
+	} else if isDNS {
 		go e.serveDNS(c)
 	} else {
 		go e.serveUDP(c, host, name, id.LocalPort)
 	}
 	return true
+}
+
+// around reports whether the flow id comes from a listed program (apps.go).
+// DNS stays in the tunnel: a program that asks a server of its own on port 53
+// would meet the firewall rule that keeps names off the network
+// (blockOtherDNS), and its names are answered inside the tunnel anyway.
+func (e *Engine) around(proto int, id stack.TransportEndpointID) (string, bool) {
+	if id.LocalPort == 53 {
+		return "", false
+	}
+	exe, yes := bypassed(proto, netip.AddrPortFrom(addrOf(id.RemoteAddress), id.RemotePort))
+	if yes {
+		if _, seen := appsSeen.LoadOrStore(exe, true); !seen {
+			e.logf("app %s: around the tunnel", exe)
+		}
+	}
+	return exe, yes
+}
+
+// bypassTCP dials a listed program's destination over the physical interface
+// and only then answers the program's handshake: a destination the network
+// cannot reach is refused, as it would be without Farvater, and never goes
+// over the paths (the person asked for this program to stay off them).
+func (e *Engine) bypassTCP(r *tcp.ForwarderRequest, exe, host string, port uint16) {
+	s, err := dialAround(e.ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	if err != nil {
+		e.logf("app %s: %s:%d: %v", exe, host, port, err)
+		r.Complete(true)
+		return
+	}
+	var wq waiter.Queue
+	ep, cerr := r.CreateEndpoint(&wq)
+	if cerr != nil {
+		s.Close()
+		r.Complete(true)
+		return
+	}
+	r.Complete(false)
+	relayHalf(gonet.NewTCPConn(&wq, ep), s)
+}
+
+// bypassUDP carries one program socket's datagrams to one destination over a
+// socket of the core's own on the physical interface, until both sides have
+// been quiet for udpIdle.
+func (e *Engine) bypassUDP(c *gonet.UDPConn, exe, host string, port uint16) {
+	defer c.Close()
+	s, err := dialAround(e.ctx, "udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	if err != nil {
+		e.logf("app %s: udp %s:%d: %v", exe, host, port, err)
+		return
+	}
+	defer s.Close()
+	var seen atomic.Int64
+	seen.Store(time.Now().UnixNano())
+	go func() {
+		defer c.Close()
+		b := make([]byte, 65535)
+		for {
+			n, err := s.Read(b)
+			if err != nil {
+				return
+			}
+			seen.Store(time.Now().UnixNano())
+			if _, err := c.Write(b[:n]); err != nil {
+				return
+			}
+		}
+	}()
+	b := make([]byte, 65535)
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+		n, err := c.Read(b)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, seen.Load())) < udpIdle {
+				continue
+			}
+			return
+		}
+		seen.Store(time.Now().UnixNano())
+		if _, err := s.Write(b[:n]); err != nil {
+			return
+		}
+	}
+}
+
+const (
+	bypassDial = 10 * time.Second
+	udpIdle    = 2 * time.Minute
+)
+
+// dialAround opens the core's own socket to a listed program's destination,
+// on the physical interface; the tests send it elsewhere.
+var dialAround = func(ctx context.Context, network, address string) (net.Conn, error) {
+	d := wire.NewDialer(bypassDial)
+	return d.DialContext(ctx, network, address)
+}
+
+// relayHalf copies both ways like relay, but passes a finished upload on as
+// a TCP half-close, so a request-then-answer exchange is not cut short.
+func relayHalf(app net.Conn, site net.Conn) {
+	defer app.Close()
+	defer site.Close()
+	go func() {
+		_, _ = io.Copy(site, app)
+		if tc, ok := site.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		} else {
+			site.Close()
+		}
+	}()
+	_, _ = io.Copy(app, site)
 }
 
 func (e *Engine) serveDNS(c *gonet.UDPConn) {
