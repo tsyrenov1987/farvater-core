@@ -612,6 +612,12 @@ func TestAppsList(t *testing.T) {
 	if !strings.Contains(New(dir, newWorld(t).hooks(), t.Logf).prefs.Apps, "steam.exe") {
 		t.Fatal("the list did not outlive the service")
 	}
+	if out := call(t, s, `{"op":"apps","input":""}`); out["ok"] != true || len(out["names"].([]any)) != 0 {
+		t.Fatalf("emptied = %v", out)
+	}
+	if p := call(t, s, `{"op":"prefs"}`); p["apps"] != "" {
+		t.Fatalf("prefs after emptying = %v", p)
+	}
 }
 
 // A computer takes the lead to a quicker path sooner than a phone does
