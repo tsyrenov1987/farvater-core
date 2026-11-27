@@ -36,7 +36,7 @@ func TestFindPID(t *testing.T) {
 		off := 0
 		if size == 24 { // MIB_TCPROW_OWNER_PID: the state comes first
 			off = 4
-			binary.LittleEndian.PutUint32(b, 5) // ESTABLISHED
+			binary.LittleEndian.PutUint32(b, 5)            // ESTABLISHED
 			binary.BigEndian.PutUint16(b[off+12:], port+1) // a remote port that must not match
 		}
 		a := netip.MustParseAddr(addr).As4()
