@@ -41,9 +41,9 @@ func systemOwner(proto int, local netip.AddrPort) string {
 	var pid uint32
 	switch proto {
 	case protoTCP:
-		pid = tablePID(procTCPTable, tcpTableOwnerPIDAll, 24, local, false)
+		pid = tablePID(procTCPTable, tcpTableOwnerPIDAll, 24, 4, local, false)
 	case protoUDP:
-		pid = tablePID(procUDPTable, udpTableOwnerPID, 12, local, true)
+		pid = tablePID(procUDPTable, udpTableOwnerPID, 12, 0, local, true)
 	}
 	if pid == 0 {
 		return ""
@@ -51,10 +51,11 @@ func systemOwner(proto int, local netip.AddrPort) string {
 	return pidName(pid)
 }
 
-// tablePID finds local in one IPv4 owner table, rows of size bytes that
-// start with the local address and port (both in network order) and end
-// with the owning process; wildcard lets a socket bound to 0.0.0.0 match.
-func tablePID(proc *windows.LazyProc, class uintptr, size int, local netip.AddrPort, wildcard bool) uint32 {
+// tablePID finds local in one IPv4 owner table: MIB_TCPROW_OWNER_PID (state,
+// local address and port, remote address and port, process; 24 bytes) or
+// MIB_UDPROW_OWNER_PID (local address and port, process; 12 bytes);
+// wildcard lets a socket bound to 0.0.0.0 match.
+func tablePID(proc *windows.LazyProc, class uintptr, size, off int, local netip.AddrPort, wildcard bool) uint32 {
 	if proc.Find() != nil {
 		return 0
 	}
@@ -69,7 +70,7 @@ func tablePID(proc *windows.LazyProc, class uintptr, size int, local netip.AddrP
 		if r != 0 || len(buf) < 4 {
 			return 0
 		}
-		return findPID(buf, size, local, wildcard)
+		return findPID(buf, size, off, local, wildcard)
 	}
 	return 0
 }

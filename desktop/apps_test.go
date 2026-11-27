@@ -33,9 +33,15 @@ func TestAppNames(t *testing.T) {
 func TestFindPID(t *testing.T) {
 	row := func(size int, addr string, port uint16, pid uint32) []byte {
 		b := make([]byte, size)
+		off := 0
+		if size == 24 { // MIB_TCPROW_OWNER_PID: the state comes first
+			off = 4
+			binary.LittleEndian.PutUint32(b, 5) // ESTABLISHED
+			binary.BigEndian.PutUint16(b[off+12:], port+1) // a remote port that must not match
+		}
 		a := netip.MustParseAddr(addr).As4()
-		copy(b, a[:])
-		binary.BigEndian.PutUint16(b[4:], port)
+		copy(b[off:], a[:])
+		binary.BigEndian.PutUint16(b[off+4:], port)
 		binary.LittleEndian.PutUint32(b[size-4:], pid)
 		return b
 	}
@@ -48,17 +54,17 @@ func TestFindPID(t *testing.T) {
 	}
 	tun := netip.AddrPortFrom(netip.MustParseAddr(TunAddr), 50123)
 	tcp := table(24, row(24, "192.168.1.5", 50123, 11), row(24, TunAddr, 50124, 12), row(24, TunAddr, 50123, 13))
-	if p := findPID(tcp, 24, tun, false); p != 13 {
+	if p := findPID(tcp, 24, 4, tun, false); p != 13 {
 		t.Fatalf("tcp: pid %d", p)
 	}
 	udp := table(12, row(12, "0.0.0.0", 50123, 21), row(12, "192.168.1.5", 50123, 22))
-	if p := findPID(udp, 12, tun, true); p != 21 {
+	if p := findPID(udp, 12, 0, tun, true); p != 21 {
 		t.Fatalf("udp wildcard: pid %d", p)
 	}
-	if p := findPID(udp, 12, tun, false); p != 0 {
+	if p := findPID(udp, 12, 0, tun, false); p != 0 {
 		t.Fatalf("wildcard matched without leave: pid %d", p)
 	}
-	if p := findPID(table(12, row(12, TunAddr, 50123, 31))[:10], 12, tun, true); p != 0 {
+	if p := findPID(table(12, row(12, TunAddr, 50123, 31))[:10], 12, 0, tun, true); p != 0 {
 		t.Fatalf("cut table: pid %d", p)
 	}
 }

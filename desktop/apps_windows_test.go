@@ -27,7 +27,11 @@ func TestNativeAppOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if got := systemOwner(protoTCP, c.LocalAddr().(*net.TCPAddr).AddrPort()); got != want {
+	local := c.LocalAddr().(*net.TCPAddr).AddrPort()
+	if pid := tablePID(procTCPTable, tcpTableOwnerPIDAll, 24, 4, local, false); pid != uint32(os.Getpid()) {
+		t.Fatalf("tcp table: pid %d for %v, want %d", pid, local, os.Getpid())
+	}
+	if got := systemOwner(protoTCP, local); got != want {
 		t.Fatalf("tcp owner %q, want %q", got, want)
 	}
 	u, err := net.ListenUDP("udp4", &net.UDPAddr{})
@@ -36,8 +40,7 @@ func TestNativeAppOwner(t *testing.T) {
 	}
 	defer u.Close()
 	ap := u.LocalAddr().(*net.UDPAddr).AddrPort()
-	local := netipAddrPortTun(ap.Port())
-	if got := systemOwner(protoUDP, local); got != want {
+	if got := systemOwner(protoUDP, netipAddrPortTun(ap.Port())); got != want {
 		t.Fatalf("udp owner (0.0.0.0:%d) %q, want %q", ap.Port(), got, want)
 	}
 }

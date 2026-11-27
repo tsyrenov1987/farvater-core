@@ -89,8 +89,11 @@ func bypassed(proto int, local netip.AddrPort) (string, bool) {
 	return exe, exe != "" && (*m)[exe]
 }
 
-// findPID reads a table as the system lays it out: a count, then the rows.
-func findPID(buf []byte, size int, local netip.AddrPort, wildcard bool) uint32 {
+// findPID reads a table as the system lays it out: a count, then the rows,
+// each with the local address at byte off (a TCP row starts with the
+// connection's state, a UDP row with the address), the port in network order
+// right after it, and the owning process last.
+func findPID(buf []byte, size, off int, local netip.AddrPort, wildcard bool) uint32 {
 	want, port := local.Addr().As4(), local.Port()
 	count := int(binary.LittleEndian.Uint32(buf))
 	var fallback uint32
@@ -100,11 +103,11 @@ func findPID(buf []byte, size int, local netip.AddrPort, wildcard bool) uint32 {
 			break
 		}
 		row := buf[at : at+size]
-		if binary.BigEndian.Uint16(row[4:6]) != port {
+		if binary.BigEndian.Uint16(row[off+4:off+6]) != port {
 			continue
 		}
 		pid := binary.LittleEndian.Uint32(row[size-4:])
-		switch [4]byte(row[0:4]) {
+		switch [4]byte(row[off : off+4]) {
 		case want:
 			return pid
 		case [4]byte{}:
