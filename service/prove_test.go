@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,6 +118,27 @@ func TestProveDelivers(t *testing.T) {
 		t.Fatalf("user agent %q", ua)
 	}
 	if s.proofRead.Load() != size || s.proofSize.Load() != size {
+		t.Fatalf("progress %d of %d", s.proofRead.Load(), s.proofSize.Load())
+	}
+}
+
+// A site the person asked about: its answer is told as it came, and the
+// connection proof's progress is not touched.
+func TestCheckLeavesProgressAlone(t *testing.T) {
+	srv, probe := probeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte("key, please"))
+	})
+	s := New(t.TempDir(), Hooks{}, t.Logf)
+	s.proofRead.Store(7)
+	s.proofSize.Store(9)
+	c := &socksCarrier{t: t, user: "u", pass: "p", to: hostport(srv.URL), receipt: true, host: "example.com"}
+	var read, size atomic.Int64
+	p := fetchOver(context.Background(), c, "u", "p", probe, checkTimeout, &read, &size)
+	if p.OK || p.Error != "HTTP 401" || p.Bytes != 11 || p.Rail != "reality" {
+		t.Fatalf("%+v", p)
+	}
+	if s.proofRead.Load() != 7 || s.proofSize.Load() != 9 {
 		t.Fatalf("progress %d of %d", s.proofRead.Load(), s.proofSize.Load())
 	}
 }

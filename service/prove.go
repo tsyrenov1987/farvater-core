@@ -54,13 +54,41 @@ const fallbackProbe = "https://www.gstatic.com/generate_204"
 // proveOver fetches the probe through the switchboard, as every app's traffic
 // goes, and says what actually arrived (mobile.ProveDelivery on the phones).
 func (s *Session) proveOver(ctx context.Context, sb carrier, user, pass, probeURL string) Proof {
-	s.proofRead.Store(0)
-	s.proofSize.Store(0)
+	return fetchOver(ctx, sb, user, pass, probeURL, proofTimeout, &s.proofRead, &s.proofSize)
+}
+
+// checkTimeout: how long one site of the window's service check is waited for.
+const checkTimeout = 10 * time.Second
+
+// check fetches a site the person asked about through the open tunnel, as
+// any app's traffic goes (op check; mobile.ProveDelivery with an address on
+// the phones). It leaves the connection proof's progress alone: several
+// checks run at once.
+func (s *Session) check(probeURL string) Proof {
+	s.mu.Lock()
+	l := s.live
+	s.mu.Unlock()
+	var sb *switchboard.Switchboard
+	if l != nil {
+		sb = l.current()
+	}
+	if sb == nil {
+		return Proof{Error: "not running"}
+	}
+	var read, size atomic.Int64
+	return fetchOver(l.run, sb, l.user, l.pass, probeURL, checkTimeout, &read, &size)
+}
+
+// fetchOver fetches probeURL through the switchboard and says what arrived,
+// counting the body into read and its announced length into size.
+func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, timeout time.Duration, read, size *atomic.Int64) Proof {
+	read.Store(0)
+	size.Store(0)
 	u, err := url.Parse(probeURL)
 	if err != nil || u.Scheme != "https" {
 		return Proof{Error: "probe url must be https"}
 	}
-	ctx, c := context.WithTimeout(ctx, proofTimeout)
+	ctx, c := context.WithTimeout(ctx, timeout)
 	defer c()
 	serve := desktop.Conns(func(ctx context.Context, c net.Conn) { sb.ServeConn(ctx, c) })
 	// The probe's own TLS, inside the tunnel, is Chrome's too: Go's
@@ -90,8 +118,8 @@ func (s *Session) proveOver(ctx context.Context, sb carrier, user, pass, probeUR
 	if err != nil {
 		return Proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
 	}
-	s.proofSize.Store(resp.ContentLength)
-	n, rerr := io.Copy(counter{&s.proofRead}, resp.Body)
+	size.Store(resp.ContentLength)
+	n, rerr := io.Copy(counter{read}, resp.Body)
 	resp.Body.Close()
 	p := Proof{Bytes: n, Ms: time.Since(start).Milliseconds(), FirstByteMs: first.Load()}
 	if rerr != nil {

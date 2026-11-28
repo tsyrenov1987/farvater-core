@@ -42,6 +42,8 @@ func (s *Session) Handle(line []byte) []byte {
 		return toJSON(map[string]any{"text": s.status()})
 	case "progress":
 		return toJSON(map[string]any{"text": string(toJSON(map[string]any{"bytes": s.proofRead.Load(), "total": s.proofSize.Load()}))})
+	case "check":
+		return toJSON(s.check(r.Input))
 	case "version":
 		return toJSON(map[string]any{"text": Version})
 	case "prefs":
