@@ -20,6 +20,9 @@ import (
 	"github.com/apernet/quic-go"
 )
 
+// hyKeepAlive: see the QUICConfig below.
+const hyKeepAlive = 15 * time.Second
+
 // Chrome's QUIC receive windows (initial_max_stream_data, initial_max_data).
 const (
 	hyStreamWindow = 6291456
@@ -108,6 +111,10 @@ func (w *hyWire) config() (*client.Config, error) {
 			MaxStreamReceiveWindow:         hyStreamWindow,
 			InitialConnectionReceiveWindow: hyConnWindow,
 			MaxConnectionReceiveWindow:     hyConnWindow,
+			// Chrome's QUIC keeps a connection with open requests alive with
+			// a PING every 15 s (kPingTimeoutSecs); hysteria's own default is
+			// 10 s, a period no browser has (D-003).
+			KeepAlivePeriod: hyKeepAlive,
 		},
 	}
 	if w.spec.Obfs == "salamander" {

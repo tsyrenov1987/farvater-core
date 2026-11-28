@@ -91,7 +91,11 @@ type h2Mux struct {
 	// goes to another path, instead of waiting out its first-byte timeout.
 	// It costs nothing while the device is idle, unlike a PING on a timer.
 	probeIdle time.Duration
-	used      time.Time // when cc last took a stream (under mu)
+
+	// guard, when set, checks each connection for a silent death in place of
+	// the Transport's fixed ReadIdleTimeout (see h2Guard).
+	guard *h2Guard
+	used  time.Time // when cc last took a stream (under mu)
 
 	mu   sync.Mutex
 	cc   *http2.ClientConn
@@ -134,11 +138,14 @@ func (m *h2Mux) newConn(ctx context.Context) (*muxConn, error) {
 		return nil, err
 	}
 	n := new(atomic.Int64)
-	c := &countConn{Conn: raw, n: n, m: m, made: time.Now()}
+	c := &countConn{Conn: raw, n: n, m: m, made: time.Now(), done: make(chan struct{})}
 	cc, err := m.tr.NewClientConn(&h2FrameCap{Conn: c})
 	if err != nil {
 		c.Close()
 		return nil, err
+	}
+	if m.guard != nil {
+		go m.guard.watch(m, cc, c)
 	}
 	if m.warm != nil {
 		m.warm(ctx, cc)
@@ -580,11 +587,18 @@ type countConn struct {
 	m    *h2Mux
 	made time.Time
 	once sync.Once
+
+	read     atomic.Int64  // when bytes last came in, for the guard
+	done     chan struct{} // closed by Close; nil when nothing waits on it
+	doneOnce sync.Once
 }
 
 func (c *countConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.n.Add(int64(n))
+	if n > 0 {
+		c.read.Store(time.Now().UnixNano())
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			c.ended(ConnEndFin)
@@ -605,7 +619,71 @@ func (c *countConn) Close() error {
 		end = ConnEndDead
 	}
 	c.ended(end)
+	if c.done != nil {
+		c.doneOnce.Do(func() { close(c.done) })
+	}
 	return c.Conn.Close()
+}
+
+// h2Guard finds a connection that died in silence without the even beat a
+// fixed read-idle timer puts on the wire (one PING every N seconds for as
+// long as the tunnel is idle, the same N all session: a period nothing a
+// browser does has). The first PING goes a short, drawn while after the last
+// bytes came in, so a download that froze is found as fast as before; while
+// the quiet lasts, each next one waits a new and much longer draw, so no two
+// gaps match; and a connection carrying no stream is not PINGed at all (the
+// mux checks it when a stream next takes it, probeIdle).
+type h2Guard struct {
+	first, firstSpread time.Duration // after the last read: first + [0, firstSpread)
+	next, nextSpread   time.Duration // between PINGs while nothing is read
+	timeout            time.Duration // an unanswered PING this old means a dead connection
+}
+
+func (g *h2Guard) watch(m *h2Mux, cc *http2.ClientConn, c *countConn) {
+	floor := c.made.UnixNano() // the last PING, or the start
+	first, next := g.first+rand.N(g.firstSpread), g.next+rand.N(g.nextSpread)
+	t := time.NewTimer(first)
+	defer t.Stop()
+	for {
+		base, wait := floor, next
+		if r := c.read.Load(); r > floor {
+			base, wait = r, first
+		}
+		if d := time.Until(time.Unix(0, base).Add(wait)); d > 0 {
+			// Bytes that come in during the long wait bring the short one
+			// back: wake often enough to see them in time.
+			t.Reset(min(d, first))
+			select {
+			case <-c.done:
+				return
+			case <-t.C:
+			}
+			continue
+		}
+		st := cc.State()
+		if st.Closed {
+			return
+		}
+		floor = time.Now().UnixNano()
+		first, next = g.first+rand.N(g.firstSpread), g.next+rand.N(g.nextSpread)
+		if st.StreamsActive == 0 {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), g.timeout)
+		err := cc.Ping(ctx)
+		cancel()
+		if err != nil {
+			select {
+			case <-c.done:
+			default:
+				m.lostPing.Store(time.Now().UnixNano())
+				cc.Close()
+			}
+			return
+		}
+		// The pong is a read: without this the short wait would follow it.
+		floor = max(floor, c.read.Load())
+	}
 }
 
 // ended reports the connection's end to the mux's watcher, the first time only.

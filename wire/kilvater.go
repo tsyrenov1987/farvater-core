@@ -81,10 +81,13 @@ const (
 	// to the next connection on its own (kilResume.roll), before the edge cuts.
 	kilSplitConnMaxBytes = 32 << 20
 
-	// A connection with nothing to read is PINGed after 15 to 25 s, drawn
-	// once per path: not the same number on every client.
-	kilPingAfterIdle  = 15 * time.Second
-	kilPingIdleJitter = 10 * time.Second
+	// A connection that carries streams and reads nothing is PINGed 12 to 25 s
+	// after the last bytes, then every 40 to 110 s while the quiet lasts, each
+	// gap drawn anew (h2Guard): the fixed 15 to 25 s timer this replaces beat
+	// evenly all session (D-001, 28.11: gaps within 0.02 s of each other).
+	kilPingFirst, kilPingFirstSpread = 12 * time.Second, 13 * time.Second
+	kilPingNext, kilPingNextSpread   = 40 * time.Second, 70 * time.Second
+	kilPingTimeout                   = 5 * time.Second
 )
 
 // kilSplitRollBytes: past this many bytes on its connection, a split
@@ -105,18 +108,22 @@ func newKilWire(s PathSpec, dial func(context.Context) (net.Conn, error)) (*kilW
 		}
 		w.keyID = &id
 	}
-	const pingTimeout = 5 * time.Second
-	pingAfterIdle := kilPingAfterIdle + rand.N(kilPingIdleJitter)
 	if p := h2ProfileFor(s.Fingerprint); p != nil {
-		w.mux = newH2Mux(shapedDial(dial, p), pingAfterIdle, pingTimeout)
-		w.mux.tr = p.transport(pingAfterIdle, pingTimeout)
+		w.mux = newH2Mux(shapedDial(dial, p), 0, 0)
+		w.mux.tr = p.transport(0, 0)
 	} else {
-		w.mux = newH2Mux(dial, pingAfterIdle, pingTimeout)
+		w.mux = newH2Mux(dial, 0, 0)
 	}
+	w.mux.guard = &h2Guard{
+		first: kilPingFirst, firstSpread: kilPingFirstSpread,
+		next: kilPingNext, nextSpread: kilPingNextSpread, timeout: kilPingTimeout,
+	}
+	// One that sat without streams is checked as a stream takes it.
+	w.mux.probeIdle = h2ProbeIdle
 	w.mux.gather = w.pad == kilvater.PadSite
 	// A connection left with no streams is closed after h2IdleClose, as on the
 	// other HTTP/2 transports and as a browser drops a site it left: without
-	// it an idle phone PINGs every pingAfterIdle for as long as the tunnel is
+	// it an idle phone keeps a socket open for as long as the tunnel is
 	// up, and the cellular radio never gets to sleep. The next flow dials and
 	// warms a fresh one.
 	w.mux.tr.IdleConnTimeout = h2IdleClose
