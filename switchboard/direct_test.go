@@ -141,7 +141,7 @@ func TestDirectFlowGoesAroundThePaths(t *testing.T) {
 
 // A listed site the device's own network cannot reach is carried over the
 // paths, now and for ruRetry after, not refused: refusing it left a listed
-// site unopenable (ORDEN-V8YRG-AQX7N, "socks: refused" on o.dns-shop.ru).
+// site unopenable (a support case of 26.11, "socks: refused" on o.dns-shop.ru).
 func TestDirectFlowThatCannotDialGoesOverThePaths(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
