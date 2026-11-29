@@ -287,3 +287,82 @@ func TestRussianDirectLimits(t *testing.T) {
 		t.Fatalf("the site is over the paths for %d ms, want 30 s", left)
 	}
 }
+
+// The blocked names go over the paths with their subdomains; their parents and
+// neighbours, and every Russian service named in ruNames, still go direct.
+func TestBlockedRussianNamesGoOverThePaths(t *testing.T) {
+	s, _ := ruBoard(t)
+	for host, want := range map[string]bool{
+		"4pda.ru":          false,
+		"forum.4PDA.ru.":   false,
+		"x4pda.ru":         true,
+		"sberbank.ru":      true,
+		"yandex.ru":        true,
+		"gosuslugi.ru":     true,
+		"yandex.by":        true,
+		"api.sypexgeo.net": true,
+	} {
+		if got := s.ruDirect(host); got != want {
+			t.Errorf("ruDirect(%q) = %v, want %v", host, got, want)
+		}
+	}
+	for _, n := range ruNames {
+		if strings.Contains(n, ".") && isRuBlocked(n) {
+			t.Errorf("ruNames entry %q is in ru_blocked.txt", n)
+		}
+	}
+}
+
+// The table is sorted, newline-ended, one clean name per line with no line
+// under another, and every line is found by the search.
+func TestBlockedTableIsSearchable(t *testing.T) {
+	if len(ruBlocked) < 100_000 || !strings.HasSuffix(ruBlocked, "\n") {
+		t.Fatalf("ru_blocked.txt: %d bytes", len(ruBlocked))
+	}
+	lines := strings.Split(strings.TrimSuffix(ruBlocked, "\n"), "\n")
+	seen := map[string]bool{}
+	for i, l := range lines {
+		if i > 0 && lines[i-1] >= l {
+			t.Fatalf("line %d %q not after %q", i, l, lines[i-1])
+		}
+		if l == "" || l != strings.ToLower(l) || !strings.Contains(l, ".") {
+			t.Fatalf("line %d %q", i, l)
+		}
+		seen[l] = true
+	}
+	for _, l := range lines {
+		for p := l[strings.IndexByte(l, '.')+1:]; strings.Contains(p, "."); p = p[strings.IndexByte(p, '.')+1:] {
+			if seen[p] {
+				t.Fatalf("%q is under %q", l, p)
+			}
+		}
+		if !inSorted(ruBlocked, l) || inSorted(ruBlocked, l+"x") || inSorted(ruBlocked, "a"+l) && !seen["a"+l] {
+			t.Fatalf("search for %q", l)
+		}
+	}
+	if inSorted("b.ru\nc.ru", "c.ru") {
+		t.Fatal("a table without its last newline was searched")
+	}
+}
+
+// The catalogue's word comes before the built-in lists: "#rupaths=" sends a
+// Russian name over the paths, "#rudirect=" sends a blocked or foreign one
+// direct, and "#rupaths=" wins where both name a site.
+func TestCatalogueCorrectsRussianSites(t *testing.T) {
+	s, _ := ruBoard(t)
+	s.cfg.RuPaths = []string{"newly-blocked.ru", "both.example.com"}
+	s.cfg.RuNames = []string{"4pda.ru", "bank.example.com", "both.example.com"}
+	for host, want := range map[string]bool{
+		"newly-blocked.ru":     false,
+		"m.newly-blocked.ru":   false,
+		"4pda.ru":              true,
+		"app.bank.example.com": true,
+		"both.example.com":     false,
+		"other.example.com":    false,
+		"sberbank.ru":          true,
+	} {
+		if got := s.ruDirect(host); got != want {
+			t.Errorf("ruDirect(%q) = %v, want %v", host, got, want)
+		}
+	}
+}

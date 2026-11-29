@@ -69,6 +69,11 @@ type Config struct {
 	// asked with RuDirect on and for names only, and a site whose direct dial
 	// fails goes over the paths for a while (desktop.DirectName; nil on phones).
 	DirectName func(host string) bool
+	// RuPaths are names RuDirect leaves to the paths and RuNames names it
+	// sends direct, each with its subdomains, before its own lists: set from
+	// the catalogue's "#rupaths=" and "#rudirect=" lines, so a newly blocked
+	// Russian site, or one blocked by mistake, needs no new build.
+	RuPaths, RuNames []string
 	// RuDialTimeout bounds a Russian site's direct dial, the name lookup
 	// included, and RuRetryAfter is how long the site then goes over the paths
 	// (ru.go's values when zero, made for phones on allow-listed networks). A
@@ -225,6 +230,12 @@ func New(cfg Config, cat *catalogue.Catalogue) (*Switchboard, error) {
 	}
 	if len(cat.ControlProbes) > 0 {
 		cfg.ControlProbes = cat.ControlProbes
+	}
+	if len(cat.RuPaths) > 0 {
+		cfg.RuPaths = cat.RuPaths
+	}
+	if len(cat.RuDirect) > 0 {
+		cfg.RuNames = cat.RuDirect
 	}
 	if l := cat.Lag; l != nil {
 		cfg.Brain.LagMs, cfg.Brain.LagFactor, cfg.Brain.LagGapMs = l.Ms, l.Factor, l.GapMs

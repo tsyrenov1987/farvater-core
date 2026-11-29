@@ -168,3 +168,22 @@ func TestLagLine(t *testing.T) {
 		t.Fatalf("merged lag %+v", m.Lag)
 	}
 }
+
+// "#rupaths=" and "#rudirect=" lines carry names, cleaned; a bare zone is
+// dropped (it would send a whole zone one way), and a merge keeps the first's.
+func TestRuLines(t *testing.T) {
+	c, err := Parse([]byte("#rupaths=Blocked.example.ru., ru, ,a b.ru\n#rudirect=bank.example.com\n" + l1 + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.RuPaths) != 1 || c.RuPaths[0] != "blocked.example.ru" || len(c.RuDirect) != 1 || c.RuDirect[0] != "bank.example.com" {
+		t.Fatalf("ru paths %q, ru direct %q", c.RuPaths, c.RuDirect)
+	}
+	if len(c.Paths) != 1 {
+		t.Fatalf("%d paths, want 1", len(c.Paths))
+	}
+	m := Merge([]*Catalogue{c, {Paths: c.Paths, RuPaths: []string{"other.ru"}}})
+	if len(m.RuPaths) != 1 || m.RuPaths[0] != "blocked.example.ru" || len(m.RuDirect) != 1 {
+		t.Fatalf("merged ru paths %q, ru direct %q", m.RuPaths, m.RuDirect)
+	}
+}

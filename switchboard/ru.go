@@ -68,7 +68,24 @@ var ruNames = []string{
 	"bitrix.info", "kaspersky.com", "kaspersky-labs.com", "drweb.com", "otzovik.com", "taxsee.com",
 	"medsi.com", "gorzdrav.org", "emias.info", "selcdn.net", "ngenix.net", "ktalk.host",
 	"kontur.host", "express.ms",
+	// Added 28.11.2026 from v2fly/roscomvpn category-ru, each resolving to
+	// Russian addresses: Yandex's national domains, banks, 2GIS abroad, CDNs.
+	"yandex.by", "yandex.uz", "yandex.az", "yandex.md", "yandex.tj", "yandex.tm", "yandex.ee",
+	"yandex.lv", "yandex.lt", "yandex.co.il", "yandex.com.am", "yandex.com.ge",
+	"alfabank.com", "vtb24.com", "sber.world",
+	"2gis.ae", "2gis.am", "2gis.az", "2gis.kg", "2gis.uz",
+	"trbcdn.net", "timeweb.cloud", "jivosite.com", "x5.tech",
+	// More "what is my IP" services the Russian apps ask.
+	"sypexgeo.net", "ipapi.is", "iplocate.io", "ip.sb", "showip.net",
 }
+
+// ruBlocked is the names in the zones Roskomnadzor blocks (go run
+// ./tools/rublocked): sorted, one per line, each covering its subdomains, and
+// searched in place like the address tables. They go over the paths: direct,
+// such a site answers with the provider's stub page or not at all.
+//
+//go:embed ru_blocked.txt
+var ruBlocked string
 
 // RIPE NCC delegations to RU, merged: ru4 is big-endian uint32 pairs
 // [first, last], ru6 big-endian uint64 pairs over an address's top 64 bits.
@@ -89,8 +106,52 @@ const (
 )
 
 func isRuName(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	for _, n := range ruNames {
+	return matchName(ruNames, strings.TrimSuffix(strings.ToLower(host), "."))
+}
+
+// isRuBlocked reports whether host or a parent of it is in ruBlocked.
+func isRuBlocked(host string) bool {
+	return inNames(ruBlocked, strings.TrimSuffix(strings.ToLower(host), "."))
+}
+
+// inNames reports whether host or a parent of it is a line of t, sorted
+// names one per line, each ended by a newline.
+func inNames(t, host string) bool {
+	for h := host; strings.Contains(h, "."); h = h[strings.IndexByte(h, '.')+1:] {
+		if inSorted(t, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// inSorted reports whether s is a line of t. A binary search over the bytes:
+// the middle byte's line is compared, and the search goes on before or after it.
+func inSorted(t, s string) bool {
+	lo, hi := 0, len(t) // both at the start of a line, or hi at the end
+	for lo < hi {
+		m := lo + (hi-lo)/2
+		st := strings.LastIndexByte(t[:m], '\n') + 1
+		e := strings.IndexByte(t[st:], '\n')
+		if e < 0 {
+			return false // not newline-ended: a broken table finds nothing
+		}
+		e += st
+		switch line := t[st:e]; {
+		case line == s:
+			return true
+		case line < s:
+			lo = e + 1
+		default:
+			hi = st
+		}
+	}
+	return false
+}
+
+// matchName reports whether host is one of names or under one.
+func matchName(names []string, host string) bool {
+	for _, n := range names {
 		if host == n || strings.HasSuffix(host, "."+n) {
 			return true
 		}
@@ -125,7 +186,9 @@ func inRanges(t string, width int, v uint64) bool {
 
 // ruDirect reports whether host goes straight to the network as a Russian
 // site: Config.RuDirect is on, host is not a delivery probe's, and no direct
-// dial to it failed in the last ruDirectFor.
+// dial to it failed in the last ruDirectFor. For a name, the catalogue's word
+// comes first (RuPaths over the paths, then RuNames direct), then
+// DirectName's, then ruNames less the blocked ruBlocked.
 func (s *Switchboard) ruDirect(host string) bool {
 	if !s.cfg.RuDirect {
 		return false
@@ -136,7 +199,14 @@ func (s *Switchboard) ruDirect(host string) bool {
 		host = a.Unmap().String()
 		ru = isRuIP(a)
 	} else {
-		ru = isRuName(host) || s.cfg.DirectName != nil && s.cfg.DirectName(host)
+		switch {
+		case matchName(s.cfg.RuPaths, host):
+			return false
+		case matchName(s.cfg.RuNames, host), s.cfg.DirectName != nil && s.cfg.DirectName(host):
+			ru = true
+		default:
+			ru = isRuName(host) && !isRuBlocked(host)
+		}
 	}
 	if !ru {
 		return false

@@ -64,6 +64,12 @@ type Catalogue struct {
 	// tell a whitelist zone from the open internet (switchboard.Config): a
 	// "#control=host,host" line of a plain list.
 	ControlProbes []string `json:"control_probes,omitempty"`
+	// RuPaths and RuDirect correct the client's Russian sites
+	// (switchboard.Config RuPaths, RuNames): names, each with its subdomains,
+	// sent over the paths after all, and names sent direct; "#rupaths=" and
+	// "#rudirect=" lines of a plain list, comma-separated.
+	RuPaths  []string `json:"ru_paths,omitempty"`
+	RuDirect []string `json:"ru_direct,omitempty"`
 	// Lag replaces the brain's answer-time rule (brain.Config LagMs,
 	// LagFactor, LagGapMs): a "#lag=<ms>,<factor>,<gap ms>" line of a plain
 	// list, so the provider can tune how eagerly a quicker path takes the
@@ -88,6 +94,19 @@ const (
 	lagMinFactor, lagMaxFa = 1.1, 10.0
 	lagMinGapMs, lagMaxGap = 20, 5000
 )
+
+// names reads a "#rupaths="/"#rudirect=" value: comma-separated names,
+// lower-cased and without dots at the ends; a blank or a bare zone is dropped.
+func names(v string) []string {
+	var out []string
+	for _, h := range strings.Split(v, ",") {
+		h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
+		if strings.Contains(h, ".") && !strings.ContainsAny(h, " /*") {
+			out = append(out, h)
+		}
+	}
+	return out
+}
 
 // ParseLag reads "<ms>,<factor>,<gap ms>"; ok is false when it is malformed
 // or out of bounds.
@@ -320,6 +339,14 @@ func Parse(body []byte) (*Catalogue, error) {
 			}
 			continue
 		}
+		if v, ok := strings.CutPrefix(line, "#rupaths="); ok {
+			c.RuPaths = names(v)
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "#rudirect="); ok {
+			c.RuDirect = names(v)
+			continue
+		}
 		if v, ok := strings.CutPrefix(line, "#lag="); ok {
 			if l, ok := ParseLag(v); ok {
 				c.Lag = l
@@ -367,6 +394,7 @@ func Merge(cs []*Catalogue) *Catalogue {
 	for i, c := range cs {
 		if i == 0 {
 			out.Title, out.Fingerprint, out.RefreshSec, out.ControlProbes, out.Lag = c.Title, c.Fingerprint, c.RefreshSec, c.ControlProbes, c.Lag
+			out.RuPaths, out.RuDirect = c.RuPaths, c.RuDirect
 		}
 		kept := map[string]string{} // id in c → id in out
 		for _, e := range c.Paths {
