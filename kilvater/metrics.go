@@ -22,6 +22,8 @@ type Metrics struct {
 
 	mu   sync.Mutex
 	keys map[string]*keyStat
+	// rates are the per-key speed limits from SetKeyRates, by label.
+	rates map[string]int64
 	// fails counts refused v2 tags by claimed key id and reason. The id in a
 	// refused tag is unverified, so a scanner could mint endless ids: past
 	// maxFailLabels distinct ids the rest fold into key="other".
@@ -56,6 +58,8 @@ type keyStat struct {
 	winMu    sync.Mutex
 	winStart time.Time // when the current volume window began
 	winBase  int64     // up+down at that moment
+
+	pace keyPace // the key's speed limit, if Metrics.SetKeyRates gave it one
 }
 
 // windowBytes is what the key has carried in the current window of length win,
@@ -82,6 +86,7 @@ func (ks *keyStat) addUp(n int) {
 	}
 	ks.up.Add(int64(n))
 	ks.m.upBytes.Add(int64(n))
+	pace(ks.pace.up.Load(), n)
 }
 
 func (ks *keyStat) addDown(n int) {
@@ -90,6 +95,7 @@ func (ks *keyStat) addDown(n int) {
 	}
 	ks.down.Add(int64(n))
 	ks.m.downBytes.Add(int64(n))
+	pace(ks.pace.down.Load(), n)
 }
 
 // NewMetrics makes a metrics sink. v, if given, supplies the replay-hit count
@@ -110,6 +116,7 @@ func (m *Metrics) stat(label string) *keyStat {
 	ks := m.keys[label]
 	if ks == nil {
 		ks = &keyStat{m: m}
+		ks.pace.set(m.rates[label])
 		m.keys[label] = ks
 	}
 	return ks
