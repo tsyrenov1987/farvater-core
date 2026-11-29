@@ -79,6 +79,19 @@ var ruNames = []string{
 	"sypexgeo.net", "ipapi.is", "iplocate.io", "ip.sb", "showip.net",
 }
 
+// pushNames are the phones' push channels, sent direct on RuDirect's terms:
+// Google's FCM connections (mtalk, port 5228) and Apple's APNs (*.push.apple.com,
+// 5223/443). Held for hours, over a path such a connection dies with every
+// change of path and the pushes wait for the next one; direct, it outlives
+// them. Where the network drops it (an allow-listed one), the failed dial
+// sends it over the paths, as for a Russian site.
+var pushNames = []string{
+	"mtalk.google.com", "mtalk4.google.com",
+	"alt1-mtalk.google.com", "alt2-mtalk.google.com", "alt3-mtalk.google.com", "alt4-mtalk.google.com",
+	"alt5-mtalk.google.com", "alt6-mtalk.google.com", "alt7-mtalk.google.com", "alt8-mtalk.google.com",
+	"push.apple.com",
+}
+
 // ruBlocked is the names in the zones Roskomnadzor blocks (go run
 // ./tools/rublocked): sorted, one per line, each covering its subdomains, and
 // searched in place like the address tables. They go over the paths: direct,
@@ -205,7 +218,7 @@ func (s *Switchboard) ruDirect(host string) bool {
 		case matchName(s.cfg.RuNames, host), s.cfg.DirectName != nil && s.cfg.DirectName(host):
 			ru = true
 		default:
-			ru = isRuName(host) && !isRuBlocked(host)
+			ru = isRuName(host) && !isRuBlocked(host) || matchName(pushNames, host)
 		}
 	}
 	if !ru {

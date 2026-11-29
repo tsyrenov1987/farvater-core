@@ -366,3 +366,30 @@ func TestCatalogueCorrectsRussianSites(t *testing.T) {
 		}
 	}
 }
+
+// The push channels go direct, on RuDirect's terms: off with it, and over the
+// paths after a failed dial; Google's other names do not.
+func TestPushChannelsGoDirect(t *testing.T) {
+	s, _ := ruBoard(t)
+	for host, want := range map[string]bool{
+		"mtalk.google.com":        true,
+		"alt3-mtalk.google.com":   true,
+		"courier.push.apple.com":  true,
+		"api.push.apple.com":      true,
+		"www.google.com":          false,
+		"fcm.googleapis.com":      false,
+		"push.apple.com.evil.org": false,
+	} {
+		if got := s.ruDirect(host); got != want {
+			t.Errorf("ruDirect(%q) = %v, want %v", host, got, want)
+		}
+	}
+	s.ruFail("mtalk.google.com")
+	if s.ruDirect("mtalk.google.com") {
+		t.Fatal("a push channel whose direct dial failed still goes direct")
+	}
+	s.cfg.RuDirect = false
+	if s.ruDirect("courier.push.apple.com") {
+		t.Fatal("RuDirect off, yet a push channel went direct")
+	}
+}
