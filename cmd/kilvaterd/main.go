@@ -39,6 +39,7 @@ func main() {
 	acmeDomain := flag.String("acme", "", "domain to get a Let's Encrypt certificate for (TLS-ALPN-01); empty uses -cert/-key")
 	acmeCache := flag.String("acme-cache", "/var/lib/kilvaterd/acme", "directory where autocert stores certificates")
 	allowPrivate := flag.Bool("allow-private", false, "let clients reach loopback, private and link-local addresses (off: only public addresses)")
+	logDials := flag.Bool("log-dials", false, "log failed dials to client destinations (host:port) to stderr; off by default: an exit node keeps no record of where users go")
 	padMode := flag.String("pad", "moderate", "downstream traffic padding: off | moderate | heavy | site (site: behind nginx, bulk leaves in the record lengths of nginx's own file downloads)")
 	h2cMode := flag.Bool("h2c", false, "serve cleartext HTTP/2 for a TLS-terminating proxy (nginx/Caddy) in front; -listen may be unix:/path, and -cert/-key/-acme are ignored")
 	genKey := flag.Bool("genkey", false, "print a new random client key and exit")
@@ -124,7 +125,7 @@ func main() {
 	srv := &kilvater.Server{
 		Verifier: verifier,
 		Decoy:    http.FileServer(http.Dir(*decoyDir)),
-		Logger:   log.Default(),
+		Logger:   dialLogger(*logDials),
 
 		AllowPrivate: *allowPrivate,
 		Pad:          kilvater.ParsePadMode(*padMode),
@@ -536,4 +537,14 @@ func parsePorts(list string) ([]uint16, error) {
 		out = append(out, uint16(n))
 	}
 	return out, nil
+}
+
+// dialLogger is the server's logger, which only reports failed dials and so
+// names the destinations users reach: nil (nothing written) unless -log-dials
+// asks for it (audit C-02, 30.11.2026).
+func dialLogger(on bool) *log.Logger {
+	if on {
+		return log.Default()
+	}
+	return nil
 }
