@@ -342,13 +342,15 @@ func TestEdgeH2IsChromes(t *testing.T) {
 		return out
 	}
 	chrome := shape(loadH2FP(t, "testdata/h2fp/chrome-154.json"))
-	edge := shape(loadH2FP(t, "testdata/h2fp/edge-157.json"))
-	if len(edge) != len(chrome) {
-		t.Fatalf("edge %d frames, chrome %d", len(edge), len(chrome))
-	}
-	for i := range chrome {
-		if edge[i] != chrome[i] {
-			t.Errorf("frame %d:\n edge   %s\n chrome %s", i, edge[i], chrome[i])
+	for _, file := range []string{"edge-157.json", "edge-158.json"} {
+		edge := shape(loadH2FP(t, "testdata/h2fp/"+file))
+		if len(edge) != len(chrome) {
+			t.Fatalf("%s: edge %d frames, chrome %d", file, len(edge), len(chrome))
+		}
+		for i := range chrome {
+			if edge[i] != chrome[i] {
+				t.Errorf("%s frame %d:\n edge   %s\n chrome %s", file, i, edge[i], chrome[i])
+			}
 		}
 	}
 	firefox := shape(loadH2FP(t, "testdata/h2fp/firefox-160.json"))

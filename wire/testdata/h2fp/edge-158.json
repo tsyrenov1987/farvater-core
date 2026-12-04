@@ -1,0 +1,856 @@
+{
+  "client": "Edge 158.0.4370.61 (macOS arm64, headless)",
+  "captured": "2026-12-04",
+  "records": [
+    {
+      "ms": 0.3,
+      "type": 22,
+      "len": 1722
+    },
+    {
+      "ms": 27.6,
+      "type": 20,
+      "len": 1
+    },
+    {
+      "ms": 27.6,
+      "type": 23,
+      "len": 53
+    },
+    {
+      "ms": 29.6,
+      "type": 23,
+      "len": 87
+    },
+    {
+      "ms": 29.6,
+      "type": 23,
+      "len": 526
+    },
+    {
+      "ms": 30.4,
+      "type": 23,
+      "len": 26
+    },
+    {
+      "ms": 55.7,
+      "type": 23,
+      "len": 122
+    },
+    {
+      "ms": 55.7,
+      "type": 23,
+      "len": 68
+    },
+    {
+      "ms": 56,
+      "type": 23,
+      "len": 117
+    },
+    {
+      "ms": 124.4,
+      "type": 23,
+      "len": 123
+    },
+    {
+      "ms": 124.4,
+      "type": 23,
+      "len": 326
+    },
+    {
+      "ms": 130.9,
+      "type": 23,
+      "len": 57
+    },
+    {
+      "ms": 130.9,
+      "type": 23,
+      "len": 526
+    },
+    {
+      "ms": 130.9,
+      "type": 23,
+      "len": 526
+    },
+    {
+      "ms": 130.9,
+      "type": 23,
+      "len": 526
+    },
+    {
+      "ms": 131,
+      "type": 23,
+      "len": 26
+    },
+    {
+      "ms": 131.6,
+      "type": 23,
+      "len": 55
+    },
+    {
+      "ms": 157.4,
+      "type": 23,
+      "len": 58
+    }
+  ],
+  "frames": [
+    {
+      "ms": 30,
+      "type": "SETTINGS",
+      "len": 24,
+      "settings": [
+        {
+          "id": 1,
+          "val": 65536
+        },
+        {
+          "id": 2,
+          "val": 0
+        },
+        {
+          "id": 4,
+          "val": 6291456
+        },
+        {
+          "id": 6,
+          "val": 262144
+        }
+      ]
+    },
+    {
+      "ms": 30,
+      "type": "WINDOW_UPDATE",
+      "len": 4,
+      "increment": 15663105
+    },
+    {
+      "ms": 30.1,
+      "type": "HEADERS",
+      "stream": 1,
+      "len": 500,
+      "end_stream": true,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 0,
+        "weight": 256
+      },
+      "headers": [
+        [
+          ":method",
+          "GET"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "upgrade-insecure-requests",
+          "1"
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "accept",
+          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        ],
+        [
+          "sec-fetch-site",
+          "none"
+        ],
+        [
+          "sec-fetch-mode",
+          "navigate"
+        ],
+        [
+          "sec-fetch-user",
+          "?1"
+        ],
+        [
+          "sec-fetch-dest",
+          "document"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "priority",
+          "u=0, i"
+        ]
+      ]
+    },
+    {
+      "ms": 30.4,
+      "type": "SETTINGS",
+      "len": 0,
+      "ack": true
+    },
+    {
+      "ms": 55.8,
+      "type": "HEADERS",
+      "stream": 3,
+      "len": 96,
+      "end_stream": true,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 0,
+        "weight": 256
+      },
+      "headers": [
+        [
+          ":method",
+          "GET"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/s.css"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "text/css,*/*;q=0.1"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "no-cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "style"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=0"
+        ]
+      ]
+    },
+    {
+      "ms": 55.8,
+      "type": "HEADERS",
+      "stream": 5,
+      "len": 42,
+      "end_stream": true,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 3,
+        "weight": 220
+      },
+      "headers": [
+        [
+          ":method",
+          "GET"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/a.js"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "*/*"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "no-cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "script"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=1"
+        ]
+      ]
+    },
+    {
+      "ms": 56,
+      "type": "HEADERS",
+      "stream": 7,
+      "len": 91,
+      "end_stream": true,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 5,
+        "weight": 183
+      },
+      "headers": [
+        [
+          ":method",
+          "GET"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/i.png"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "no-cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "image"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=2, i"
+        ]
+      ]
+    },
+    {
+      "ms": 124.4,
+      "type": "HEADERS",
+      "stream": 9,
+      "len": 97,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 0,
+        "weight": 220
+      },
+      "headers": [
+        [
+          ":method",
+          "POST"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/connect"
+        ],
+        [
+          "content-length",
+          "300"
+        ],
+        [
+          "pragma",
+          "no-cache"
+        ],
+        [
+          "cache-control",
+          "no-cache"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "*/*"
+        ],
+        [
+          "origin",
+          "https://h2fp.test:8444"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "empty"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=1, i"
+        ]
+      ]
+    },
+    {
+      "ms": 124.5,
+      "type": "DATA",
+      "stream": 9,
+      "len": 300,
+      "end_stream": true
+    },
+    {
+      "ms": 130.9,
+      "type": "HEADERS",
+      "stream": 11,
+      "len": 31,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 0,
+        "weight": 220
+      },
+      "headers": [
+        [
+          ":method",
+          "POST"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/stream"
+        ],
+        [
+          "pragma",
+          "no-cache"
+        ],
+        [
+          "cache-control",
+          "no-cache"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "*/*"
+        ],
+        [
+          "origin",
+          "https://h2fp.test:8444"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "empty"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=1, i"
+        ]
+      ]
+    },
+    {
+      "ms": 130.9,
+      "type": "DATA",
+      "stream": 11,
+      "len": 500
+    },
+    {
+      "ms": 131,
+      "type": "DATA",
+      "stream": 11,
+      "len": 500
+    },
+    {
+      "ms": 131,
+      "type": "DATA",
+      "stream": 11,
+      "len": 500
+    },
+    {
+      "ms": 131,
+      "type": "DATA",
+      "stream": 11,
+      "len": 0,
+      "end_stream": true
+    },
+    {
+      "ms": 131.6,
+      "type": "HEADERS",
+      "stream": 13,
+      "len": 29,
+      "end_stream": true,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 0,
+        "weight": 220
+      },
+      "headers": [
+        [
+          ":method",
+          "GET"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/done"
+        ],
+        [
+          "pragma",
+          "no-cache"
+        ],
+        [
+          "cache-control",
+          "no-cache"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "*/*"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "empty"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=1, i"
+        ]
+      ]
+    },
+    {
+      "ms": 157.5,
+      "type": "HEADERS",
+      "stream": 15,
+      "len": 32,
+      "end_stream": true,
+      "priority": {
+        "exclusive": true,
+        "depends_on": 0,
+        "weight": 220
+      },
+      "headers": [
+        [
+          ":method",
+          "GET"
+        ],
+        [
+          ":authority",
+          "h2fp.test:8444"
+        ],
+        [
+          ":scheme",
+          "https"
+        ],
+        [
+          ":path",
+          "/favicon.ico"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"macOS\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "accept",
+          "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "no-cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "image"
+        ],
+        [
+          "referer",
+          "https://h2fp.test:8444/"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "ru-US,ru;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
+        ],
+        [
+          "cookie",
+          "_sid=h2fp"
+        ],
+        [
+          "priority",
+          "u=1, i"
+        ]
+      ]
+    }
+  ],
+  "client_hello": "010006b60303211d719900df27fb2c67120b2f9c656bbc0e55ddebb8d738767b7c9ca088f6e4201d816626a15dde5b74c324ee30fb7f520b3be6c9bd3fbe7e4129b7cb4bc7b78f00205a5a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f00350100064d0a0a0000000d001a00183a3a090409050906040308040401050308050501080606010010000e000c02683208687474702f312e31fe0d00ba0000010001a9002031ca8a59d5eb87c35a1ab740c0048a6b8f606ec234c7bd0ac1c29c2ec05a5c6d00909ad3cab8dc756a7ab6bd747629d9b7b7e84ad3b2f097dbeff2fdec826cb745c3fb953b7a11daf0b7c6b01b6a165cf9ce1743429d41a870afb12bec3868b63c90dcfb95cca68fe9f15c436324b2cac660c5ca2e9713a57a28f4448a6bbf0698340c39e7f43d12f3df60190a57b953a5b52743509748fed44a8849c46315820631d6f51d368af47bfd4335e1f579b46e0f002d00020101ff01000100003304ef04ed6a6a00010011ec04c0d9f83d8b8b63a2e9bfabc50f155a894b5a649ecbcfadc4b7680737838c0fde98cae2a182e4261260073a1439338b17ad0becc111d5bba205cde16a4e7555120534bde722166e703382232aba25b44c36b32970c98db3351c290d9d92a87184981f261db8017d441c6a87ca8964dc4dc8ba8f01d14bea94c6532333cd31c61df8891be02f20461a6fa93ec522be9a8a42e01a0c5d156e3c9bbbaf853dfb63956e327597800721820bd68b38427bbb5bf8603abc31f9cb03fa90ccc899099c81a8ea555dd2b3202cb411a3186d2d4550f1cb0bf1ba1a3cc562eef53159b115b237b485f5a0457cb691c7747497b2d0e6511c27bd538bc424689be633502ed71afbcc849879866e358823676ff73598356cc760b32d7ea32a51e55ee29b7ae462b4a9179975a8b7a593223bc080b30488b0a30ec0db3ad10418e15167752cc2fd1327a6dc4011618e35679c518aa81df561935343789260ef2c1071109301392522e60528c0363fea6e658706087922da3cac67c1817027b9ec2ba9df21ced0db6e6d4c23878a2cf94b8bc5593344e235440b4520b1777927628474848a189f00f7901be0aa3ee59d7e26b687d9a3e40c3560130a4f5cb9a1457979ca7ab8a7737b9576b16021528b4ca973498fc13e5db749dd942500dac081eab0cc5a069b6a8a2c70a5050b903da08cd05c90206a05cd053894c06e058109b1408273e547af625bc357b43ea6521b5425762c1baae6ccf2c231e94a45b4076984b617af458ceb399a9e7433e6f5253836676657b9caa55d20b2a369d428c4c0c0b45942db6a6ae359699f79806b13c29de5bba41c7b8b5b3683eb8b3a030937a296f0b45b03798b53444bc35c2e4c2c5e3d38465e6cadbf146f123a9322a93c25172208dc455f566d53f4a1ff624fe08599eeb442c9703e30fa4f7827516e725393e1b4083a8705fc933f532842ea7555728d0dd7752435cfe6644cc97709ccc96a44183d06485a983494c8d60827d56e7db39b96cb22bdb0442474b89e910631745227a5836e138440b630ae5b9c9dfa66cb299a61f7423455250a417ded6baa4281b0b0d9ae20c99e98c180ea212080b92c6e11b43969c64482b611cc3a5a272395ac6222ecbd154a3e2043b0bb1a2885fa538e5828ca7b0ad51c903333cf9a448693f9abf4203b4832484e3c5b78272e3eb1b1a8681ec0c1b34d10a74d4594013baeb4d10b8d366952168ecb277d78db12d76b70d8f03357937c0f4067de4a5834559a3b127c70113c031a1b4ee8c44e600551669f0d51b15f2c0d0b4423bb9345f10c39aba1799f2778841762e895bec3d116ee3a05d65115c686a813740b81988811927ee1a9509762ab6fec9006a1b03eccb34dc753d3708ae8576d9a04654ea6090367522b506fa866727589936490c7e6a6cd89317db7832da50c80632298adf08a1224a3b6f8c5d217a84db8854fe285d2052f73a1b07d803c7174955bd74ff0331376a171523b7b06eb3c12b281b3e515a97c3075da91fb59161907c975fc2d08753a347843c073cc7dd78c325a75ee321c39b2b30b8530dd40ac66036ff4c6923788c6e0d625fc5675ef3a5151ec7162629e35c19997f554c0e2476a092983746e2de4cf1465c84ce6b3b18b0959689013559596eae121f36dfe4cac11334da63b4989bd7cb78725298b5a71ae2f3c6787bc1a43bf90a6e887d9548aab4e48d803001d00202733fd5543389ce2172de7f697017c33148c4e7b8bc60522753c164e57ee66130000000e000c000009683266702e74657374002b000706eaea03040303000b0002010000230000000a000c000a6a6a11ec001d0017001800170000001b000302000244cd00050003026832000500050100000000001200008a8a000100"
+}

@@ -26,8 +26,8 @@ import (
 // only reorders and never claims a value the Transport does not use.
 //
 // chromeH2 was recorded from Chrome 154 into testdata/h2fp/chrome-154.json;
-// TestKilvaterH2MatchesChrome holds the client to that file. Edge 157
-// (testdata/h2fp/edge-157.json) opens HTTP/2 exactly as Chrome does, frame
+// TestKilvaterH2MatchesChrome holds the client to that file. Edge 157 and 158
+// (testdata/h2fp/edge-157.json, edge-158.json) open HTTP/2 exactly as Chrome does, frame
 // for frame, so fp=edge gets chromeH2 too (TestEdgeH2IsChromes).
 //
 // Firefox 160 (testdata/h2fp/firefox-160.json) is recorded but has no profile:
