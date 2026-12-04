@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sort"
+	"strings"
 )
 
 // PathInfo identifies a path of the catalogue. White: the catalogue says the
@@ -129,6 +130,8 @@ type Brain struct {
 	leaderSince int64
 	lastPick    map[string]int64
 	floorAt     map[string]int64 // entry address → when the floor last sent a flow there
+	addrAt      map[string]int64 // entry address → when a flow not of the floor last went there
+	netFloorAt  map[string]int64 // entry subnet → when the floor last opened a new address in it
 	picks       []pickRec
 	spreadN     int              // flows shared out by spread, for taking turns
 	trialAt     map[string]int64 // when a path on trial as a mate got its last flow
@@ -177,7 +180,7 @@ type Brain struct {
 
 // New creates a brain for one network context.
 func New(cfg Config, ctx string, paths []PathInfo, seed uint64) *Brain {
-	b := &Brain{cfg: cfg, ctx: ctx, paths: paths, st: map[string]*PathState{}, lastPick: map[string]int64{}, floorAt: map[string]int64{},
+	b := &Brain{cfg: cfg, ctx: ctx, paths: paths, st: map[string]*PathState{}, lastPick: map[string]int64{}, floorAt: map[string]int64{}, addrAt: map[string]int64{}, netFloorAt: map[string]int64{},
 		Gov: NewGovernor(), Diag: NewDiagnoser(paths), Breaker: NewBreaker(cfg.Breaker), J: NewJournal(1000), rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
 		saved: map[string]ctxState{}, switchedAt: math.MinInt64, asleep: map[string]bool{}, demoted: map[string]int64{}, probeLost: map[string]int64{}}
 	for _, p := range paths {
@@ -624,6 +627,36 @@ const LeadFreshMs = 10000
 // still get their floor flow each, a few seconds apart.
 const FloorGapMs = 3000
 
+// FloorNewAddrMs spaces the floor's flows to addresses of one subnet that
+// carried no flow of their own (the leader's, exploration's) in the last
+// FanRecentMs. The floor gives every path a flow
+// every FloorMs, and the direct paths sit on a dozen addresses of one /24:
+// one subscriber reached 15 of them an hour (p50; p90 22), a count of
+// destinations inside one /24 and port that a stateful box keeps cheaply
+// (KT-004, 04.12.2026). Every path stays in the fan and takes flows on its
+// record as before; only the floor's background flows to an address not seen
+// lately wait their turn, so about four new addresses of a subnet an hour.
+// Paths on an address in use still get their floor every FloorMs.
+const (
+	FloorNewAddrMs = 15 * 60_000
+	FanRecentMs    = 60 * 60_000
+)
+
+// subnetOf names the subnet an entry address belongs to: the /24 of an IPv4
+// address, the /48 of an IPv6 one, the name itself for anything else.
+func subnetOf(ip string) string {
+	if strings.Contains(ip, ":") {
+		if parts := strings.SplitN(ip, ":", 4); len(parts) == 4 {
+			return strings.Join(parts[:3], ":")
+		}
+		return ip
+	}
+	if strings.Count(ip, ".") == 3 && strings.Trim(ip, "0123456789.") == "" {
+		return ip[:strings.LastIndexByte(ip, '.')]
+	}
+	return ip
+}
+
 // answeredNow returns, of the available paths answered within LeadFreshMs of
 // now, the one whose answers come quickest (one with no answer time known
 // after those with one, the latest answered first); "" when none answered.
@@ -739,10 +772,17 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		if ip != "" && now-b.floorAt[ip] < FloorGapMs {
 			continue
 		}
+		fresh := ip != "" && now-b.addrAt[ip] >= FanRecentMs
+		if fresh && now-b.netFloorAt[subnetOf(ip)] < FloorNewAddrMs {
+			continue
+		}
 		if now-b.lastPick[p] >= floor {
 			primary, explore, reason = p, true, "explore_floor"
 			if ip != "" {
 				b.floorAt[ip] = now
+			}
+			if fresh {
+				b.netFloorAt[subnetOf(ip)] = now
 			}
 			break
 		}
@@ -794,6 +834,11 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		tertiary = b.whiteEscape(avail, now)
 	}
 	b.lastPick[primary] = now
+	if ip := b.info(primary).IP; ip != "" && reason != "explore_floor" {
+		// The floor's own flows do not make an address one in use, or
+		// every address it reached would stay "in use" by the next.
+		b.addrAt[ip] = now
+	}
 	if primary == b.leader && b.askedAt <= b.st[primary].AnsweredAt {
 		b.askedAt = now
 	}
