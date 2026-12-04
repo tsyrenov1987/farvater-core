@@ -83,7 +83,15 @@ var (
 	bondLegCapMin  = 64 << 10
 	bondLegCapInit = 256 << 10
 	bondLegQueue   = 600 * time.Millisecond // a leg's cap is this much of its delivery rate
-	bondAckEvery   = 32 << 10
+	// An ACK goes when a leg has brought bondAckEvery since the last one, or
+	// at a tick bondAckGap after it; the window opening and a leg's first
+	// frame still answer at once. At a tick each, a download sent one small
+	// record up for every 20-30 KB down (capture 04.12.2026, KT-002: 54-byte
+	// records were 73-95 % of the records up); a browser's h2 sends a few
+	// WINDOW_UPDATEs per megabyte. The sender hedges after bondHedgeAfter and
+	// sizes a leg from bondRateEvery of ACKs, both well above the gap.
+	bondAckEvery   = 128 << 10
+	bondAckGap     = 80 * time.Millisecond
 	bondCloseGrace = 2 * time.Second
 	bondWriteHeld  = 10 * time.Millisecond // a write longer than this is one the route holds back
 	bondLateShare  = 0.75                  // of the window the others may fill before a leg's chunk arrives
@@ -118,6 +126,7 @@ type bondLeg struct {
 	writing  time.Time // since when its writer has been in a write; zero when it is not
 	rate     float64   // bytes per second, smoothed
 	ackDue   bool
+	ackAt    time.Time // when this leg last carried an ACK
 	finSent  bool
 	dead     bool
 	accepted bool // the far end answered on it
@@ -186,6 +195,8 @@ type Bond struct {
 	ackRcv     uint64 // what the last ACK said
 	ackRead    uint64
 	lastRx     *bondLeg
+	lastAck    time.Time // when any leg last carried an ACK
+	acksSent   int       // ACK frames written, all legs
 	ackForce   bool
 
 	closed    bool
@@ -1006,6 +1017,9 @@ func (b *Bond) writer(l *bondLeg) {
 				binary.BigEndian.PutUint64(ackBody[8:], b.read)
 				binary.BigEndian.PutUint64(ackBody[16:], l.rcvd)
 				l.rcvdAcked = l.rcvd
+				l.ackAt = b.now()
+				b.lastAck = l.ackAt
+				b.acksSent++
 				typ, body = FrameAck, ackBody[:]
 				if b.ackNoLeg {
 					body = ackBody[:16]
@@ -1127,12 +1141,13 @@ func (b *Bond) ticker(tick, idleTick time.Duration) {
 		case <-t.C:
 		}
 		b.mu.Lock()
-		if b.rcvNext != b.ackRcv || b.read != b.ackRead || b.ackForce {
+		now := b.now()
+		if b.ackForce || (b.rcvNext != b.ackRcv || b.read != b.ackRead) && now.Sub(b.lastAck) >= bondAckGap {
 			b.ackForce = false
 			b.wantAckLocked()
 		}
 		for l := range b.legs {
-			if l.rcvd != l.rcvdAcked {
+			if l.rcvd != l.rcvdAcked && now.Sub(l.ackAt) >= bondAckGap {
 				l.ackDue = true
 			}
 		}

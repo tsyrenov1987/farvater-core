@@ -150,6 +150,9 @@ func shapedThroughput(t *testing.T, n int, shapes []legShape) float64 {
 	return shapedThroughputOld(t, n, shapes, false)
 }
 
+// lastAcks is the receiver's ACK count of the last shapedThroughputOld run.
+var lastAcks int
+
 // shapedThroughputOld is shapedThroughput with a receiver that speaks as an
 // end without [leg] in its ACKs, if old.
 func shapedThroughputOld(t *testing.T, n int, shapes []legShape, old bool) float64 {
@@ -174,6 +177,9 @@ func shapedThroughputOld(t *testing.T, n int, shapes []legShape, old bool) float
 	sendAll(t, a, data, errs)
 	got, err := recvAll(b)
 	d := time.Since(start)
+	b.mu.Lock()
+	lastAcks = b.acksSent
+	b.mu.Unlock()
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("got %d/%d bytes, %v", len(got), len(data), err)
 	}
@@ -352,5 +358,36 @@ func TestBondOneLegCrawls(t *testing.T) {
 		}
 		a.Close()
 		b.Close()
+	}
+}
+
+// KT-002 (04.12.2026): the receiver of a download answers with a few ACKs per
+// MiB, not one per 20-30 KB, and the bond still comes close to the sum.
+func TestBondAcksSparse(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	for _, c := range []struct {
+		name   string
+		shapes []legShape
+	}{
+		{"equal", []legShape{{500 << 10, 40 * time.Millisecond, 0, 0, 0, 0}, {500 << 10, 40 * time.Millisecond, 0, 0, 0, 0}}},
+		{"fast", []legShape{{2500 << 10, 30 * time.Millisecond, 1 << 20, 0, 0, 0}, {1500 << 10, 60 * time.Millisecond, 1 << 20, 0, 0, 0}}},
+		{"far+bufs", []legShape{{500 << 10, 120 * time.Millisecond, 2 << 20, 0, 0, 0}, {450 << 10, 200 * time.Millisecond, 2 << 20, 0, 0, 0}}},
+	} {
+		sum := 0.0
+		for _, s := range c.shapes {
+			sum += s.rate
+		}
+		n := 8 << 20
+		got := shapedThroughput(t, n, c.shapes)
+		perMiB := float64(lastAcks) / float64(n>>20)
+		t.Logf("%-9s %.0f%% of the sum, %d ACKs = %.1f per MiB", c.name, 100*got/sum, lastAcks, perMiB)
+		if perMiB > 30 { // 103 per MiB before (20 ms ticks, 32 KiB)
+			t.Errorf("%s: %.1f ACKs per MiB", c.name, perMiB)
+		}
+		if got < 0.7*sum {
+			t.Errorf("%s: %.0f%% of the sum", c.name, 100*got/sum)
+		}
 	}
 }
