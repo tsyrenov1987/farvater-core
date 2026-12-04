@@ -766,6 +766,13 @@ func (s *h2MuxStream) CloseWrite() error {
 // WriteClose writes p as the last of the request body and ends it. With a
 // gathering body the two go out as one DATA frame carrying END_STREAM;
 // through a pipe they stay a write and a close.
+// GathersWrites passes on whether the request body cuts writes into frames
+// itself (an h2Body), so a kilvater.Shaper hands it a burst in one Write.
+func (s *h2MuxStream) GathersWrites() bool {
+	_, ok := s.up.(*h2Body)
+	return ok
+}
+
 func (s *h2MuxStream) WriteClose(p []byte) error {
 	if s.up == nil {
 		return io.ErrClosedPipe

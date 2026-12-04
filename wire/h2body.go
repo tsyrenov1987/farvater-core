@@ -26,6 +26,14 @@ type h2Body struct {
 const (
 	h2BodyPiece = 16384 - 9
 	h2BodyHold  = 4 * 16384 // a writer waits once this much is unread
+	// h2BodyMinTail: a Read that would leave less than this behind a full
+	// piece takes half of what is there instead. A sender that writes in
+	// bursts (an upload at a capped rate) otherwise ends every burst with a
+	// full frame and a frame of its last few bytes; at 64 KiB bursts that
+	// was a record of 83 bytes after every fourth full one, and on the stand
+	// of the audit one of 62 bytes every ~91 KB (KT-009). Two half frames
+	// are what an upload's sizes are made of anyway.
+	h2BodyMinTail = 4096
 )
 
 func newH2Body(piece int) *h2Body {
@@ -49,6 +57,10 @@ func (b *h2Body) Write(p []byte) (int, error) {
 			return n, io.ErrClosedPipe
 		}
 		k := min(len(p), h2BodyHold-len(b.buf))
+		if len(p)-k < min(h2BodyMinTail, b.piece/4) {
+			// Never leave a short tail to come later, alone (see Read).
+			k = len(p)
+		}
 		b.buf = append(b.buf, p[:k]...)
 		p, n = p[k:], n+k
 		b.cond.Broadcast()
@@ -89,7 +101,11 @@ func (r h2BodyReader) Read(p []byte) (int, error) {
 	if len(b.buf) == 0 {
 		return 0, b.werr
 	}
-	n := copy(p[:min(len(p), b.piece)], b.buf)
+	k := min(len(p), b.piece)
+	if rest := len(b.buf) - k; rest > 0 && rest < min(h2BodyMinTail, b.piece/4) {
+		k = (len(b.buf) + 1) / 2
+	}
+	n := copy(p[:k], b.buf)
 	b.buf = b.buf[:copy(b.buf, b.buf[n:])]
 	b.cond.Broadcast()
 	if len(b.buf) == 0 && b.werr == io.EOF {
@@ -117,6 +133,10 @@ func (b *h2Body) WriteClose(p []byte) error {
 	b.cond.Broadcast()
 	return nil
 }
+
+// GathersWrites tells a kilvater.Shaper that a burst may be written here
+// whole: Read, not the writer, cuts it into frames.
+func (b *h2Body) GathersWrites() bool { return true }
 
 func (r h2BodyReader) Close() error {
 	b := r.b

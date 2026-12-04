@@ -176,6 +176,13 @@ func (s *Shaper) writeDataLocked(p []byte) error {
 			b = AppendFrame(b, FrameData, p[:n])
 			p = p[n:]
 		}
+		if g, ok := s.w.(Gatherer); ok && g.GathersWrites() {
+			// The writer cuts frames itself; cut here, the reader on the
+			// other side could take a piece before the burst's tail is
+			// written, and the tail would leave as a record of its own.
+			_, err := s.w.Write(b)
+			return err
+		}
 		for len(b) > 0 {
 			n := min(len(b), sitePiece)
 			if _, err := s.w.Write(b[:n]); err != nil {
@@ -223,6 +230,11 @@ const (
 // server is made of (measured on a live entry, docs/KILVATER.md §8). Where a
 // kilvater frame starts and ends has nothing to do with it.
 const sitePiece = 16384 - 9
+
+// Gatherer is a writer that joins what is written to it and cuts it into
+// frames of its own (the client's HTTP/2 request body). PadSite hands it a
+// whole burst in one Write instead of pieces (KT-009).
+type Gatherer interface{ GathersWrites() bool }
 
 func earlyPadSize(n int) int {
 	if n < earlyFloor {

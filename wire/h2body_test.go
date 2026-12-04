@@ -129,3 +129,40 @@ func TestH2ShaperHoldsWindowUpdates(t *testing.T) {
 		t.Fatal("an update on an unknown stream was held")
 	}
 }
+
+// A burst that is a few bytes over full pieces leaves no frame of those few
+// bytes: the last two frames share what is left (KT-009).
+func TestH2BodyNoShortTail(t *testing.T) {
+	for _, size := range []int{16388, 65552, 3*h2BodyPiece + 52, 40000, 300} {
+		b := newH2Body(h2BodyPiece)
+		want := bytes.Repeat([]byte{7}, size)
+		// Above h2BodyHold the writer waits for the reader, as it does in use.
+		go func() { b.Write(want); b.Close() }()
+		r := h2BodyReader{b}
+		var got, sizes []int
+		buf := make([]byte, 16384)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				sizes = append(sizes, n)
+				got = append(got, n)
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		total := 0
+		for i, n := range sizes {
+			total += n
+			if n > h2BodyPiece || (size >= h2BodyMinTail && n < h2BodyMinTail) {
+				t.Fatalf("size %d: reads of %v (read %d)", size, sizes, i)
+			}
+		}
+		if total != size {
+			t.Fatalf("size %d: read %d", size, total)
+		}
+	}
+}

@@ -202,7 +202,7 @@ func TestKilvaterFrameLab(t *testing.T) {
 		return &loggedConn{tallyConn: tallyConn{tc, up, down}, wl: wl, rl: rl}, nil
 	}
 	spec := kilTestSpec(os.Getenv("KILFRAME_KEY"))
-	spec.Fingerprint = ""
+	spec.Fingerprint = os.Getenv("KILFRAME_FP") // "" for bare x/net, "edge" as the apps send
 	spec.Pad = os.Getenv("KILFRAME_PAD")
 	w, err := newKilWire(spec, tlsDial)
 	if err != nil {
@@ -260,9 +260,17 @@ func TestKilvaterFrameLab(t *testing.T) {
 		_, runErr = sess.Run(ctx, Target{Host: host, Port: port}, prelude, src, cw, nopMeter{})
 		close(done)
 	}()
-	buf := make([]byte, 16<<10)
+	// KILFRAME_CHUNK and KILFRAME_GAPMS feed the upload the way a
+	// rate-limited sender does (curl --limit-rate): chunks with pauses.
+	chunk, _ := strconv.Atoi(os.Getenv("KILFRAME_CHUNK"))
+	if chunk <= 0 {
+		chunk = 16 << 10
+	}
+	gap, _ := strconv.Atoi(os.Getenv("KILFRAME_GAPMS"))
+	buf := make([]byte, chunk)
 	for i := 0; i < n; i += len(buf) {
 		src <- append([]byte(nil), buf...)
+		time.Sleep(time.Duration(gap) * time.Millisecond)
 	}
 	if n > 0 {
 		close(src)
