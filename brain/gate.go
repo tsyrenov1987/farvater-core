@@ -63,6 +63,71 @@ func cdnGated(p PathInfo) bool {
 	return p.Door == DoorCDNvideo || strings.HasSuffix(p.Door, doorPaidSuffix) || p.Rail == "kilbond"
 }
 
+// cappedDoor reports whether p goes in at the CDNvideo entry and is not a
+// bond: that entry is one machine whose channel, about 10 Mbit/s, every phone
+// on it shares (owner, 05.12.2026: "low speed in the whitelist zone").
+func cappedDoor(p PathInfo) bool {
+	d := p.Door
+	if i := strings.IndexByte(d, '@'); i >= 0 {
+		d = d[:i]
+	}
+	return d == DoorCDNvideo && p.Rail != "kilbond"
+}
+
+// wideWhite reports whether p is an allow-listed path that does not squeeze
+// through the capped entry: the Yandex CDN and VK CDN entries, or a bond,
+// whose CDNvideo leg is the spare one.
+func wideWhite(p PathInfo) bool {
+	return !cappedDoor(p) && (p.Rail == "kilbond" || ycdnGated(p))
+}
+
+// uncapped returns, in a whitelist zone with the leader at the capped entry,
+// a wide allow-listed path (wideWhite) that answered within GateWindowMs and
+// delivers about as well as the leader: it takes the lead. The capped entry
+// answers sooner, being in Russia, and is never measured under SlowBps, so
+// neither a quicker answer nor a slow goodput would ever move the lead off
+// it, while the wide paths carry several times more. "" otherwise.
+func (b *Brain) uncapped(avail []string, now int64) (string, string) {
+	if b.leader == "" || !cappedDoor(b.info(b.leader)) || !b.Zone(now) {
+		return "", ""
+	}
+	ls := b.st[b.leader]
+	var cands []string
+	for _, p := range avail {
+		s := b.st[p]
+		if p == b.leader || !wideWhite(b.info(p)) || b.held(p, now) || b.Breaker.Tripped(p, now) || b.muchSlower(p, now) {
+			continue
+		}
+		if s.AnsweredAt == 0 || s.AnsweredAt < now-GateWindowMs {
+			continue
+		}
+		if s.evDelivB >= 0.5 && s.DelivMean() < ls.DelivMean()-b.cfg.LeaderDelta {
+			continue
+		}
+		cands = append(cands, p)
+	}
+	if len(cands) == 0 {
+		return "", ""
+	}
+	// answeredNow looks within LeadFreshMs only; past it, the latest answer.
+	best := b.answeredNow(cands, now)
+	if best == "" {
+		for _, p := range cands {
+			if best == "" || b.st[p].AnsweredAt > b.st[best].AnsweredAt {
+				best = p
+			}
+		}
+	}
+	return best, fmt.Sprintf("whitelist zone: %s goes in at the capped CDNvideo entry, %s does not", b.leader, best)
+}
+
+// capBehind reports whether p, at the capped entry, is kept from taking the
+// lead back from a wide allow-listed leader on a longer record or a quicker
+// answer alone. A trip, stalls or a slow measure still move the lead to it.
+func (b *Brain) capBehind(p string, now int64) bool {
+	return b.leader != "" && cappedDoor(b.info(p)) && wideWhite(b.info(b.leader)) && b.Zone(now)
+}
+
 // gated returns the paths kept out of the fan right now (nil: none).
 func (b *Brain) gated(now int64) map[string]bool {
 	cell := b.cellular()

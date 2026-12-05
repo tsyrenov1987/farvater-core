@@ -522,7 +522,7 @@ func (b *Brain) quicker(avail []string, now int64) (string, string) {
 	_, slow := b.slowLeader(now)
 	best, bestMs := "", int64(0)
 	for _, p := range avail {
-		if p == b.leader || b.held(p, now) || b.muchSlower(p, now) || b.backSeat(b.info(p), now) {
+		if p == b.leader || b.held(p, now) || b.muchSlower(p, now) || b.backSeat(b.info(p), now) || b.capBehind(p, now) {
 			continue
 		}
 		s := b.st[p]
@@ -730,6 +730,17 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		if p := b.answeredNow(front, now); p != "" {
 			l, why = p, "answers now"
 		}
+		if cappedDoor(b.info(l)) && b.Zone(now) {
+			var wide []string
+			for _, p := range front {
+				if wideWhite(b.info(p)) && !b.held(p, now) {
+					wide = append(wide, p)
+				}
+			}
+			if p := b.answeredNow(wide, now); p != "" {
+				l, why = p, "whitelist zone: a wide allow-listed path answers now, the CDNvideo entry is capped"
+			}
+		}
 		if p := b.bondLead(avail, now); p != "" {
 			l, why = p, "zone on cellular: the bond carries CDNvideo and VK together"
 		}
@@ -740,7 +751,9 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 	} else {
 		ls := b.st[b.leader]
 		settled := b.settled(ls, now) && !b.bondHolds(now)
-		if cand, m := b.bestBy(avail, b.leader, true, now); settled && cand != "" && m >= ls.Mean()+b.cfg.LeaderDelta && !b.muchSlower(cand, now) && !b.muchLaggier(cand, now) && !b.held(cand, now) {
+		if cand, why := b.uncapped(avail, now); cand != "" {
+			b.setLeader(cand, now, "lead_uncapped", why)
+		} else if cand, m := b.bestBy(avail, b.leader, true, now); settled && cand != "" && m >= ls.Mean()+b.cfg.LeaderDelta && !b.muchSlower(cand, now) && !b.muchLaggier(cand, now) && !b.held(cand, now) && !b.capBehind(cand, now) {
 			b.setLeader(cand, now, "lead_switch", fmt.Sprintf("posterior %.2f vs %.2f of %s", m, ls.Mean(), b.leader))
 		} else if ls.ConsecutiveStalls() >= b.cfg.LeaderStallStrikes {
 			if cand, _ := b.bestBy(avail, b.leader, false, now); cand != "" {
