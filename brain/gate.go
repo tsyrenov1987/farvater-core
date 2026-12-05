@@ -137,6 +137,16 @@ func openPath(p PathInfo) bool { return !p.White && !vkGated(p) && !cdnGated(p) 
 // the next two failures brought them back — eight times an hour.
 const ZoneRelapseMs = 30 * 60_000
 
+// relapseHolds reports whether the zone that came back over a proof still
+// refuses a new one. Only on cellular: the bursts were МТС's, and off cellular
+// (Wi-Fi, wired) the hold kept the zone, and Yandex CDN in the fan, for 30
+// minutes after two failures while the open paths answered fresh at two
+// addresses — 1.8 GB over Yandex CDN on Wi-Fi in a day (audit WX-001,
+// 05.12.2026). Off cellular a fresh proof ends the zone at once.
+func (b *Brain) relapseHolds(now int64) bool {
+	return b.relapseAt > 0 && now-b.relapseAt < ZoneRelapseMs && b.cellular()
+}
+
 // openProof returns when the open internet last proved itself on this network:
 // the latest of quick clean answers over paths meant for it at no fewer than
 // OpenProofAnswers entry addresses, within OpenProofKeepMs; 0 when there is no
@@ -145,7 +155,7 @@ const ZoneRelapseMs = 30 * 60_000
 // 18.11.2026). A path whose flows are cut at 16 KB proves nothing, nor does an
 // answer the zone's return has refuted, nor any for ZoneRelapseMs after it.
 func (b *Brain) openProof(now int64) int64 {
-	if b.relapseAt > 0 && now-b.relapseAt < ZoneRelapseMs {
+	if b.relapseHolds(now) {
 		return 0
 	}
 	// Only whether OpenProofAnswers distinct addresses answered matters, not
@@ -225,7 +235,7 @@ func (b *Brain) inferZone(now int64) (evident bool, proof int64) {
 		}
 		return true, proof
 	}
-	return b.relapseAt > 0 && now-b.relapseAt < ZoneRelapseMs, proof
+	return b.relapseAt > 0 && now-b.relapseAt < ZoneRelapseMs && (b.cellular() || proof == 0), proof
 }
 
 // Zone reports whether the network is a whitelist zone: the zone is evident

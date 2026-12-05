@@ -314,6 +314,39 @@ func TestGateRelapseHoldsZone(t *testing.T) {
 	}
 }
 
+// Audit WX-001, 05.12.2026: off cellular the zone that came back over a proof
+// held 30 minutes while the open paths answered fresh at two addresses, and
+// Yandex CDN carried 1.8 GB on Wi-Fi in a day. Off cellular a fresh proof ends
+// it; with no proof the hold stays, as on cellular.
+func TestGateWifiRelapseEndsOnFreshProof(t *testing.T) {
+	for _, ctx := range []string{"wifi:ab12", "wired"} {
+		b := gateBrain(ctx)
+		now := int64(10_000_000)
+		openEvidence(b, now)
+		b.Diag.lastWireFail["de3-reality"] = now + 2000
+		b.Diag.lastWireFail["de3-xhttp"] = now + 3000
+		if !b.Zone(now + 4000) {
+			t.Fatalf("%s: the zone did not come back", ctx)
+		}
+		if !b.Zone(now + 5*60_000) {
+			t.Fatalf("%s: the zone ended with no proof inside ZoneRelapseMs", ctx)
+		}
+		later := now + 5*60_000
+		openEvidence(b, later)
+		if b.Zone(later + 1000) {
+			t.Fatalf("%s: a fresh proof did not end the zone", ctx)
+		}
+		if contains(b.available(later+1000), "de3-kilbond") || contains(b.available(later+1000), "door-ru1") {
+			t.Fatalf("%s: CDN paths in the fan after the proof: %v", ctx, b.available(later+1000))
+		}
+		b.Diag.lastWireFail["de3-reality"] = later + 2000
+		b.Diag.lastWireFail["de3-xhttp"] = later + 3000
+		if !b.Zone(later + 4000) {
+			t.Fatalf("%s: the zone did not come back after the next two failures", ctx)
+		}
+	}
+}
+
 // Owner, 18.11.2026: in the zone on cellular CDNvideo and VK work together.
 // A leader chosen anew there is the bond, though another path answers now.
 func TestGateBondLeadsInEvidentZone(t *testing.T) {
