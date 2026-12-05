@@ -580,6 +580,28 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 
 	stop := make(chan struct{}) // closed when the upstream side is done
 	wdone := make(chan struct{})
+	downClosed := make(chan struct{}) // the flow's end and CLOSE went out
+	cut := false                      // set before the cut, read after stop
+	go func() {
+		select {
+		case <-downClosed:
+			// As in tcp: a client that does not end its side after the
+			// CLOSE would hold the stream as long as its connection lives.
+			if c, ok := up.(io.Closer); ok {
+				t := time.NewTimer(closeEndWait)
+				defer t.Stop()
+				select {
+				case <-t.C:
+					se.mu.Lock()
+					cut = true
+					se.mu.Unlock()
+					c.Close()
+				case <-stop:
+				}
+			}
+		case <-stop:
+		}
+	}()
 	go func() {
 		defer close(wdone)
 		var chunk []byte
@@ -610,6 +632,7 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 				se.mu.Unlock()
 				sh.Close() // stop idle PAD so CLOSE is the last frame
 				down.Write(CloseFrames(CloseOK))
+				close(downClosed)
 				return
 			}
 			if len(rest) > 32<<10 {
@@ -625,6 +648,7 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 				if sh.WriteDataThen(chunk, CloseFrames(CloseOK)) == nil {
 					ks.addDown(len(chunk))
 				}
+				close(downClosed)
 				return
 			}
 			if err := sh.WriteData(chunk); err != nil {
@@ -701,6 +725,11 @@ loop:
 		}
 	}
 
+	se.mu.Lock()
+	if cut {
+		ended = true // the client had the whole flow and its CLOSE: nothing to resume
+	}
+	se.mu.Unlock()
 	if ended {
 		se.close()
 	}

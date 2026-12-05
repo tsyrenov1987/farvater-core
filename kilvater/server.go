@@ -418,9 +418,23 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	upDone := make(chan struct{})     // the client's side has ended
+	downClosed := make(chan struct{}) // the target's side has ended, CLOSE sent
+
+	// After the CLOSE, the client has a while to end its side; one that never
+	// does would hold the stream, and a place in its key's stream limit, for
+	// as long as its connection lives.
+	go func() {
+		select {
+		case <-downClosed:
+			cutUpAfter(up, closeEndWait, upDone)
+		case <-upDone:
+		}
+	}()
 
 	go func() {
 		defer wg.Done()
+		defer close(upDone)
 		defer closeWrite(remote)
 		var buf []byte
 		for {
@@ -465,6 +479,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			if err != nil {
 				sh.Close() // stop idle PAD so CLOSE is the last frame
 				down.Write(CloseFrames(0))
+				close(downClosed)
 				cancel()
 				return
 			}
@@ -472,6 +487,29 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	}()
 
 	wg.Wait()
+}
+
+// closeEndWait is how long a stream waits, once the target's side has ended
+// and the CLOSE has gone out, for the client to end its own side. A client that
+// does not is cut: without it the handler waits on the request body for as
+// long as the connection lives, and such streams fill the key's stream limit
+// until the node refuses the key (05.12.2026: 512 of them on ams1).
+var closeEndWait = 30 * time.Second
+
+// cutUpAfter closes up after wait, unless stop is closed first. Closing the
+// request body ends a read blocked on it, so the stream's handler returns.
+func cutUpAfter(up io.Reader, wait time.Duration, stop <-chan struct{}) {
+	c, ok := up.(io.Closer)
+	if !ok {
+		return
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		c.Close()
+	case <-stop:
+	}
 }
 
 // udpAssocIdle ends a UDP association the server has heard nothing on, either
