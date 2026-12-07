@@ -1327,6 +1327,7 @@ type Status struct {
 	VKOpen    bool          `json:"vk_open,omitempty"`      // bare vkturn paths are allowed as primaries here
 	Verdict   string        `json:"zone_verdict,omitempty"` // what a cellular network said when asked directly: zone, open
 	CDNOpen   bool          `json:"cdn_open,omitempty"`     // CDNvideo paths and the bond take flows here (a cellular network)
+	ZoneGuess bool          `json:"zone_guess,omitempty"`   // the zone is a guess from the paths' own failures, no verdict behind it
 	Paths     []PathStatus  `json:"paths"`
 	Skipped   []string      `json:"skipped"`
 	Journal   int           `json:"journal_entries"`
@@ -1350,7 +1351,7 @@ func (s *Switchboard) Status() Status {
 		Listen: s.cfg.Listen, Ctx: s.b.Ctx(), Catalogue: s.cat.Title, Leader: s.b.Leader(),
 		Flows: s.flows.Load(), Active: s.active.Load(), Retries: s.retries.Load(), Paced: s.paced.Load(), PacedMs: s.pacedMs.Load(), PacedMax: s.pacedMaxMs.Load(), UDP: s.udp.Load(), Direct: s.direct.Load(), Shed: s.shed.Load(), Dropped: s.b.Dropped,
 		Skipped: s.Skipped, Journal: s.b.J.Len(), Served: s.served, Blocked: s.blocked, Slept: s.slept, Drops: s.b.Drops,
-		White: s.b.Restricted(), VKOpen: s.b.VKOpen(now), CDNOpen: s.b.CDNOpen(now),
+		White: s.b.Restricted(), VKOpen: s.b.VKOpen(now), CDNOpen: s.b.CDNOpen(now), ZoneGuess: s.b.ZoneGuessed(now),
 	}
 	exits := s.exits()
 	for _, id := range s.order {

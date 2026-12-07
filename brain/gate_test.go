@@ -517,3 +517,22 @@ func TestGateDoorSuffixes(t *testing.T) {
 		t.Fatal("a door without a suffix got gated")
 	}
 }
+
+// The journal tells a zone guessed from the paths' own failures from one the
+// network confirmed, and from a phone that just does not know yet.
+func TestZoneGuessed(t *testing.T) {
+	now := int64(1_000_000)
+	b := gateBrain("cell:25020")
+	if !b.Zone(now) || b.ZoneGuessed(now) {
+		t.Fatal("a phone that knows nothing yet reports a guessed zone")
+	}
+	zoneEvidence(b, now)
+	if !b.ZoneGuessed(now) {
+		t.Fatal("a zone inferred from the paths is not reported as a guess")
+	}
+	r := gateBrain("cell:25020:wl")
+	zoneEvidence(r, now)
+	if r.Restricted() && r.ZoneGuessed(now) {
+		t.Fatal("a restricted network reported as a guess")
+	}
+}

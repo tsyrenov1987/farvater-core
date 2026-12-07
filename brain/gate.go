@@ -270,6 +270,18 @@ func (b *Brain) zoneEvident(now int64) (evident bool, proof int64) {
 	return b.inferZone(now)
 }
 
+// ZoneGuessed reports whether the zone is taken from the paths' record alone
+// (inferZone): the network is not a restricted one and gave no direct verdict.
+// For the journal: a window where the bond leads on a guess is told from one in
+// a zone the network confirmed.
+func (b *Brain) ZoneGuessed(now int64) bool {
+	if b.Restricted() || b.Verdict(now) != VerdictUnknown {
+		return false
+	}
+	evident, _ := b.inferZone(now)
+	return evident
+}
+
 // inferZone is zoneEvident from the paths' record alone: at least two paths
 // meant for the open internet failed to connect within GateWindowMs and after
 // the open internet last proved itself (with no proof, a tripped one counts

@@ -391,3 +391,109 @@ func TestBondParseSpare(t *testing.T) {
 		}
 	}
 }
+
+// bondHung builds a bond whose legs listed in hung take the dial and never
+// answer it (an entry that took the SYN and went silent); dials counts each
+// leg's dials.
+func bondHung(t *testing.T, legs int, hung map[int]bool) (*bondWire, []atomic.Int64) {
+	t.Helper()
+	key, hexKey := kilTestKey(t)
+	srv := kilServerFor(key)
+	dials := make([]atomic.Int64, legs)
+	var ws []*kilWire
+	for i := 0; i < legs; i++ {
+		i := i
+		w, err := newKilWire(kilTestSpec(hexKey), func(ctx context.Context) (net.Conn, error) {
+			dials[i].Add(1)
+			if hung[i] {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			c, s := net.Pipe()
+			t.Cleanup(func() { s.Close() })
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: srv})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, w)
+	}
+	bw := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, len(ws)),
+		restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws))}
+	t.Cleanup(func() { bw.Close() })
+	return bw, dials
+}
+
+// A first leg whose entry hangs does not take the bond down with it: the next
+// leg starts beside it and carries the flow, the hung leg rests, and the flow
+// after that one starts with the leg that answers.
+func TestBondDialHungFirstLeg(t *testing.T) {
+	defer func(d time.Duration) { bondDialStagger = d }(bondDialStagger)
+	bondDialStagger = 100 * time.Millisecond
+	w, dials := bondHung(t, 3, map[int]bool{0: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second) // well under a hung dial
+	defer cancel()
+	t0 := time.Now()
+	sess, err := w.Dial(ctx)
+	if err != nil {
+		t.Fatalf("the bond failed on a hung first leg after %v: %v", time.Since(t0), err)
+	}
+	if took := time.Since(t0); took > time.Second {
+		t.Fatalf("the bond waited %v on the hung leg", took)
+	}
+	if leg := sess.(*bondSession).firstLeg; leg != 1 {
+		t.Fatalf("first leg %d, want 1", leg)
+	}
+	sess.Close()
+	if w.resting(0) <= 0 || w.resting(1) > 0 || w.resting(2) > 0 {
+		t.Fatalf("resting: %v %v %v, want only the hung leg", w.resting(0), w.resting(1), w.resting(2))
+	}
+	before := dials[0].Load()
+	t0 = time.Now()
+	sess, err = w.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Close()
+	if took := time.Since(t0); took > 80*time.Millisecond {
+		t.Fatalf("the next flow still waited %v on the resting leg", took)
+	}
+	if n := dials[0].Load(); n != before {
+		t.Fatalf("the resting leg was dialed by the next Dial: %d -> %d", before, n)
+	}
+}
+
+// With every leg hung nothing rests (the network is down, not a leg) and Dial
+// ends with the caller's deadline.
+func TestBondDialAllHung(t *testing.T) {
+	defer func(d time.Duration) { bondDialStagger = d }(bondDialStagger)
+	bondDialStagger = 50 * time.Millisecond
+	w, dials := bondHung(t, 3, map[int]bool{0: true, 1: true, 2: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if _, err := w.Dial(ctx); err == nil {
+		t.Fatal("a bond with every leg hung opened")
+	}
+	for i := range dials {
+		if dials[i].Load() == 0 {
+			t.Fatalf("leg %d was never tried", i)
+		}
+		if w.resting(i) > 0 {
+			t.Fatalf("leg %d rests after an outage of all", i)
+		}
+	}
+}
+
+// A leg that answers at once keeps the others undialed by Dial.
+func TestBondDialFirstLegAlone(t *testing.T) {
+	w, dials := bondHung(t, 3, nil)
+	sess, err := w.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Close()
+	if a, b := dials[1].Load(), dials[2].Load(); a != 0 || b != 0 {
+		t.Fatalf("Dial knocked on the other legs: %d %d", a, b)
+	}
+}

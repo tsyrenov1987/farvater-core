@@ -327,26 +327,102 @@ func (w *bondWire) Refresh(t time.Time) {
 	}
 }
 
+// bondDialStagger is how long Dial gives a leg to open before the next leg
+// starts beside it. One at a time under the caller's one deadline, a first leg
+// whose entry took the SYN and went silent used the whole deadline up: the bond
+// failed with its other legs alive, and the leg never rested (the rest is set by
+// a flow, and no flow started).
+var bondDialStagger = 1500 * time.Millisecond
+
 // Dial opens the first leg that opens; the others open when the flow starts.
+// The legs start in order, the next one when the one before failed or has not
+// opened within bondDialStagger; the first to open carries the flow's start. A
+// leg that failed, or was overtaken by a leg started after it, rests (see
+// bondLegRest): the flows that follow start with the legs that answer. With
+// no leg open nothing rests: that is the network, not a leg.
 func (w *bondWire) Dial(ctx context.Context) (Session, error) {
-	var last error
 	// The legs that are not resting first, then the resting ones: a flow
 	// never fails for a rest.
+	order := make([]int, 0, len(w.legs))
 	for _, rest := range []bool{false, true} {
-		for i, l := range w.legs {
-			if (w.resting(i) > 0) != rest {
-				continue
-			}
-			st, err := l.openTunnel(ctx)
-			if err == nil {
-				return &bondSession{w: w, first: st, firstLeg: i}, nil
-			}
-			last = err
-			if ctx.Err() != nil {
-				return nil, last
+		for i := range w.legs {
+			if (w.resting(i) > 0) == rest {
+				order = append(order, i)
 			}
 		}
 	}
+	type opened struct {
+		n   int // the place in order
+		st  net.Conn
+		err error
+	}
+	dctx, cancel := context.WithCancel(ctx)
+	out := make(chan opened, len(order))
+	next, pending := 0, 0
+	start := func() {
+		n := next
+		next++
+		pending++
+		go func() {
+			st, err := w.legs[order[n]].openTunnel(dctx)
+			out <- opened{n, st, err}
+		}()
+	}
+	start()
+	stagger := time.NewTimer(bondDialStagger)
+	defer stagger.Stop()
+	failed := make([]bool, len(order))
+	var last error
+	for pending > 0 {
+		var tick <-chan time.Time
+		if next < len(order) {
+			tick = stagger.C
+		}
+		select {
+		case r := <-out:
+			pending--
+			if r.err != nil {
+				last, failed[r.n] = r.err, true
+				if ctx.Err() != nil {
+					cancel()
+					return nil, last
+				}
+				if next < len(order) {
+					start()
+					if !stagger.Stop() {
+						select {
+						case <-stagger.C:
+						default:
+						}
+					}
+					stagger.Reset(bondDialStagger)
+				}
+				continue
+			}
+			for n := 0; n < next; n++ {
+				if n != r.n && (failed[n] || n < r.n) {
+					w.rested(order[n], false)
+					if lc := w.count(order[n]); lc != nil {
+						lc.fails.Add(1)
+						lc.cause("open:dial", 1)
+					}
+				}
+			}
+			cancel()
+			go func(left int) { // a leg that opened after the first one is not kept
+				for ; left > 0; left-- {
+					if l := <-out; l.err == nil {
+						l.st.Close()
+					}
+				}
+			}(pending)
+			return &bondSession{w: w, first: r.st, firstLeg: order[r.n]}, nil
+		case <-tick:
+			start()
+			stagger.Reset(bondDialStagger)
+		}
+	}
+	cancel()
 	return nil, last
 }
 
