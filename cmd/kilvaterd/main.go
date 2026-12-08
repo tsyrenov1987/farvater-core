@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -416,13 +417,27 @@ func startMetrics(addr string, m *kilvater.Metrics) {
 	if err != nil || perr != nil || !ip.IsLoopback() {
 		log.Printf("warning: -metrics %q is not a plain loopback address; the metrics endpoint names key ids and counts traffic — keep it unreachable from outside the host", addr)
 	}
-	ms := &http.Server{Addr: addr, Handler: m, ReadHeaderTimeout: 5 * time.Second}
+	ms := &http.Server{Addr: addr, Handler: metricsHandler(m), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("kilvaterd metrics on %s/metrics", addr)
 		if err := ms.ListenAndServe(); err != nil {
 			log.Printf("metrics server: %v", err)
 		}
 	}()
+}
+
+// metricsHandler is what the metrics endpoint serves: the counters, and the
+// memory profiles beside them. A kilvaterd that grew for days could not be told
+// apart from one that leaks, so the heap, allocation and goroutine profiles
+// ride on the same loopback listener — stack traces and sizes, no memory
+// contents. The CPU profile, the trace and the command line stay off.
+func metricsHandler(m *kilvater.Metrics) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", m)
+	for _, name := range []string{"heap", "allocs", "goroutine"} {
+		mux.Handle("/debug/pprof/"+name, pprof.Handler(name))
+	}
+	return mux
 }
 
 // installReload swaps new key material into the verifier on each SIGHUP. A
