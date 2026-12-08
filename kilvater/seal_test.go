@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 )
 
 func TestSealRoundTrip(t *testing.T) {
@@ -76,5 +77,27 @@ func TestSplitPutOrder(t *testing.T) {
 	s.put(0, []byte("a"), false)
 	if got := string(<-done); got != "abc" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// A session whose downlink has ended is dropped with downOn still set; its
+// reaper leaves at once instead of ticking for the life of the process.
+func TestSplitReapLeavesWithEndedDownlink(t *testing.T) {
+	var tb splitTable
+	s, ok := tb.get("AAAA", Identity{}, time.Now())
+	if !ok {
+		t.Fatal("no session")
+	}
+	s.mu.Lock()
+	s.downOn = true
+	s.mu.Unlock()
+	left := make(chan struct{})
+	go func() { tb.reap("AAAA", s); close(left) }()
+	tb.drop("AAAA", s, io.EOF)
+	tb.drop("AAAA", s, io.EOF) // a second drop is harmless
+	select {
+	case <-left:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reaper stayed after the session was dropped")
 	}
 }

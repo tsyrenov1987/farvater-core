@@ -108,6 +108,7 @@ type splitSess struct {
 	downOn  bool
 	last    time.Time
 	err     error
+	done    chan struct{} // closed by drop: the session is over and its reaper leaves
 
 	wmu sync.Mutex // one writer to pw at a time, in order
 	pr  *io.PipeReader
@@ -135,23 +136,30 @@ func (t *splitTable) get(sid string, id Identity, now time.Time) (*splitSess, bo
 		return nil, false
 	}
 	pr, pw := io.Pipe()
-	s := &splitSess{label: id.Label(), key: id.Key(), sid: raw, pend: map[uint64][]byte{}, finAt: -1, last: now, pr: pr, pw: pw}
+	s := &splitSess{label: id.Label(), key: id.Key(), sid: raw, pend: map[uint64][]byte{}, finAt: -1, last: now, done: make(chan struct{}), pr: pr, pw: pw}
 	t.m[sid] = s
 	go t.reap(sid, s)
 	return s, true
 }
 
 // reap drops a session that has had no downlink, or no uplink piece while
-// the downlink is gone, for splitIdle.
+// the downlink is gone, for splitIdle. It leaves as soon as the session is
+// dropped by anyone: a session whose downlink has ended keeps downOn, and a
+// reaper that waited for it to clear stayed for the life of the process
+// (08.12: 35 593 of 38 343 goroutines of a node were reapers of ended sessions).
 func (t *splitTable) reap(sid string, s *splitSess) {
 	tk := time.NewTicker(splitIdle / 3)
 	defer tk.Stop()
-	for range tk.C {
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-tk.C:
+		}
 		s.mu.Lock()
 		idle := !s.downOn && time.Since(s.last) > splitIdle
-		dead := s.err != nil && !s.downOn
 		s.mu.Unlock()
-		if idle || dead {
+		if idle {
 			t.drop(sid, s, io.ErrClosedPipe)
 			return
 		}
@@ -167,6 +175,7 @@ func (t *splitTable) drop(sid string, s *splitSess, err error) {
 	s.mu.Lock()
 	if s.err == nil {
 		s.err = err
+		close(s.done)
 	}
 	s.mu.Unlock()
 	s.pw.CloseWithError(err)
