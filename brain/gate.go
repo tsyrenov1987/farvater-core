@@ -321,9 +321,21 @@ func (b *Brain) inferZone(now int64) (evident bool, proof int64) {
 // yet; until it does, CDNvideo, the bond and vkturn stay in the fan. Starting
 // with them gated left a phone in a whitelist zone dialling only dead foreign
 // paths, 15 s a try (iOS 68 / Android 60, 18.11.2026).
+//
+// Once the network has said it is the open internet (a direct verdict), that
+// stands for this network after the verdict has aged out too: a phone waking
+// from sleep on the same cellular network no longer assumes a zone, which put
+// CDNvideo, the Yandex and VK CDN and the bond back in the fan for the first
+// flows of every wake (owner, 09.12.2026: the allow-listed entries carry only
+// in a whitelist zone). An evident zone, or another network, ends it; a phone
+// that entered a zone asleep learns it from the next probes or two failures.
 func (b *Brain) Zone(now int64) bool {
 	evident, proof := b.zoneEvident(now)
-	return evident || proof == 0 && b.cellular()
+	if evident {
+		b.openKnown = false
+		return true
+	}
+	return proof == 0 && b.cellular() && !b.openKnown
 }
 
 // bondLead returns the bond to lead with when the leader is to be chosen anew
@@ -468,6 +480,7 @@ func (b *Brain) NoteZoneProbe(white bool, foreign int, now int64) {
 		return
 	}
 	b.verdict, b.verdictAt = v, now
+	b.openKnown = v == VerdictOpen
 	if v == was {
 		return
 	}

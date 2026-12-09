@@ -149,6 +149,7 @@ type Brain struct {
 	priors     map[string]map[string]Prior // the catalogue's, per network
 	verdict    Verdict                     // the network's direct verdict (gate.go), when, and the run of probes agreeing on probeLast
 	verdictAt  int64
+	openKnown  bool // the network's last direct verdict was the open internet (Zone)
 	probeLast  Verdict
 	probeRun   int
 	unclearRun int

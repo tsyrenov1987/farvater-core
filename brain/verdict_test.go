@@ -163,3 +163,45 @@ func TestVerdictOpenTakesLeadFromPaidDoor(t *testing.T) {
 		t.Fatalf("leader %s: nothing else was free", c.Leader())
 	}
 }
+
+// A network that said it is the open internet is not assumed a zone again
+// when the verdict ages out (the phone slept): the allow-listed entries stay
+// out of the fan. Two open paths failing, a zone verdict or another network
+// end that.
+func TestOpenVerdictOutlivesSleep(t *testing.T) {
+	b := gateBrain("cell:25002")
+	now := int64(1_000_000)
+	if !b.Zone(now) {
+		t.Fatal("a phone starting on cellular assumes a zone until the network answers")
+	}
+	b.NoteZoneProbe(true, 4, now)
+	b.NoteZoneProbe(true, 4, now+10_000)
+	wake := now + 10_000 + VerdictKeepMs + OpenProofKeepMs + 1
+	if v := b.Verdict(wake); v != VerdictUnknown {
+		t.Fatalf("verdict %s after the keep time", v)
+	}
+	if b.Zone(wake) {
+		t.Fatal("the zone is assumed again after sleep on a network known as open")
+	}
+	zoneEvidence(b, wake+1_000)
+	if !b.Zone(wake + 1_000) {
+		t.Fatal("two open paths failing with no verdict are a zone")
+	}
+
+	b = gateBrain("cell:25002")
+	b.NoteZoneProbe(true, 4, now)
+	b.NoteZoneProbe(true, 4, now+10_000)
+	b.NoteZoneProbe(true, 0, now+20_000)
+	b.NoteZoneProbe(true, 0, now+30_000)
+	if !b.Zone(wake) {
+		t.Fatal("after a zone verdict the phone assumes a zone again")
+	}
+
+	b = gateBrain("cell:25002")
+	b.NoteZoneProbe(true, 4, now)
+	b.NoteZoneProbe(true, 4, now+10_000)
+	b.SwitchContext("cell:25001", now+20_000)
+	if !b.Zone(now + 20_000) {
+		t.Fatal("another cellular network is assumed a zone until it answers")
+	}
+}
