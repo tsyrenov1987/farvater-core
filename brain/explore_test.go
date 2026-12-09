@@ -54,7 +54,9 @@ func TestExploreSkipsAPathKnownShaped(t *testing.T) {
 // nothing the probe does not.
 func TestNoExploreOntoAPathUnderProbe(t *testing.T) {
 	paths := sweepPaths()
-	br := New(DefaultConfig(), "t", paths, 7)
+	cfg := DefaultConfig()
+	cfg.MinLeadMs = 0 // a late leader is swept at once (lag sweeps wait MinLeadMs)
+	br := New(cfg, "t", paths, 7)
 	now := int64(1000)
 	br.Pick(now, "x", DstTLS443)
 	lead := br.Leader()

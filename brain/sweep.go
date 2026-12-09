@@ -316,7 +316,13 @@ func (b *Brain) SweepDue(now int64) []string {
 				cands = append(cands, p)
 			}
 		}
-	case slow || lag || held:
+	case slow || held || lag && b.settled(b.st[b.leader], now):
+		// A leader that only answers late has failed nothing: like lead_lag,
+		// its sweep waits out MinLeadMs. On a far cellular link (Tele2 in
+		// Buryatia, 09.12) every path answers in 0.3–0.6 s; a lag sweep each
+		// minute handed the lead to a path whose one probe came in quick, it
+		// tripped within a minute and the lead came back: 10–22 changes an
+		// hour, each one breaking the app's flows.
 		why = "the leader is slow"
 		switch {
 		case held:

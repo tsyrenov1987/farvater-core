@@ -610,3 +610,39 @@ func TestLeaderHeld(t *testing.T) {
 		t.Fatalf("still held %d ms after the last flow on the leader was held back", LeaderHeldMs)
 	}
 }
+
+// Every path answers late on a far cellular link (Tele2 in Buryatia, 09.12):
+// a leader that delivers fast and only answers late is not swept before it
+// has led MinLeadMs, as lead_lag waits; a lag sweep each minute had handed the
+// lead to a path whose one probe came in quick, and it tripped within a minute.
+func TestLagSweepWaitsOutMinLead(t *testing.T) {
+	paths := sweepPaths()
+	cfg := DefaultConfig()
+	br := New(cfg, "t", paths, 7)
+	now := int64(1000)
+	br.Pick(now, "x", DstTLS443)
+	lead := br.Leader()
+	start := now
+	for i := 0; i < 2; i++ {
+		now += 1000
+		br.NoteGoodput(lead, 1<<20, 2000, now-2000, now) // 512 KB/s: not slow
+	}
+	for i := 0; i < 15; i++ {
+		now += 1000
+		br.Observe(page(lead, now, 500))
+	}
+	if _, lag := br.laggyLeader(now); !lag {
+		t.Fatal("the leader should answer late")
+	}
+	if p := br.SweepDue(now); p != nil {
+		t.Fatalf("swept %v %d ms after the leader took the lead, want none before MinLeadMs", p, now-start)
+	}
+	now = start + cfg.MinLeadMs
+	for i := 0; i < 6; i++ {
+		now += 1000
+		br.Observe(page(lead, now, 500))
+	}
+	if p := br.SweepDue(now); len(p) == 0 || p[0] != lead {
+		t.Fatalf("swept %v after MinLeadMs, want the late leader %s probed beside the others", p, lead)
+	}
+}
