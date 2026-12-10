@@ -149,7 +149,9 @@ type Brain struct {
 	priors     map[string]map[string]Prior // the catalogue's, per network
 	verdict    Verdict                     // the network's direct verdict (gate.go), when, and the run of probes agreeing on probeLast
 	verdictAt  int64
-	openKnown  bool // the network's last direct verdict was the open internet (Zone)
+	openKnown  bool  // the network's last direct verdict was the open internet (Zone)
+	stepHoldAt int64 // when a leader meant for the open internet last tripped under that verdict (stepBack)
+	stepTryAt  int64 // when stepBack was last tried from Pick
 	probeLast  Verdict
 	probeRun   int
 	unclearRun int
@@ -587,6 +589,9 @@ func (b *Brain) setLeader(p string, now int64, act, why string) {
 	if p == "" || p == b.leader {
 		return
 	}
+	if b.leader != "" && b.backSeat(b.info(p), now) && !b.backSeat(b.info(b.leader), now) {
+		b.stepHoldAt = now // an open path lost the lead to one that rides behind: see stepBack
+	}
 	b.leader, b.leaderSince = p, now
 	b.raceLost, b.raceDoubt, b.askedAt = 0, 0, 0
 	delete(b.probeLost, p)
@@ -730,6 +735,11 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		}
 		if p := b.answeredNow(front, now); p != "" {
 			l, why = p, "answers now"
+		} else if p := b.answeredNow(avail, now); p != "" {
+			// The open internet answers a direct probe, yet none of the paths
+			// meant for it answers and one that rides behind does: it leads
+			// (backSeat: "a leader that fails gives way to them like to any path").
+			l, why = p, "answers now: no path meant for the open internet does"
 		}
 		if cappedDoor(b.info(l)) && b.Zone(now) {
 			var wide []string
@@ -750,6 +760,10 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		}
 		b.setLeader(l, now, "lead_init", why)
 	} else {
+		if now-b.stepTryAt >= StepTryMs {
+			b.stepTryAt = now
+			b.stepBack(now)
+		}
 		ls := b.st[b.leader]
 		settled := b.settled(ls, now) && !b.bondHolds(now)
 		if cand, why := b.uncapped(avail, now); cand != "" {
@@ -1166,6 +1180,9 @@ func (b *Brain) forgive(since int64) {
 
 func (b *Brain) tripped(path string, sig BlockSig, now int64) {
 	if path == b.leader {
+		if b.Verdict(now) == VerdictOpen && !b.backSeat(b.info(path), now) {
+			b.stepHoldAt = now
+		}
 		b.demoted[path] = now
 		b.leader = "" // force re-election on the next Pick, bypassing hysteresis
 		b.doubtAt = now

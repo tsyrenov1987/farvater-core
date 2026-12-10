@@ -507,9 +507,12 @@ func (b *Brain) backSeat(p PathInfo, now int64) bool {
 // some ride behind (backSeat), the others the breaker has not tripped — when
 // there are any.
 func (b *Brain) front(avail []string, now int64) []string {
+	// The open paths just lost the lead here (stepBack): for StepBackHoldMs
+	// the ones that ride behind lead anew instead, the breaker willing.
+	held := b.stepHeld(now)
 	var out []string
 	for _, p := range avail {
-		if !b.backSeat(b.info(p), now) && !b.Breaker.Tripped(p, now) {
+		if b.backSeat(b.info(p), now) == held && !b.Breaker.Tripped(p, now) {
 			out = append(out, p)
 		}
 	}
@@ -519,22 +522,43 @@ func (b *Brain) front(avail []string, now int64) []string {
 	return out
 }
 
+// StepBackHoldMs is how long a path that rides behind keeps the lead after a
+// leader meant for the open internet tripped under the open verdict; StepTryMs
+// is how often Pick asks stepBack again.
+const (
+	StepBackHoldMs = 10 * 60_000
+	StepTryMs      = 1000
+)
+
+func (b *Brain) stepHeld(now int64) bool {
+	return b.stepHoldAt > 0 && now-b.stepHoldAt < StepBackHoldMs
+}
+
 // stepBack hands the lead from a path that rides behind to one meant for the
-// open internet, the moment the open internet proved itself: a phone starts
-// on cellular assuming a zone, and the paid door led from then on.
+// open internet, once the open internet proved itself: a phone starts on
+// cellular assuming a zone, and the paid door led from then on.
+//
+// The verdict is the network's answer about neutral foreign sites, not about
+// our paths: on Tele2 they answered directly while the paths meant for the
+// open internet failed 72–85 % of the flows (QER41, 10.12.2026). The lead went
+// from a working allow-listed path to an untried open one six times in 80
+// minutes, and then from one dead leader to the next, 15–75 s each, for up to
+// seven minutes. So the lead goes only to an open path that answers now, and
+// not for StepBackHoldMs after such a leader tripped; Pick asks again every
+// StepTryMs, so on a network that is open the paid door still steps back with
+// the first answer over an open path.
 func (b *Brain) stepBack(now int64) {
 	if b.leader == "" || !b.backSeat(b.info(b.leader), now) {
+		return
+	}
+	if b.stepHeld(now) {
 		return
 	}
 	front := b.front(b.available(now), now)
 	if contains(front, b.leader) {
 		return // nothing else is free
 	}
-	l := b.answeredNow(front, now)
-	if l == "" {
-		l, _ = b.bestBy(front, "", false, now)
-	}
-	if l != "" {
-		b.setLeader(l, now, "lead_open", "the open internet proved itself: the paid door steps back")
+	if l := b.answeredNow(front, now); l != "" {
+		b.setLeader(l, now, "lead_open", "the open internet proved itself and "+l+" answers: the paid door steps back")
 	}
 }

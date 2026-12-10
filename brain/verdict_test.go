@@ -138,7 +138,8 @@ func TestVerdictOpenPutsPaidDoorBehind(t *testing.T) {
 }
 
 // A phone starts on cellular assuming a zone, and the paid door may lead by
-// then: the open internet's proof hands the lead to an open path.
+// then: the open internet's proof hands the lead to an open path, once one
+// answers — the verdict speaks of foreign sites, not of our paths (stepBack).
 func TestVerdictOpenTakesLeadFromPaidDoor(t *testing.T) {
 	b := gateBrain("cell:25002")
 	now := int64(1_000_000)
@@ -148,8 +149,27 @@ func TestVerdictOpenTakesLeadFromPaidDoor(t *testing.T) {
 		t.Fatal("one probe moved the lead")
 	}
 	b.NoteZoneProbe(true, 2, now+11_000)
-	if i := b.info(b.Leader()); vkGated(i) || cdnGated(i) {
-		t.Fatalf("leader %s after the open internet proved itself", b.Leader())
+	if b.Leader() != "door-ru1" {
+		t.Fatalf("leader %s: the verdict alone moved the lead to a path that has not answered", b.Leader())
+	}
+	b.NoteAnswered("de3-reality", now+12_000, now+12_500)
+	b.stepBack(now + 13_000)
+	if b.Leader() != "de3-reality" {
+		t.Fatalf("leader %s after the open internet proved itself and de3-reality answered", b.Leader())
+	}
+	// That leader trips: the paid door leads again and holds the lead.
+	b.tripped("de3-reality", SigHandshake, now+20_000)
+	b.setLeader("door-ru1", now+20_000, "test", "")
+	b.NoteAnswered("de3-xhttp", now+21_000, now+21_500)
+	b.stepBack(now + 22_000)
+	if b.Leader() != "door-ru1" {
+		t.Fatalf("leader %s: an open leader tripped a moment ago", b.Leader())
+	}
+	b.NoteAnswered("de3-xhttp", now+StepBackHoldMs+21_000, now+StepBackHoldMs+21_500)
+	b.NoteZoneProbe(true, 2, now+StepBackHoldMs+21_600) // the verdict is still the open internet
+	b.stepBack(now + StepBackHoldMs + 22_000)
+	if b.Leader() != "de3-xhttp" {
+		t.Fatalf("leader %s after the hold", b.Leader())
 	}
 	// With every open path tripped the paid door keeps the lead.
 	c := gateBrain("cell:25002")
