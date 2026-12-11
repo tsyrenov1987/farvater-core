@@ -39,6 +39,13 @@ type Server struct {
 
 	split splitTable // live split sessions by sid (split.go)
 
+	// SplitKeepalive is the quiet after which a split downlink sends a PAD,
+	// by the request's Host; the entry "" is for every other host, and with
+	// none it is 15 s. A CDN that drops a response its origin has left
+	// quiet needs it under its limit: VK Cloud CDN resets the stream after
+	// 10 s without a byte from the origin (measured 11.12).
+	SplitKeepalive map[string]time.Duration
+
 	// MaxBytesPerKey caps the total (up+down) payload bytes one key may carry
 	// before its new streams are refused; MaxStreamsPerKey caps a key's
 	// concurrent streams. Both are off at zero, both need Metrics set, and both

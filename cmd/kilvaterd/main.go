@@ -64,6 +64,7 @@ func main() {
 	bondMaxPerKey := flag.Int("bond-max-per-key", 0, "cap the bonds one key holds at once (with or without legs); 0 is no limit")
 	resumeMaxBytesPerKey := flag.Int64("resume-max-bytes-per-key", 0, "cap the target bytes held unconfirmed for one key over all its resumable flows; past it they wait for the client's confirmations; 0 is no limit")
 	resumeMaxKeptPerKey := flag.Int64("resume-max-kept-per-key", 0, "cap one key's flows waiting for their client after losing a stream; 0 is no limit")
+	splitKeepalive := flag.String("split-keepalive", "", "the quiet after which a split downlink sends a PAD: a duration for every host, host=duration for one, comma-separated (e.g. \"st11.example.ru=6s\"); empty is 15s. Keep it under the limit of a CDN that drops a response its origin leaves quiet")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
@@ -145,6 +146,9 @@ func main() {
 		ResumeMaxKeptPerKey:  *resumeMaxKeptPerKey,
 	}
 	metrics.Resume = srv.ResumeStats
+	if srv.SplitKeepalive, err = parseSplitKeepalive(*splitKeepalive); err != nil {
+		log.Fatalf("-split-keepalive: %v", err)
+	}
 	if srv.DenyDst, err = denyPrefixes(*denyDst); err != nil {
 		log.Fatalf("-deny-dst: %v", err)
 	}
@@ -562,4 +566,33 @@ func dialLogger(on bool) *log.Logger {
 		return log.Default()
 	}
 	return nil
+}
+
+// parseSplitKeepalive reads -split-keepalive: "6s", "host=6s", or several of
+// them separated by commas. A duration under a second is refused: it would
+// only be traffic.
+func parseSplitKeepalive(v string) (map[string]time.Duration, error) {
+	out := map[string]time.Duration{}
+	for _, f := range strings.Split(v, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		host, dur := "", f
+		if i := strings.LastIndexByte(f, '='); i >= 0 {
+			host, dur = strings.ToLower(strings.TrimSpace(f[:i])), strings.TrimSpace(f[i+1:])
+			if host == "" {
+				return nil, fmt.Errorf("%q: no host before =", f)
+			}
+		}
+		d, err := time.ParseDuration(dur)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %v", f, err)
+		}
+		if d < time.Second {
+			return nil, fmt.Errorf("%q: under a second", f)
+		}
+		out[host] = d
+	}
+	return out, nil
 }

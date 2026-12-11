@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -283,11 +284,26 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		h.Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 		fl.Flush()
-		ka := newKeepalive(NewSealWriter(&tailFlushed{w: w, f: fl}, ss.key, ss.sid, SealDown), splitKeepalive)
+		ka := newKeepalive(NewSealWriter(&tailFlushed{w: w, f: fl}, ss.key, ss.sid, SealDown), s.splitKeepaliveFor(r.Host))
 		defer ka.stop()
 		up := io.NopCloser(NewSealReader(ss.pr, ss.key, ss.sid, SealUp))
 		s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, ka, ks)
 	}
+}
+
+// splitKeepaliveFor is the quiet a downlink asked for under host may keep
+// before a PAD goes (Server.SplitKeepalive).
+func (s *Server) splitKeepaliveFor(host string) time.Duration {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if d := s.SplitKeepalive[strings.ToLower(host)]; d > 0 {
+		return d
+	}
+	if d := s.SplitKeepalive[""]; d > 0 {
+		return d
+	}
+	return splitKeepalive
 }
 
 // tailFlushed writes each sealed record as two chunks, all but its last
