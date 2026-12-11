@@ -205,3 +205,18 @@ func TestComputerLagIgnoresJitter(t *testing.T) {
 		}
 	}
 }
+
+// lagSamples answers are enough to tell the leader late: a leader that is
+// half dead answers too seldom to gather more before the user gives up.
+func TestLaggyLeaderOnLagSamples(t *testing.T) {
+	br := New(DefaultConfig(), "t", lagPaths(), 1)
+	now := int64(1000)
+	br.setLeader("a", now, "test", "")
+	for i := 0; i < lagSamples; i++ {
+		now += 2000
+		br.Observe(page("a", now, 900))
+	}
+	if _, late := br.laggyLeader(now); !late {
+		t.Fatalf("a leader answering in 900 ms on %d answers is not told late", lagSamples)
+	}
+}

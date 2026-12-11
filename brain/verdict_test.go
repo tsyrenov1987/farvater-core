@@ -225,3 +225,19 @@ func TestOpenVerdictOutlivesSleep(t *testing.T) {
 		t.Fatal("another cellular network is assumed a zone until it answers")
 	}
 }
+
+// A phone that steps off to Wi-Fi and back to the same cellular network
+// keeps knowing that network as the open internet (iOS remembers it the same
+// way): the zone is not assumed again for the first flows back.
+func TestOpenVerdictOutlivesWiFiHop(t *testing.T) {
+	b := gateBrain("cell:25002")
+	now := int64(1_000_000)
+	b.NoteZoneProbe(true, 4, now)
+	b.NoteZoneProbe(true, 4, now+10_000)
+	b.SwitchContext("wifi:home", now+20_000)
+	back := now + 10_000 + VerdictKeepMs + OpenProofKeepMs + 1
+	b.SwitchContext("cell:25002", back)
+	if b.Zone(back) {
+		t.Fatal("the zone is assumed again on a cellular network that said it is open")
+	}
+}

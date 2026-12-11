@@ -397,7 +397,7 @@ func (b *Brain) laggyLeader(now int64) (int64, bool) {
 		return 0, false
 	}
 	ms, n := b.st[b.leader].Answer(now, b.cfg.GoodputFreshMs)
-	return ms, n >= 5 && ms > b.cfg.LagMs
+	return ms, n >= lagSamples && ms > b.cfg.LagMs
 }
 
 // knownPoor reports whether p's own fresh measure puts it under SlowBps or
@@ -515,7 +515,7 @@ func (b *Brain) quicker(avail []string, now int64) (string, string) {
 	}
 	ls := b.st[b.leader]
 	lead, ln := ls.Answer(now, b.cfg.GoodputFreshMs)
-	if ln < 5 {
+	if ln < lagSamples {
 		return "", ""
 	}
 	// A leader measured slow carries the load: on a transport that puts all

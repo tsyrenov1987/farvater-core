@@ -89,6 +89,7 @@ type ctxState struct {
 	leaderSince int64
 	breaker     *Breaker
 	diag        *Diagnoser
+	openKnown   bool // the network said it is the open internet
 }
 
 // Ctx is the network context the brain files evidence under.
@@ -168,7 +169,7 @@ func (b *Brain) SwitchContext(ctx string, now int64) {
 
 func (b *Brain) enter(ctx string, now int64, act, why string) {
 	old := b.ctx
-	b.saved[old] = ctxState{b.st, b.leader, b.leaderSince, b.Breaker, b.Diag}
+	b.saved[old] = ctxState{b.st, b.leader, b.leaderSince, b.Breaker, b.Diag, b.openKnown}
 	b.ctx = ctx
 	b.silent, b.back = nil, nil
 	b.doubtAt, b.slowAt, b.raceLost, b.raceDoubt, b.askedAt = 0, nil, 0, 0, 0 // a sweep's reasons are the network's left
@@ -180,6 +181,7 @@ func (b *Brain) enter(ctx string, now int64, act, why string) {
 	if cs, ok := b.saved[ctx]; ok {
 		delete(b.saved, ctx)
 		b.st, b.leader, b.leaderSince, b.Breaker, b.Diag = cs.st, cs.leader, cs.leaderSince, cs.breaker, cs.diag
+		b.openKnown = cs.openKnown // back on a network that said it is open: it still is, as on iOS
 	} else {
 		b.st = map[string]*PathState{}
 		for _, p := range b.paths {
