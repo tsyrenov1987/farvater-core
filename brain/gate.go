@@ -265,6 +265,33 @@ func (b *Brain) zoneEvident(now int64) (evident bool, proof int64) {
 	case VerdictZone:
 		return true, 0
 	case VerdictOpen:
+		// The verdict speaks of neutral foreign sites, not of our paths. 670HT
+		// on МТС (12.12.2026): Wikipedia and GitHub answered all evening while
+		// every open path failed to connect; the open verdict kept the Yandex
+		// entries out and the lead went round the failing open paths. The open
+		// paths failing after their last proof make it a zone all the same.
+		// Two failures are not enough against the network's own word (an
+		// address blocked, a node loaded, a poor radio): it takes
+		// OpenVerdictSilent paths silent since the last proof and no open
+		// path answering for OpenVerdictQuietMs (a leader that trips on a
+		// working network fails three flows within seconds of its last
+		// answer, and the bond then led for StepBackHoldMs), and stands
+		// while a path not meant for the open internet leads, until the open
+		// paths prove themselves again.
+		n, proof := b.openSilent(now)
+		if n >= OpenVerdictSilent && now-b.openAnswered() >= OpenVerdictQuietMs {
+			b.zoneSeen = now
+			return true, 0
+		}
+		// The network says open and its open paths answered at two addresses
+		// since the zone was seen: they agree, and the hold of a zone that
+		// came back over a proof (relapseHolds) does not outweigh both.
+		if b.zoneSeen > 0 && b.openAnsweredTwo(b.zoneSeen) {
+			b.zoneSeen, b.relapseAt = 0, 0
+		}
+		if b.zoneStands(proof, now) {
+			return true, 0
+		}
 		return false, b.verdictAt
 	}
 	return b.inferZone(now)
@@ -275,7 +302,7 @@ func (b *Brain) zoneEvident(now int64) (evident bool, proof int64) {
 // For the journal: a window where the bond leads on a guess is told from one in
 // a zone the network confirmed.
 func (b *Brain) ZoneGuessed(now int64) bool {
-	if b.Restricted() || b.Verdict(now) != VerdictUnknown {
+	if b.Restricted() || b.Verdict(now) == VerdictZone {
 		return false
 	}
 	evident, _ := b.inferZone(now)
@@ -290,29 +317,117 @@ func (b *Brain) ZoneGuessed(now int64) bool {
 // blocked, a node loaded, a poor radio), so this is a guess: it stands only
 // until the network answers a direct probe.
 func (b *Brain) inferZone(now int64) (evident bool, proof int64) {
-	proof = b.openProof(now)
-	since := now - GateWindowMs
-	if proof > 0 {
-		since = max(since, proof+1)
-	}
-	silent := 0
-	for _, p := range b.paths {
-		if !openPath(p) {
-			continue
-		}
-		if t, ok := b.Diag.lastWireFail[p.ID]; ok && t >= since || proof == 0 && b.Breaker.Tripped(p.ID, now) {
-			silent++
-		}
-	}
+	silent, proof := b.openSilent(now)
 	if silent >= 2 {
 		if proof > 0 {
 			b.relapseAt = now // the proof did not hold
 			b.J.Add(now, "zone_back", "open paths failed after the open internet's proof", "")
 			proof = 0
 		}
+		b.zoneSeen = now
 		return true, proof
 	}
+	if b.zoneStands(proof, now) {
+		return true, 0
+	}
 	return b.relapseAt > 0 && now-b.relapseAt < ZoneRelapseMs && (b.cellular() || proof == 0), proof
+}
+
+// OpenVerdictSilent is how many paths meant for the open internet must be
+// silent since its last proof to make a zone of a network whose direct
+// verdict is the open internet (zoneEvident).
+const OpenVerdictSilent = 3
+
+// OpenVerdictQuietMs is how long no path meant for the open internet must
+// have answered for that.
+const OpenVerdictQuietMs = 30_000
+
+// zoneStands reports whether a zone read from the open paths' failures still
+// stands though the failures have grown old. They grow old only because the
+// open paths are tried less once another path leads: age alone is no word
+// that the zone is over. Without this the door that carried was gated again
+// every GateWindowMs, the lead went back to the dead open paths and round
+// again (scenario matrix, 12.12.2026). While a path not meant for the open
+// internet leads and is not tripped, the zone stands until the open paths
+// prove themselves at two addresses after it was seen.
+func (b *Brain) zoneStands(proof, now int64) bool {
+	if b.zoneSeen == 0 {
+		return false
+	}
+	if proof >= b.zoneSeen {
+		b.zoneSeen = 0
+		return false
+	}
+	return b.leader != "" && !openPath(b.info(b.leader)) && !b.Breaker.Tripped(b.leader, now)
+}
+
+// openAnsweredTwo reports whether paths meant for the open internet got quick
+// clean answers at OpenProofAnswers addresses since since: openProof without
+// the relapse hold.
+func (b *Brain) openAnsweredTwo(since int64) bool {
+	var addrs [OpenProofAnswers]string
+	n := 0
+	for _, p := range b.paths {
+		s := b.st[p.ID]
+		if !openPath(p) || s == nil || s.Cut16 {
+			continue
+		}
+		for _, t := range s.openAt {
+			if t >= since {
+				addr := p.IP
+				if addr == "" {
+					addr = p.ID
+				}
+				if n < len(addrs) && !slices.Contains(addrs[:n], addr) {
+					addrs[n] = addr
+					n++
+				}
+				break
+			}
+		}
+	}
+	return n >= OpenProofAnswers
+}
+
+// openAnswered returns when a flow on a path meant for the open internet last
+// ended with an answer and no block signature, quick or not; 0 when none did
+// on this network. A first byte alone is not it: flows cut at 16 KB have one.
+func (b *Brain) openAnswered() (at int64) {
+	for _, p := range b.paths {
+		if s := b.st[p.ID]; s != nil && openPath(p) {
+			at = max(at, s.cleanAt)
+		}
+	}
+	return at
+}
+
+// openSilent counts the paths meant for the open internet that failed to
+// connect, or connected and brought no answer, within GateWindowMs and after
+// the open internet last proved itself (with no proof, a tripped one counts
+// too). proof is openProof's.
+func (b *Brain) openSilent(now int64) (silent int, proof int64) {
+	proof = b.openProof(now)
+	since := now - GateWindowMs
+	if proof > 0 {
+		since = max(since, proof+1)
+	}
+	for _, p := range b.paths {
+		if !openPath(p) {
+			continue
+		}
+		// A path that connects and brings no answer is as silent as one that
+		// does not connect: a zone lets the handshake to some addresses
+		// through and drops what follows (scenario matrix, 12.12.2026).
+		t, ok := b.Diag.lastWireFail[p.ID]
+		if m, mok := b.mute[p.ID]; mok && m > t {
+			t, ok = m, true
+		}
+		// One that answered cleanly after its failure is not silent.
+		if ok && t >= since && b.st[p.ID].cleanAt <= t || proof == 0 && b.Breaker.Tripped(p.ID, now) {
+			silent++
+		}
+	}
+	return silent, proof
 }
 
 // Zone reports whether the network is a whitelist zone: the zone is evident
@@ -558,7 +673,18 @@ func (b *Brain) stepBack(now int64) {
 	if contains(front, b.leader) {
 		return // nothing else is free
 	}
-	if l := b.answeredNow(front, now); l != "" {
+	// Only to a path meant for the open internet. A Yandex CDN entry still in
+	// the fan from the zone that just ended answered too; the lead went to it,
+	// back to the bond on its record at the next pick, and that armed
+	// StepBackHoldMs: the bond led for as long as the network stayed open
+	// (scenario matrix, 12.12.2026).
+	open := front[:0:0]
+	for _, p := range front {
+		if openPath(b.info(p)) {
+			open = append(open, p)
+		}
+	}
+	if l := b.answeredNow(open, now); l != "" {
 		b.setLeader(l, now, "lead_open", "the open internet proved itself and "+l+" answers: the paid door steps back")
 	}
 }

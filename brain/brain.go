@@ -144,36 +144,39 @@ type Brain struct {
 	Dropped     int   // receipts not counted (network down / quarantined destination)
 	Drops       Drops // Dropped by why
 
-	saved      map[string]ctxState         // networks left this session
-	mem        *Memory                     // what earlier sessions learned (nil: none)
-	priors     map[string]map[string]Prior // the catalogue's, per network
-	verdict    Verdict                     // the network's direct verdict (gate.go), when, and the run of probes agreeing on probeLast
-	verdictAt  int64
-	openKnown  bool  // the network's last direct verdict was the open internet (Zone)
-	stepHoldAt int64 // when a leader meant for the open internet last tripped under that verdict (stepBack)
-	stepTryAt  int64 // when stepBack was last tried from Pick
-	probeLast  Verdict
-	probeRun   int
-	unclearRun int
-	relapseAt  int64           // when the zone last came back over the open internet's proof (gate.go)
-	switchedAt int64           // last network change: flows begun before it are not evidence
-	blockedAt  int64           // the system blocked the app's network (Blocked); 0: it has not
-	silent     map[string]bool // restricted network: paths silent when it was entered
-	back       map[string]bool // ...and those of them that connected since
-	upAt       int64           // an allow-listed site last answered directly
-	upSeen     bool
-	asleep     map[string]bool  // paths whose transport is down (Sleep)
-	demoted    map[string]int64 // when a path was dethroned for what it did
-	doubtAt    int64            // when the leader last tripped or stalled out
-	sweptAt    int64            // when the last sweep began
-	sw         *sweepRun
-	slowAt     []int64 // when flows on the leader were found held back (NoteSlow)
-	raceLost   int     // connect races the leader lost in a row (NoteRace)
-	raceDoubt  int64   // when they reached two; 0 once it wins one
-	askedAt    int64   // the leader's first flow it has not answered since; 0: none
-	quietFrom  int64   // the first flow failed since one was last delivered (noteQuiet); 0: none
-	quietFails int     // ...and the flows failed since
-	quietRuns  int     // doubts nothing delivered raised in a row, none delivered between
+	saved       map[string]ctxState         // networks left this session
+	mem         *Memory                     // what earlier sessions learned (nil: none)
+	priors      map[string]map[string]Prior // the catalogue's, per network
+	verdict     Verdict                     // the network's direct verdict (gate.go), when, and the run of probes agreeing on probeLast
+	verdictAt   int64
+	openKnown   bool             // the network's last direct verdict was the open internet (Zone)
+	zoneSeen    int64            // when the open paths' failures last read as a zone (inferZone)
+	zoneCheckAt int64            // when the open paths were last probed while the zone stood on old failures (zoneCheck)
+	mute        map[string]int64 // when a path last connected and brought no answer (count, inferZone)
+	stepHoldAt  int64            // when a leader meant for the open internet last tripped under that verdict (stepBack)
+	stepTryAt   int64            // when stepBack was last tried from Pick
+	probeLast   Verdict
+	probeRun    int
+	unclearRun  int
+	relapseAt   int64           // when the zone last came back over the open internet's proof (gate.go)
+	switchedAt  int64           // last network change: flows begun before it are not evidence
+	blockedAt   int64           // the system blocked the app's network (Blocked); 0: it has not
+	silent      map[string]bool // restricted network: paths silent when it was entered
+	back        map[string]bool // ...and those of them that connected since
+	upAt        int64           // an allow-listed site last answered directly
+	upSeen      bool
+	asleep      map[string]bool  // paths whose transport is down (Sleep)
+	demoted     map[string]int64 // when a path was dethroned for what it did
+	doubtAt     int64            // when the leader last tripped or stalled out
+	sweptAt     int64            // when the last sweep began
+	sw          *sweepRun
+	slowAt      []int64 // when flows on the leader were found held back (NoteSlow)
+	raceLost    int     // connect races the leader lost in a row (NoteRace)
+	raceDoubt   int64   // when they reached two; 0 once it wins one
+	askedAt     int64   // the leader's first flow it has not answered since; 0: none
+	quietFrom   int64   // the first flow failed since one was last delivered (noteQuiet); 0: none
+	quietFails  int     // ...and the flows failed since
+	quietRuns   int     // doubts nothing delivered raised in a row, none delivered between
 
 	// when flows on the leader were left unanswered (NoteUnanswered), and when
 	// a path lost a sweep without delivering its probe, until it leads again
@@ -430,6 +433,16 @@ func (b *Brain) speedProbe(avail []string, now int64) (p string, share float64, 
 		if p == b.leader || b.probing(p) {
 			continue
 		}
+		// A path whose last flow brought no answer is measured too: it has
+		// nothing quicker to offer. Open paths that connect and stay silent
+		// never gather the answers that would count them as measured, and
+		// every twelfth flow of the user waited out a first-byte deadline on
+		// one of them for as long as the leader answered late (scenario
+		// matrix, 12.12.2026). The sweep and the floor still try them.
+		if st := b.st[p]; st.LastEvidenceMs > st.AnsweredAt && now-st.LastEvidenceMs < b.cfg.GoodputFreshMs {
+			measured++
+			continue
+		}
 		_, _, fresh := b.st[p].Goodput(now, b.cfg.GoodputFreshMs)
 		_, n := b.st[p].Answer(now, b.cfg.GoodputFreshMs)
 		if (!slow || fresh) && (!lag || n >= lagSamples) {
@@ -491,6 +504,12 @@ func (b *Brain) faster(avail []string, now int64) (string, string) {
 	best, bestBps := "", lead*b.cfg.FasterFactor
 	for _, p := range avail {
 		if p == b.leader || b.held(p, now) {
+			continue
+		}
+		// The leader's speed was measured before it took the lead — while
+		// the network was a zone and shaped it: on that a path that rides
+		// behind does not take the lead back (see oldScore).
+		if ls.goodAt < b.leaderSince && b.backSeat(b.info(p), now) && !b.backSeat(b.info(b.leader), now) {
 			continue
 		}
 		s := b.st[p]
@@ -585,11 +604,30 @@ func (b *Brain) muchSlower(p string, now int64) bool {
 	return lf && pf && bps*b.cfg.FasterFactor <= lead
 }
 
+// oldScore reports whether cand, a path that rides behind (backSeat), is
+// ahead of a leader meant for the open internet only on what that leader did
+// before it took the lead: no flow on it ended without an answer or with a
+// block signature since, and one was answered — or OpenVerdictQuietMs have
+// not passed yet: a leader no flow reaches (each goes to some path's floor
+// in a long catalogue) has proved nothing.
+// The leader's posterior still carries its failures from when the network was
+// a zone; on them the bond took the lead back two minutes after the open
+// internet had it, and held it for StepBackHoldMs (scenario matrix,
+// 12.12.2026). A failure of the leader since moves the lead as before.
+func (b *Brain) oldScore(cand string, now int64) bool {
+	ls := b.st[b.leader]
+	return b.backSeat(b.info(cand), now) && !b.backSeat(b.info(b.leader), now) &&
+		ls.blockAt < b.leaderSince && (ls.cleanAt >= b.leaderSince || now-b.leaderSince < OpenVerdictQuietMs)
+}
+
 func (b *Brain) setLeader(p string, now int64, act, why string) {
 	if p == "" || p == b.leader {
 		return
 	}
-	if b.leader != "" && b.backSeat(b.info(p), now) && !b.backSeat(b.info(b.leader), now) {
+	// Not when a Yandex CDN entry leaves the lead as the zone ends: that armed
+	// the hold against the open paths the moment they proved themselves
+	// (scenario matrix, 12.12.2026).
+	if b.leader != "" && b.backSeat(b.info(p), now) && openPath(b.info(b.leader)) {
 		b.stepHoldAt = now // an open path lost the lead to one that rides behind: see stepBack
 	}
 	b.leader, b.leaderSince = p, now
@@ -768,7 +806,7 @@ func (b *Brain) Pick(now int64, dst string, class DstClass) Decision {
 		settled := b.settled(ls, now) && !b.bondHolds(now)
 		if cand, why := b.uncapped(avail, now); cand != "" {
 			b.setLeader(cand, now, "lead_uncapped", why)
-		} else if cand, m := b.bestBy(avail, b.leader, true, now); settled && cand != "" && m >= ls.Mean()+b.cfg.LeaderDelta && !b.muchSlower(cand, now) && !b.muchLaggier(cand, now) && !b.held(cand, now) && !b.capBehind(cand, now) {
+		} else if cand, m := b.bestBy(avail, b.leader, true, now); settled && cand != "" && m >= ls.Mean()+b.cfg.LeaderDelta && !b.muchSlower(cand, now) && !b.muchLaggier(cand, now) && !b.held(cand, now) && !b.capBehind(cand, now) && !b.oldScore(cand, now) {
 			b.setLeader(cand, now, "lead_switch", fmt.Sprintf("posterior %.2f vs %.2f of %s", m, ls.Mean(), b.leader))
 		} else if ls.ConsecutiveStalls() >= b.cfg.LeaderStallStrikes {
 			if cand, _ := b.bestBy(avail, b.leader, false, now); cand != "" {
@@ -1096,6 +1134,12 @@ func (b *Brain) count(r Receipt, now int64) {
 		}
 	} else if r.FirstByte() {
 		b.Diag.NoteDst(r.Dst, r.Path, true, now)
+	}
+	if r.Sig() == SigBlackhole {
+		if b.mute == nil {
+			b.mute = map[string]int64{}
+		}
+		b.mute[r.Path] = now
 	}
 	s.Observe(r, now, b.cfg.HalfLifeMs)
 	b.measured(r.Path, now)

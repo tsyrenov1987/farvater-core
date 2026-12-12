@@ -33,6 +33,7 @@ type sweepRun struct {
 	got     map[string]int64 // path → body bytes its probe has in so far
 	even    bool             // called off: the network is slow, not the leader
 	evens   int              // sweeps called off in a row on this network, this one counted
+	zone    bool             // a zone check: its probes are evidence only, the lead does not move on them
 }
 
 // SweepEvenMs and SweepEvenWaitMs: a sweep SweepEvenMs old with no probe in
@@ -299,6 +300,11 @@ func (b *Brain) SweepDue(now int64) []string {
 	if !acute && !b.cfg.SweepAlways && b.evenWait(now) {
 		return nil
 	}
+	if !acute && !unheard {
+		if out := b.zoneCheck(avail, now); out != nil {
+			return out
+		}
+	}
 	var cands []string
 	why := ""
 	switch {
@@ -396,6 +402,80 @@ func (b *Brain) SweepDue(now int64) []string {
 	return out
 }
 
+// ZoneCheckMs is how often, while a zone stands on the open paths' old
+// failures (zoneStands), two of them are probed.
+const ZoneCheckMs = 120_000
+
+// ZoneCheckQuickMs is the wait instead after a check whose probes all came in
+// whole: the open internet may be back, and the next answers settle it.
+const ZoneCheckQuickMs = 30_000
+
+// zoneCheck returns up to two paths meant for the open internet to probe
+// while the zone stands on their old failures and a path not meant for it
+// leads, and marks the sweep begun; nil when no check is due. With such a
+// leader the open paths carry a flow only at their floor, once in FloorMs
+// each: a network that turned back into the open internet kept the Yandex
+// entry or the paid door in the lead for ten minutes and more (scenario
+// matrix, 12.12.2026). The probes are the app's flows to the brain: two
+// quick answers are the open internet's proof and end the zone, two failures
+// renew it. The lead does not move on them.
+func (b *Brain) zoneCheck(avail []string, now int64) []string {
+	wait := int64(ZoneCheckMs)
+	if w := b.sw; w != nil && w.zone && w.at >= b.switchedAt && len(w.done) == len(w.start) {
+		wait = ZoneCheckQuickMs
+	}
+	if b.zoneSeen == 0 || now-b.zoneSeen < ZoneCheckQuickMs || now-b.zoneCheckAt < wait ||
+		b.leader == "" || openPath(b.info(b.leader)) || b.Restricted() || b.Verdict(now) == VerdictZone {
+		return nil
+	}
+	var cands []string
+	for _, p := range avail {
+		if openPath(b.info(p)) {
+			cands = append(cands, p)
+		}
+	}
+	// First the paths that answered since the zone was seen and did not fail
+	// after: their next answers complete the proof (a path once cut at 16 KB
+	// counts only after bigOK whole bodies). Then the ones tried longest ago.
+	back := func(p string) bool {
+		s := b.st[p]
+		return s.cleanAt >= b.zoneSeen && s.cleanAt > s.blockAt
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		bi, bj := back(cands[i]), back(cands[j])
+		if bi != bj {
+			return bi
+		}
+		if bi {
+			return b.st[cands[i]].cleanAt > b.st[cands[j]].cleanAt
+		}
+		return b.st[cands[i]].LastEvidenceMs < b.st[cands[j]].LastEvidenceMs
+	})
+	var out []string
+	for _, p := range cands {
+		if ip := b.info(p).IP; len(out) == 0 || ip == "" || ip != b.info(out[0]).IP {
+			out = append(out, p)
+		}
+		if len(out) == 2 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	b.zoneCheckAt = now
+	evens := 0
+	if w := b.sw; w != nil && w.even && w.at >= b.switchedAt {
+		evens = w.evens
+	}
+	b.sw = &sweepRun{at: now, why: "the zone stands on old failures", zone: true, start: map[string]int64{}, done: map[string]int64{}, failed: map[string]bool{}, left: len(out), got: map[string]int64{}, evens: evens}
+	for _, p := range out {
+		b.sw.start[p] = now
+	}
+	b.J.Add(now, "sweep", fmt.Sprintf("%s: probing %d open paths", b.sw.why, len(out)), b.leader)
+	return out
+}
+
 // Swept takes a probe's end: bytes carried in ms, whole if the body came in
 // full. A whole body, or EvidenceBytes in a probe run to ProbeCapMs, measures
 // the path's goodput.
@@ -453,8 +533,8 @@ func (b *Brain) sweepVerdict(now int64) {
 	if w == nil || w.decided {
 		return
 	}
-	if w.at < b.switchedAt {
-		w.decided = true // begun on a network the device has left
+	if w.at < b.switchedAt || w.zone {
+		w.decided = true // begun on a network the device has left; or a zone check
 		return
 	}
 	best, bestMs := "", int64(0)
