@@ -642,11 +642,16 @@ func (b *Brain) front(avail []string, now int64) []string {
 // is how often Pick asks stepBack again.
 const (
 	StepBackHoldMs = 10 * 60_000
-	StepTryMs      = 1000
+	// ZoneChecksWhole: see stepHeld.
+	ZoneChecksWhole = 2
+	StepTryMs       = 1000
 )
 
 func (b *Brain) stepHeld(now int64) bool {
-	return b.stepHoldAt > 0 && now-b.stepHoldAt < StepBackHoldMs
+	// ZoneChecksWhole zone checks in a row with every probe whole end the
+	// wait early: the open paths carry whole bodies again, which the ones
+	// that armed it (QER41: 72–85 % of flows failed) do not.
+	return b.stepHoldAt > 0 && now-b.stepHoldAt < StepBackHoldMs && b.zoneWhole < ZoneChecksWhole
 }
 
 // stepBack hands the lead from a path that rides behind to one meant for the

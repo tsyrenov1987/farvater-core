@@ -153,6 +153,7 @@ type Brain struct {
 	zoneSeen    int64            // when the open paths' failures last read as a zone (inferZone)
 	zoneCheckAt int64            // when the open paths were last probed while the zone stood on old failures (zoneCheck)
 	mute        map[string]int64 // when a path last connected and brought no answer (count, inferZone)
+	zoneWhole   int              // zone checks in a row whose probes all came in whole (stepHeld)
 	stepHoldAt  int64            // when a leader meant for the open internet last tripped under that verdict (stepBack)
 	stepTryAt   int64            // when stepBack was last tried from Pick
 	probeLast   Verdict
@@ -628,7 +629,7 @@ func (b *Brain) setLeader(p string, now int64, act, why string) {
 	// the hold against the open paths the moment they proved themselves
 	// (scenario matrix, 12.12.2026).
 	if b.leader != "" && b.backSeat(b.info(p), now) && openPath(b.info(b.leader)) {
-		b.stepHoldAt = now // an open path lost the lead to one that rides behind: see stepBack
+		b.stepHoldAt, b.zoneWhole = now, 0 // an open path lost the lead to one that rides behind: see stepBack
 	}
 	b.leader, b.leaderSince = p, now
 	b.raceLost, b.raceDoubt, b.askedAt = 0, 0, 0
@@ -1225,7 +1226,7 @@ func (b *Brain) forgive(since int64) {
 func (b *Brain) tripped(path string, sig BlockSig, now int64) {
 	if path == b.leader {
 		if b.Verdict(now) == VerdictOpen && !b.backSeat(b.info(path), now) {
-			b.stepHoldAt = now
+			b.stepHoldAt, b.zoneWhole = now, 0
 		}
 		b.demoted[path] = now
 		b.leader = "" // force re-election on the next Pick, bypassing hysteresis

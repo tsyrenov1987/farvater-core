@@ -520,16 +520,13 @@ func (s *mSim) run(ms, early int64, r *mResult) {
 }
 
 // mOpenLead is the share of the time after the early window an open path
-// must lead on a network that is the open internet. mOpenLeadBack is the same
-// on a network that was a zone a moment ago: two rules of the brain keep a
-// door in the lead there by design, and neither stops the service — the
-// paid door's hold against flapping (brain.StepBackHoldMs, ten minutes from
-// the open leader's last loss) and the proof asked of a path once cut at
-// 16 KB (three whole bodies). Before the fixes of 12.12.2026 the share
-// there was 0.45–0.59 and less.
+// must lead on a network that is the open internet, one that was a zone a
+// moment ago included: the zone check (brain.ZoneCheckMs) probes the open
+// paths while a door leads and ends the door's hold (brain.StepBackHoldMs)
+// once two checks in a row came in whole. Before the fixes of 12.12.2026
+// the share on such a network was 0.45–0.59 and less.
 const (
-	mOpenLead     = 0.9
-	mOpenLeadBack = 0.7
+	mOpenLead = 0.9
 )
 
 func mFaults(w mWorld, r mResult) []string {
@@ -638,9 +635,6 @@ func TestTheNetworkTurnsIntoAZoneAndBack(t *testing.T) {
 							var r mResult
 							s.run(1_200_000, 180_000, &r)
 							f := mFaults(w, r)
-							if i == 2 && r.openLead() >= mOpenLeadBack {
-								f = slices.DeleteFunc(f, func(x string) bool { return x == "zone-door-leads" })
-							}
 							l := fmt.Sprintf("leg%d/%d\t%s\tshare=%.2f\tlateGap=%d\tearlyDark=%d\tlead=%.2f\topenLead=%.2f\tdelay=%.2f\tchanges=%d",
 								i, seed, turned.name(), r.share(), r.lateGap/1000, r.earlyDark/1000, r.lead(), r.openLead(), r.meanDelay(), r.changes)
 							if len(f) > 0 {

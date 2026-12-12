@@ -33,6 +33,7 @@ type sweepRun struct {
 	got     map[string]int64 // path → body bytes its probe has in so far
 	even    bool             // called off: the network is slow, not the leader
 	evens   int              // sweeps called off in a row on this network, this one counted
+	evenAt  int64            // when the sweep called off began; a zone check carries the last one's on
 	zone    bool             // a zone check: its probes are evidence only, the lead does not move on them
 }
 
@@ -69,7 +70,7 @@ func (b *Brain) SweepEven() bool { return b.sw != nil && b.sw.even }
 // one back still.
 func (b *Brain) evenWait(now int64) bool {
 	w := b.sw
-	return w != nil && w.even && w.at >= b.switchedAt && now-w.at < SweepEvenWaitMs<<min(w.evens-1, 2)
+	return w != nil && w.evenAt != 0 && w.evenAt >= b.switchedAt && now-w.evenAt < SweepEvenWaitMs<<min(w.evens-1, 2)
 }
 
 // callEven calls the sweep off if the network, not the leader, is slow.
@@ -91,7 +92,7 @@ func (b *Brain) callEven(now int64) {
 			return
 		}
 	}
-	w.decided, w.even = true, true
+	w.decided, w.even, w.evenAt = true, true, w.at
 	w.evens++
 	b.J.Add(now, "sweep_even", fmt.Sprintf("no probe in after %d ms, %d bytes on the leader and no path %.0f times ahead: the network is slow, not the leader", now-w.at, mine, b.cfg.FasterFactor), lead)
 }
@@ -297,13 +298,13 @@ func (b *Brain) SweepDue(now int64) []string {
 	// A doubt the leader has answered since (the next leader delivers) is over.
 	acute := b.doubtAt > b.sweptAt && (b.leader == "" || !b.leaderAnswers(now)) || b.raceDoubt > b.sweptAt
 	unheard := b.unheardSince(max(b.sweptAt, now-LeadFreshMs)) >= 2
-	if !acute && !b.cfg.SweepAlways && b.evenWait(now) {
-		return nil
-	}
 	if !acute && !unheard {
 		if out := b.zoneCheck(avail, now); out != nil {
 			return out
 		}
+	}
+	if !acute && !b.cfg.SweepAlways && b.evenWait(now) {
+		return nil
 	}
 	var cands []string
 	why := ""
@@ -390,7 +391,7 @@ func (b *Brain) SweepDue(now int64) []string {
 		out = append([]string{b.leader}, cands...)
 	}
 	evens := 0
-	if w := b.sw; w != nil && w.even && w.at >= b.switchedAt {
+	if w := b.sw; w != nil && w.evenAt != 0 && w.evenAt >= b.switchedAt {
 		evens = w.evens
 	}
 	b.sweptAt = now
@@ -407,7 +408,7 @@ func (b *Brain) SweepDue(now int64) []string {
 const ZoneCheckMs = 120_000
 
 // ZoneCheckQuickMs is the wait instead after a check whose probes all came in
-// whole: the open internet may be back, and the next answers settle it.
+// whole (Swept): the open internet may be back, and the next answers settle it.
 const ZoneCheckQuickMs = 30_000
 
 // zoneCheck returns up to two paths meant for the open internet to probe
@@ -420,12 +421,13 @@ const ZoneCheckQuickMs = 30_000
 // quick answers are the open internet's proof and end the zone, two failures
 // renew it. The lead does not move on them.
 func (b *Brain) zoneCheck(avail []string, now int64) []string {
-	wait := int64(ZoneCheckMs)
-	if w := b.sw; w != nil && w.zone && w.at >= b.switchedAt && len(w.done) == len(w.start) {
-		wait = ZoneCheckQuickMs
+	if now-b.zoneCheckAt < ZoneCheckMs || b.leader == "" || openPath(b.info(b.leader)) || b.Restricted() || b.Verdict(now) == VerdictZone {
+		return nil
 	}
-	if b.zoneSeen == 0 || now-b.zoneSeen < ZoneCheckQuickMs || now-b.zoneCheckAt < wait ||
-		b.leader == "" || openPath(b.info(b.leader)) || b.Restricted() || b.Verdict(now) == VerdictZone {
+	// Also while a path that rides behind leads with no zone in sight: no
+	// flow goes to the open paths then, and stepBack waits for one of them
+	// to answer.
+	if b.zoneSeen == 0 && !b.backSeat(b.info(b.leader), now) {
 		return nil
 	}
 	var cands []string
@@ -464,11 +466,13 @@ func (b *Brain) zoneCheck(avail []string, now int64) []string {
 		return nil
 	}
 	b.zoneCheckAt = now
-	evens := 0
-	if w := b.sw; w != nil && w.even && w.at >= b.switchedAt {
-		evens = w.evens
+	// The wait a sweep called off left behind outlives the check: the check
+	// is no sweep of the leader, and it runs through that wait.
+	evens, evenAt := 0, int64(0)
+	if w := b.sw; w != nil && w.evenAt != 0 && w.evenAt >= b.switchedAt {
+		evens, evenAt = w.evens, w.evenAt
 	}
-	b.sw = &sweepRun{at: now, why: "the zone stands on old failures", zone: true, start: map[string]int64{}, done: map[string]int64{}, failed: map[string]bool{}, left: len(out), got: map[string]int64{}, evens: evens}
+	b.sw = &sweepRun{at: now, why: "the zone stands on old failures", zone: true, start: map[string]int64{}, done: map[string]int64{}, failed: map[string]bool{}, left: len(out), got: map[string]int64{}, evens: evens, evenAt: evenAt}
 	for _, p := range out {
 		b.sw.start[p] = now
 	}
@@ -501,6 +505,14 @@ func (b *Brain) Swept(path string, bytes, ms int64, whole bool, now int64) {
 		b.sw.failed[path] = true
 	}
 	b.sw.left--
+	if w := b.sw; w.zone && !whole {
+		b.zoneWhole = 0
+	} else if w.zone && w.left == 0 && len(w.done) == len(w.start) {
+		// Every probe of the zone check came in whole: the open internet may
+		// be back, and the next check, ZoneCheckQuickMs on, settles it.
+		b.zoneCheckAt = now - (ZoneCheckMs - ZoneCheckQuickMs)
+		b.zoneWhole++
+	}
 	b.sweepVerdict(now)
 }
 
