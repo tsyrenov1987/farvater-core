@@ -588,7 +588,7 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 			// As in tcp: a client that does not end its side after the
 			// CLOSE would hold the stream as long as its connection lives.
 			if c, ok := up.(io.Closer); ok {
-				t := time.NewTimer(closeEndWait)
+				t := time.NewTimer(time.Duration(closeEndWait.Load()))
 				defer t.Stop()
 				select {
 				case <-t.C:

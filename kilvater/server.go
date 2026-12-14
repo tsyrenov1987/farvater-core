@@ -434,7 +434,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	go func() {
 		select {
 		case <-downClosed:
-			cutUpAfter(up, closeEndWait, upDone)
+			cutUpAfter(up, time.Duration(closeEndWait.Load()), upDone)
 		case <-upDone:
 		}
 	}()
@@ -501,7 +501,8 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 // does not is cut: without it the handler waits on the request body for as
 // long as the connection lives, and such streams fill the key's stream limit
 // until the node refuses the key (05.12.2026: 512 of them on ams1).
-var closeEndWait = 30 * time.Second
+// It is atomic because the tests shorten it while flows of an earlier test end.
+var closeEndWait = func() *atomic.Int64 { v := new(atomic.Int64); v.Store(int64(30 * time.Second)); return v }()
 
 // cutUpAfter closes up after wait, unless stop is closed first. Closing the
 // request body ends a read blocked on it, so the stream's handler returns.

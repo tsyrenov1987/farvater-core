@@ -10,9 +10,8 @@ import (
 // A client that never ends its side after the CLOSE must not hold the stream
 // (05.12.2026: such streams filled a key's limit of 512 on ams1).
 func TestCloseEndWaitCutsSilentClient(t *testing.T) {
-	old := closeEndWait
-	closeEndWait = 200 * time.Millisecond
-	t.Cleanup(func() { closeEndWait = old })
+	old := closeEndWait.Swap(int64(200 * time.Millisecond))
+	t.Cleanup(func() { closeEndWait.Store(old) })
 
 	for _, resumable := range []bool{false, true} {
 		addr, conn := resumeTarget(t)
@@ -44,9 +43,8 @@ func TestCloseEndWaitCutsSilentClient(t *testing.T) {
 
 // While the target is alive, a quiet client keeps its stream.
 func TestCloseEndWaitKeepsLiveFlow(t *testing.T) {
-	old := closeEndWait
-	closeEndWait = 100 * time.Millisecond
-	t.Cleanup(func() { closeEndWait = old })
+	old := closeEndWait.Swap(int64(100 * time.Millisecond))
+	t.Cleanup(func() { closeEndWait.Store(old) })
 
 	for _, resumable := range []bool{false, true} {
 		addr, conn := resumeTarget(t)
