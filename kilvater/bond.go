@@ -206,6 +206,7 @@ type Bond struct {
 	now       func() time.Time
 	wake      chan struct{} // kicks the parked ticker
 	parked    bool          // the ticker found nothing to do and waits for a kick
+	lastRate  time.Time     // when the legs' rates were last taken
 
 	// counts, for Stats
 	gone      map[string]*LegStats // the legs that ended, by name
@@ -373,7 +374,8 @@ func NewBond() *Bond {
 	b := &Bond{legs: map[*bondLeg]struct{}{}, ooo: map[uint64][]byte{}, quit: make(chan struct{}), wake: make(chan struct{}, 1), now: time.Now}
 	b.cond = sync.NewCond(&b.mu)
 	b.progress = b.now()
-	go b.ticker(bondTick, bondIdleTick)
+	b.lastRate = b.now()
+	theBondClock.add(b)
 	return b
 }
 
@@ -519,6 +521,7 @@ func (b *Bond) shut(code byte, err error) {
 	}
 	b.closed, b.closeCode, b.err = true, code, err
 	close(b.quit)
+	go theBondClock.remove(b)
 	legs := make([]*bondLeg, 0, len(b.legs))
 	for l := range b.legs {
 		legs = append(legs, l)
@@ -1128,93 +1131,196 @@ func (b *Bond) restLocked(l *bondLeg, now time.Time) {
 	b.cond.Broadcast()
 }
 
-// ticker wakes the writers for hedging, sends ACKs nothing else carried, and
-// sizes each leg's share from what it delivered.
-func (b *Bond) ticker(tick, idleTick time.Duration) {
-	t := time.NewTicker(tick)
+// bondClock is the one ticker of every bond in the process. A ticker of its
+// own in each bond woke a thread fifty times a second for each bond that had
+// anything in flight; on a node with sixty such bonds the ticks and the
+// scheduling around them were over half of the daemon's CPU (advin, 14.12:
+// 23 % in Bond.ticker itself, 58 % under runtime.schedule, 3 % writing data).
+// One goroutine now walks the bonds that are awake: the wakeups no longer grow
+// with the number of bonds.
+type bondClock struct {
+	mu     sync.Mutex
+	awake  map[*Bond]struct{}
+	parked map[*Bond]struct{}
+	kick   chan struct{}
+	on     bool
+}
+
+var theBondClock = &bondClock{awake: map[*Bond]struct{}{}, parked: map[*Bond]struct{}{}, kick: make(chan struct{}, 1)}
+
+func (c *bondClock) add(b *Bond) {
+	c.mu.Lock()
+	delete(c.parked, b)
+	c.awake[b] = struct{}{}
+	if !c.on {
+		c.on = true
+		go c.run()
+	}
+	c.mu.Unlock()
+	select {
+	case c.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (c *bondClock) remove(b *Bond) {
+	c.mu.Lock()
+	delete(c.awake, b)
+	delete(c.parked, b)
+	c.mu.Unlock()
+}
+
+func (c *bondClock) run() {
+	t := time.NewTimer(bondTick)
 	defer t.Stop()
-	lastRate := b.now()
+	var list []*Bond
+	lastSlow := time.Now()
 	for {
-		select {
-		case <-b.quit:
+		c.mu.Lock()
+		if len(c.awake) == 0 && len(c.parked) == 0 {
+			c.on = false
+			c.mu.Unlock()
 			return
-		case <-t.C:
 		}
-		b.mu.Lock()
-		now := b.now()
-		if b.ackForce || (b.rcvNext != b.ackRcv || b.read != b.ackRead) && now.Sub(b.lastAck) >= bondAckGap {
-			b.ackForce = false
-			b.wantAckLocked()
+		list = list[:0]
+		for b := range c.awake {
+			list = append(list, b)
 		}
-		for l := range b.legs {
-			if l.rcvd != l.rcvdAcked && now.Sub(l.ackAt) >= bondAckGap {
-				l.ackDue = true
+		// The slow tick is a net under a missed kick: the parked bonds are
+		// looked at once in bondIdleTick.
+		slow := time.Since(lastSlow) >= bondIdleTick
+		if slow {
+			lastSlow = time.Now()
+			for b := range c.parked {
+				list = append(list, b)
 			}
 		}
-		b.stallCheckLocked(b.now())
-		if now := b.now(); now.Sub(lastRate) >= bondRateEvery {
-			dt := now.Sub(lastRate).Seconds()
-			lastRate = now
-			for l := range b.legs {
-				if l.busy || l.acked > 0 {
-					r := float64(l.acked) / dt
-					if l.rate == 0 {
-						l.rate = r
-					} else {
-						l.rate = 0.7*l.rate + 0.3*r
+		c.mu.Unlock()
+		for _, b := range list {
+			if b.tick() {
+				c.mu.Lock()
+				// A kick between the tick and here has put it back awake.
+				b.mu.Lock()
+				if b.parked {
+					if _, ok := c.awake[b]; ok {
+						delete(c.awake, b)
+						c.parked[b] = struct{}{}
 					}
-					c := int(l.rate * bondLegQueue.Seconds())
-					if l.counts && l.minRTT > 0 {
-						// Its own delay is known: keep about two round trips
-						// on it, and let it grow only while no queue builds
-						// (the delay stays near the least seen), so a chunk
-						// given to it now is not stuck behind a long line.
-						q := 2 * l.minRTT
-						if q < l.minRTT+150*time.Millisecond {
-							q = l.minRTT + 150*time.Millisecond
-						}
-						c = int(l.rate * q.Seconds())
-						if l.room() <= l.cap/8 && l.delay < l.minRTT*3/2+50*time.Millisecond && c < l.cap*5/4 {
-							c = l.cap * 5 / 4
-						}
-						l.minRTT += l.minRTT / 128 // forget an old least, slowly
-					} else if l.inflight >= l.cap && c < l.cap*5/4 {
-						// A leg that filled its cap may be held back by it: let
-						// it grow, so the cap follows the leg up as well as down.
+				}
+				b.mu.Unlock()
+				c.mu.Unlock()
+			}
+		}
+		c.mu.Lock()
+		d := bondIdleTick
+		if len(c.awake) > 0 {
+			d = bondTick
+		}
+		c.mu.Unlock()
+		t.Reset(d)
+		select {
+		case <-t.C:
+		case <-c.kick:
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
+			if d > bondTick {
+				// woken out of the slow wait: the bond that kicked has its
+				// first tick one bondTick on, as its own ticker gave it
+				time.Sleep(bondTick)
+			}
+		}
+	}
+}
+
+// tick is one turn of the bond's clock: it wakes the writers for hedging,
+// sends ACKs nothing else carried, and sizes each leg's share from what it
+// delivered. It reports whether the bond has nothing to do until one of its
+// ends moves, and marks it parked then.
+func (b *Bond) tick() bool {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return false
+	}
+	if b.parked {
+		// the slow look at a parked bond: the rates are taken over the time
+		// the bond worked
+		b.lastRate = b.now()
+	}
+	now := b.now()
+	if b.ackForce || (b.rcvNext != b.ackRcv || b.read != b.ackRead) && now.Sub(b.lastAck) >= bondAckGap {
+		b.ackForce = false
+		b.wantAckLocked()
+	}
+	for l := range b.legs {
+		if l.rcvd != l.rcvdAcked && now.Sub(l.ackAt) >= bondAckGap {
+			l.ackDue = true
+		}
+	}
+	b.stallCheckLocked(b.now())
+	if now := b.now(); now.Sub(b.lastRate) >= bondRateEvery {
+		dt := now.Sub(b.lastRate).Seconds()
+		b.lastRate = now
+		for l := range b.legs {
+			if l.busy || l.acked > 0 {
+				r := float64(l.acked) / dt
+				if l.rate == 0 {
+					l.rate = r
+				} else {
+					l.rate = 0.7*l.rate + 0.3*r
+				}
+				c := int(l.rate * bondLegQueue.Seconds())
+				if l.counts && l.minRTT > 0 {
+					// Its own delay is known: keep about two round trips
+					// on it, and let it grow only while no queue builds
+					// (the delay stays near the least seen), so a chunk
+					// given to it now is not stuck behind a long line.
+					q := 2 * l.minRTT
+					if q < l.minRTT+150*time.Millisecond {
+						q = l.minRTT + 150*time.Millisecond
+					}
+					c = int(l.rate * q.Seconds())
+					if l.room() <= l.cap/8 && l.delay < l.minRTT*3/2+50*time.Millisecond && c < l.cap*5/4 {
 						c = l.cap * 5 / 4
 					}
-					if c < bondLegCapMin {
-						c = bondLegCapMin
-					}
-					if c > bondWindow {
-						c = bondWindow
-					}
-					l.cap = c
+					l.minRTT += l.minRTT / 128 // forget an old least, slowly
+				} else if l.inflight >= l.cap && c < l.cap*5/4 {
+					// A leg that filled its cap may be held back by it: let
+					// it grow, so the cap follows the leg up as well as down.
+					c = l.cap * 5 / 4
 				}
-				l.acked, l.busy = 0, l.inflight > 0 || (l.counts && l.sent > l.peerGot)
+				if c < bondLegCapMin {
+					c = bondLegCapMin
+				}
+				if c > bondWindow {
+					c = bondWindow
+				}
+				l.cap = c
 			}
+			l.acked, l.busy = 0, l.inflight > 0 || (l.counts && l.sent > l.peerGot)
 		}
-		b.cond.Broadcast()
-		idle := b.idleLocked()
-		b.parked = idle
-		b.mu.Unlock()
-		if !idle {
-			continue
-		}
-		// Nothing is in flight and nothing waits to be said: until one of the
-		// two ends moves there is no hedge to send, no ACK owed and no rate to
-		// take, so the tick only costs wakeups (fifty a second for each open
-		// bond). Wait for a kick; the slow tick is a net under a missed one.
-		t.Reset(idleTick)
-		select {
-		case <-b.quit:
-			return
-		case <-b.wake:
-		case <-t.C:
-		}
-		t.Reset(tick)
-		lastRate = b.now() // the rates are taken over the time the bond worked
 	}
+	// The writers are woken only when a tick can have given them work: an ACK
+	// fell due, or there is a chunk to send, resend or hedge. Waking them on
+	// every tick of a bond that only waits out its ACK gap or its rate window
+	// cost a wakeup for each leg fifty times a second.
+	wake := len(b.pending) > 0 || len(b.unacked) > 0 || len(b.retx) > 0 || b.finSet
+	for l := range b.legs {
+		if l.ackDue {
+			wake = true
+		}
+	}
+	if wake {
+		b.cond.Broadcast()
+	}
+	idle := b.idleLocked()
+	b.parked = idle
+	b.mu.Unlock()
+	return idle
 }
 
 // idleLocked reports whether a tick has nothing to do until one of the ends
@@ -1243,9 +1349,7 @@ func (b *Bond) idleLocked() bool {
 func (b *Bond) kickLocked() {
 	if b.parked {
 		b.parked = false
-		select {
-		case b.wake <- struct{}{}:
-		default:
-		}
+		b.lastRate = b.now()
+		go theBondClock.add(b)
 	}
 }
