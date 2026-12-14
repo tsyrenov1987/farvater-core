@@ -105,7 +105,9 @@ func (m *Metrics) bondLegEnd(st LegStats) {
 	r.durMs += st.Dur.Milliseconds()
 	if st.RTT > 0 {
 		r.rttMs += st.RTT.Milliseconds()
-		r.minRttMs += st.MinRTT.Milliseconds()
+		if st.MinRTT > 0 {
+			r.minRttMs += st.MinRTT.Milliseconds()
+		}
 		r.rtN++
 	}
 	for k, v := range st.Ends {
@@ -172,6 +174,10 @@ func (m *Metrics) writeBond(w io.Writer) {
 		{"kilvater_bond_reorder_max_bytes", "gauge", "the most payload held out of order by one bond ended in the last 5-10 minutes", max(b.oooMax, b.oooOld)},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", s.name, s.help, s.name, s.typ, s.name, s.val)
+	}
+	fmt.Fprintf(w, "# HELP kilvater_bond_ticks_total ticks of the bonds, by what kept the bond awake (idle: it parked)\n# TYPE kilvater_bond_ticks_total counter\n")
+	for i, n := range bondAwakeNames {
+		fmt.Fprintf(w, "kilvater_bond_ticks_total{why=%q} %d\n", n, bondAwakeTicks[i].Load())
 	}
 	names := make([]string, 0, len(b.routes))
 	for n := range b.routes {

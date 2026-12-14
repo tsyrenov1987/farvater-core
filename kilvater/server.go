@@ -355,7 +355,7 @@ func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io
 	remote, err := dial(ctx, "tcp", addr)
 	if err != nil {
 		s.log("dial %s: %v", addr, err)
-		s.Metrics.dialFail(closeCode(err))
+		s.Metrics.dialFailed(err)
 		down.Write(CloseFrames(closeCode(err)))
 		return
 	}
@@ -402,7 +402,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	remote, err := dial(ctx, "tcp", addr)
 	if err != nil {
 		s.log("dial %s: %v", addr, err)
-		s.Metrics.dialFail(closeCode(err))
+		s.Metrics.dialFailed(err)
 		down.Write(CloseFrames(closeCode(err)))
 		return
 	}
@@ -533,7 +533,7 @@ func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	remote, err := s.dialer().DialContext(ctx, "udp", addr)
 	if err != nil {
 		s.log("dial udp %s: %v", addr, err)
-		s.Metrics.dialFail(closeCode(err))
+		s.Metrics.dialFailed(err)
 		down.Write(CloseFrames(closeCode(err)))
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -92,6 +93,7 @@ var (
 	// sizes a leg from bondRateEvery of ACKs, both well above the gap.
 	bondAckEvery   = 128 << 10
 	bondAckGap     = 80 * time.Millisecond
+	bondMinRTTCap  = time.Minute // the least delay of a leg is not forgotten past this
 	bondCloseGrace = 2 * time.Second
 	bondWriteHeld  = 10 * time.Millisecond // a write longer than this is one the route holds back
 	bondLateShare  = 0.75                  // of the window the others may fill before a leg's chunk arrives
@@ -1295,7 +1297,12 @@ func (b *Bond) tick() bool {
 					if l.room() <= l.cap/8 && l.delay < l.minRTT*3/2+50*time.Millisecond && c < l.cap*5/4 {
 						c = l.cap * 5 / 4
 					}
-					l.minRTT += l.minRTT / 128 // forget an old least, slowly
+					if l.minRTT < bondMinRTTCap {
+						// forget an old least, slowly; a leg kept busy with
+						// no fresh delay to take must not grow it for ever
+						// (in a quarter of an hour it overflowed)
+						l.minRTT += l.minRTT / 128
+					}
 				} else if l.inflight >= l.cap && c < l.cap*5/4 {
 					// A leg that filled its cap may be held back by it: let
 					// it grow, so the cap follows the leg up as well as down.
@@ -1325,32 +1332,61 @@ func (b *Bond) tick() bool {
 	if wake {
 		b.cond.Broadcast()
 	}
-	idle := b.idleLocked()
+	why := b.awakeLocked()
+	idle := why == bondAsleep
 	b.parked = idle
 	b.mu.Unlock()
+	bondAwakeTicks[why].Add(1)
 	return idle
 }
+
+// What keeps a bond's ticks coming, as awakeLocked finds it. The ticks are
+// counted by it for the whole process (bondAwakeTicks), so a server whose
+// bonds do not sleep can be asked why.
+const (
+	bondAsleep    = iota // nothing to do: the bond parks
+	bondAwakeData        // a chunk is queued, out or to be sent again
+	bondAwakeAck         // an ACK is owed to the other end
+	bondAwakeRate        // a leg's rate window is still open
+	bondAwakeMark        // a leg waits for the other end to confirm what it sent
+	bondAwakeN
+)
+
+var bondAwakeNames = [bondAwakeN]string{"idle", "data", "ack", "rate", "mark"}
+
+var bondAwakeTicks [bondAwakeN]atomic.Int64
 
 // idleLocked reports whether a tick has nothing to do until one of the ends
 // moves: no chunk is queued or out, no ACK is owed, no leg's rate is due.
 // Every move that ends this (a write, a read, a frame off a leg, a leg
 // joining) kicks the ticker.
-func (b *Bond) idleLocked() bool {
+func (b *Bond) idleLocked() bool { return b.awakeLocked() == bondAsleep }
+
+// awakeLocked is the first thing that still needs the ticks, or bondAsleep.
+func (b *Bond) awakeLocked() int {
 	if len(b.legs) == 0 {
-		return true // no leg to hedge on or to carry an ACK
+		return bondAsleep // no leg to hedge on or to carry an ACK
 	}
 	if len(b.pending) > 0 || len(b.unacked) > 0 || len(b.retx) > 0 {
-		return false
+		return bondAwakeData
 	}
 	if b.rcvNext != b.ackRcv || b.read != b.ackRead || b.ackForce {
-		return false
+		return bondAwakeAck
 	}
+	why := bondAsleep
 	for l := range b.legs {
-		if l.rcvd != l.rcvdAcked || l.ackDue || l.busy || l.acked > 0 || (l.counts && len(l.marks) > 0) {
-			return false
+		switch {
+		case l.rcvd != l.rcvdAcked || l.ackDue:
+			return bondAwakeAck
+		case l.busy || l.acked > 0:
+			why = bondAwakeRate
+		case l.counts && len(l.marks) > 0:
+			if why == bondAsleep {
+				why = bondAwakeMark
+			}
 		}
 	}
-	return true
+	return why
 }
 
 // kickLocked wakes the ticker if it is parked.

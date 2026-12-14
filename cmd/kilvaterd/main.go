@@ -124,6 +124,7 @@ func main() {
 
 	verifier := kilvater.NewVerifierConfig(cfg)
 	metrics := kilvater.NewMetrics(verifier)
+	metrics.Version = version
 	srv := &kilvater.Server{
 		Verifier: verifier,
 		Decoy:    http.FileServer(http.Dir(*decoyDir)),

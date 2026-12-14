@@ -1,13 +1,17 @@
 package kilvater
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -17,6 +21,8 @@ import (
 // address. All methods are safe on a nil *Metrics, so a Server without metrics
 // pays nothing and needs no guards at the call sites.
 type Metrics struct {
+	// Version, if set, is the build this server runs (kilvater_build_info).
+	Version string
 	// Resume, if set, reports the server's resumable flows (Server.ResumeStats).
 	Resume func() ResumeStats
 
@@ -40,6 +46,7 @@ type Metrics struct {
 	limitRejects  atomic.Int64
 	openTimeouts  atomic.Int64
 	dialFails     atomic.Int64
+	dialWhy       [len(dialFailNames)]atomic.Int64
 	dialForbidden atomic.Int64
 	upBytes       atomic.Int64
 	downBytes     atomic.Int64
@@ -212,6 +219,46 @@ func (m *Metrics) dialFail(code byte) {
 	m.dialFails.Add(1)
 }
 
+// The reasons a dial fails, as dialFailWhy tells them apart.
+var dialFailNames = [...]string{"timeout", "refused", "unreachable", "dns", "left", "other"}
+
+// dialFailWhy is why a dial failed: the target did not answer in time, it
+// refused, there was no way to it, its name did not resolve, or the client
+// left before the answer.
+func dialFailWhy(err error) int {
+	var dns *net.DNSError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return 4
+	case errors.As(err, &dns):
+		return 3
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return 1
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return 2
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT):
+		return 0
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return 0
+	}
+	return 5
+}
+
+// dialFailed counts a dial that failed: by CLOSE code, as dialFail does, and
+// by reason for the targets that were not reached.
+func (m *Metrics) dialFailed(err error) {
+	if m == nil {
+		return
+	}
+	code := closeCode(err)
+	m.dialFail(code)
+	if code != CloseForbidden {
+		m.dialWhy[dialFailWhy(err)].Add(1)
+	}
+}
+
 // ConnOpened and ConnClosed count a connection from the listener's side, for
 // a server whose connections net/http stops reporting once they are hijacked
 // (the h2c path): there ConnState sees StateNew and never StateClosed, and the
@@ -298,6 +345,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_down_bytes_total", "counter", "payload bytes from targets to clients", m.downBytes.Load()},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", s.name, s.help, s.name, s.typ, s.name, s.val)
+	}
+
+	fmt.Fprintf(w, "# HELP kilvater_dial_fail_reasons_total targets the server could not reach, by reason\n# TYPE kilvater_dial_fail_reasons_total counter\n")
+	for i, n := range dialFailNames {
+		fmt.Fprintf(w, "kilvater_dial_fail_reasons_total{why=%q} %d\n", n, m.dialWhy[i].Load())
+	}
+	if m.Version != "" {
+		fmt.Fprintf(w, "# HELP kilvater_build_info the build this server runs\n# TYPE kilvater_build_info gauge\nkilvater_build_info{version=%q} 1\n", m.Version)
 	}
 
 	m.writeBond(w)
