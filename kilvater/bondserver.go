@@ -5,12 +5,17 @@ import (
 	"encoding/hex"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // bondIdle is how long a bond with no legs waits for one to rejoin before it
 // is dropped and its target closed.
 var bondIdle = 30 * time.Second
+
+// bondEndCuts counts the bonds cut because the client did not end its side
+// after the target had.
+var bondEndCuts atomic.Int64
 
 // bondMax caps the bonds one server holds at once.
 const bondMax = 4096
@@ -163,6 +168,38 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	downEnded := make(chan struct{})  // the target's side has ended
+	upMoved := make(chan struct{}, 1) // the client has sent payload
+	upDone := make(chan struct{})     // the client's side has ended
+	// Once the target has ended its side, the client has a while to end its
+	// own, counted from its last payload; one that never does would hold the
+	// bond, its legs and their places in the key's stream limit for as long
+	// as its connections live (the same wait a plain stream has, closeEndWait).
+	go func() {
+		select {
+		case <-downEnded:
+		case <-upDone:
+			return
+		case <-b.quit:
+			return
+		}
+		t := time.NewTimer(time.Duration(closeEndWait.Load()))
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				bondEndCuts.Add(1)
+				b.Abort(1, errBondClosed)
+				return
+			case <-upMoved:
+				t.Reset(time.Duration(closeEndWait.Load()))
+			case <-upDone:
+				return
+			case <-b.quit:
+				return
+			}
+		}
+	}()
 	go func() { // target -> client
 		defer wg.Done()
 		p := make([]byte, 32*1024)
@@ -177,16 +214,22 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 			}
 			if err != nil {
 				b.CloseWrite()
+				close(downEnded)
 				return
 			}
 		}
 	}()
 	go func() { // client -> target
 		defer wg.Done()
+		defer close(upDone)
 		p := make([]byte, 32*1024)
 		for {
 			n, err := b.Read(p)
 			if n > 0 {
+				select {
+				case upMoved <- struct{}{}:
+				default:
+				}
 				if _, werr := remote.Write(p[:n]); werr != nil {
 					b.Abort(1, werr)
 					return

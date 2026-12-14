@@ -165,6 +165,7 @@ func (m *Metrics) writeBond(w io.Writer) {
 	}{
 		{"kilvater_bonds_open", "gauge", "bonded flows open now", int64(open)},
 		{"kilvater_bonds_total", "counter", "bonded flows ended", b.bonds},
+		{"kilvater_bond_end_cuts_total", "counter", "bonded flows cut because the client did not end its side after the target had", bondEndCuts.Load()},
 		{"kilvater_bond_dup_bytes_total", "counter", "payload from clients that arrived twice (hedges, repeats)", int64(b.dup)},
 		{"kilvater_bond_holes_total", "counter", "times a flow from a client waited for a chunk out of order", b.holes},
 		{"kilvater_bond_hole_wait_ms_total", "counter", "time flows from clients spent waiting so", b.holeMs},
