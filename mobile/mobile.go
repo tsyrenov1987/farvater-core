@@ -476,6 +476,16 @@ func JournalJSON() string {
 	return toJSON(s.Journal())
 }
 
+// JournalSinceJSON returns the decisions made at or after sinceMs (unix ms):
+// what the app's journal reads on a change, without the hours before it.
+func JournalSinceJSON(sinceMs int64) string {
+	s := current()
+	if s == nil {
+		return "[]"
+	}
+	return toJSON(s.JournalSince(sinceMs))
+}
+
 // FetchCatalogue downloads a catalogue URL and returns JSON
 // {"ok":true,"text":"...","paths":n,"title":"...","provider":{...}} or
 // {"ok":false,"error":"..."}; provider (see catalogue.Provider) only when the

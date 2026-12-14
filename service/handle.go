@@ -11,6 +11,7 @@ type request struct {
 	Input  string `json:"input"`
 	Source string `json:"source"`
 	On     bool   `json:"on"`
+	Since  int64  `json:"since"`
 }
 
 func toJSON(v any) []byte {
@@ -41,7 +42,7 @@ func (s *Session) Handle(line []byte) []byte {
 	case "status":
 		return toJSON(map[string]any{"text": s.status()})
 	case "journal":
-		return toJSON(map[string]any{"text": s.journal()})
+		return toJSON(map[string]any{"text": s.journal(r.Since)})
 	case "progress":
 		return toJSON(map[string]any{"text": string(toJSON(map[string]any{"bytes": s.proofRead.Load(), "total": s.proofSize.Load()}))})
 	case "check":
@@ -113,15 +114,16 @@ func (s *Session) status() string {
 }
 
 // journal is the core's latest decisions, as the phones read them
-// (mobile.JournalJSON): the window writes why the lead changed hands.
-func (s *Session) journal() string {
+// (mobile.JournalJSON): the window writes why the lead changed hands. since
+// (unix ms) leaves out what was decided before it; 0 asks for everything.
+func (s *Session) journal(since int64) string {
 	s.mu.Lock()
 	l := s.live
 	s.mu.Unlock()
 	if l == nil {
 		return "[]"
 	}
-	return string(toJSON(l.current().Journal()))
+	return string(toJSON(l.current().JournalSince(since)))
 }
 
 func (s *Session) prefsReply() map[string]any {

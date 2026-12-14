@@ -1384,6 +1384,13 @@ func (s *Switchboard) Journal() []brain.Entry {
 	return s.b.J.Entries()
 }
 
+// JournalSince returns the decisions made at or after sinceMs (unix ms).
+func (s *Switchboard) JournalSince(sinceMs int64) []brain.Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.J.Since(sinceMs)
+}
+
 // ProbeTries says what the flows to host that ended since sinceMs did, oldest
 // first, the last probeTriesKeep of them: "path end wire_ms" each (wire_ms -1:
 // the wire never connected). A delivery probe that took seconds names here
