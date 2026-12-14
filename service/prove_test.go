@@ -114,6 +114,9 @@ func TestProveDelivers(t *testing.T) {
 	if !p.OK || p.Bytes != size || p.Path != "p1" || p.Rail != "reality" || p.Error != "" {
 		t.Fatalf("%+v", p)
 	}
+	if len(p.Tried) != 1 || !strings.HasPrefix(p.Tried[0], "p1 ") {
+		t.Fatalf("the proof should name what its flow did: %q", p.Tried)
+	}
 	if ua != "farvater-probe/"+Version {
 		t.Fatalf("user agent %q", ua)
 	}

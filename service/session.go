@@ -70,6 +70,8 @@ type Proof struct {
 	Path        string `json:"path,omitempty"`
 	Rail        string `json:"rail,omitempty"`
 	Error       string `json:"error,omitempty"`
+	// Tried: what each flow of the probe did, see switchboard.ProbeTries.
+	Tried []string `json:"tried,omitempty"`
 }
 
 // State is what the window shows.

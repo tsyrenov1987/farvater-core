@@ -40,6 +40,8 @@ func (s *Session) Handle(line []byte) []byte {
 		return toJSON(map[string]any{"ok": s.save(r.Source)})
 	case "status":
 		return toJSON(map[string]any{"text": s.status()})
+	case "journal":
+		return toJSON(map[string]any{"text": s.journal()})
 	case "progress":
 		return toJSON(map[string]any{"text": string(toJSON(map[string]any{"bytes": s.proofRead.Load(), "total": s.proofSize.Load()}))})
 	case "check":
@@ -108,6 +110,18 @@ func (s *Session) status() string {
 		return "{}"
 	}
 	return string(toJSON(l.current().Status()))
+}
+
+// journal is the core's latest decisions, as the phones read them
+// (mobile.JournalJSON): the window writes why the lead changed hands.
+func (s *Session) journal() string {
+	s.mu.Lock()
+	l := s.live
+	s.mu.Unlock()
+	if l == nil {
+		return "[]"
+	}
+	return string(toJSON(l.current().Journal()))
 }
 
 func (s *Session) prefsReply() map[string]any {

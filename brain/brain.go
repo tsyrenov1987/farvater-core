@@ -1231,8 +1231,18 @@ func (b *Brain) tripped(path string, sig BlockSig, now int64) {
 		b.demoted[path] = now
 		b.leader = "" // force re-election on the next Pick, bypassing hysteresis
 		b.doubtAt = now
-		b.J.Add(now, "lead_trip", "breaker: "+sig.String()+" on leader", path)
+		b.J.Add(now, "lead_trip", "breaker: "+sig.String()+" on leader"+b.quietFor(path, now), path)
 	} else {
-		b.J.Add(now, "trip", "breaker: "+sig.String(), path)
+		b.J.Add(now, "trip", "breaker: "+sig.String()+b.quietFor(path, now), path)
 	}
+}
+
+// quietFor says, for the journal, how long ago the path last gave a clean
+// answer: a trip with no such time behind it could not be told apart from one
+// on a path that had answered a second before (audit S-01, 14.12.2026).
+func (b *Brain) quietFor(path string, now int64) string {
+	if s := b.st[path]; s != nil && s.cleanAt > 0 {
+		return fmt.Sprintf(", clean answer %d s ago", (now-s.cleanAt)/1000)
+	}
+	return ", no clean answer yet"
 }

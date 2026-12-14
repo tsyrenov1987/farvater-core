@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1382,6 +1383,25 @@ func (s *Switchboard) Journal() []brain.Entry {
 	defer s.mu.Unlock()
 	return s.b.J.Entries()
 }
+
+// ProbeTries says what the flows to host that ended since sinceMs did, oldest
+// first, the last probeTriesKeep of them: "path end wire_ms" each (wire_ms -1:
+// the wire never connected). A delivery probe that took seconds names here
+// the paths it waited on and for how long (audit P-03, 14.12.2026).
+func ProbeTries(rs []ReceiptView, host string, sinceMs int64) []string {
+	var out []string
+	for _, r := range rs {
+		if r.Dst == host && r.At >= sinceMs {
+			out = append(out, r.Path+" "+r.End+" "+strconv.FormatInt(r.WireMs, 10))
+		}
+	}
+	if len(out) > probeTriesKeep {
+		out = out[len(out)-probeTriesKeep:]
+	}
+	return out
+}
+
+const probeTriesKeep = 6
 
 // Receipts returns the receipt history (oldest first).
 func (s *Switchboard) Receipts() []ReceiptView {
