@@ -1166,7 +1166,14 @@ func (c *bondClock) add(b *Bond) {
 		c.mu.Unlock()
 		return
 	}
-	c.tickD, c.idleD = b.tickD, b.idleD
+	// The shortest periods of the bonds the clock has had since it started:
+	// a kick of an older bond does not stretch them.
+	if !c.on || b.tickD < c.tickD {
+		c.tickD = b.tickD
+	}
+	if !c.on || b.idleD < c.idleD {
+		c.idleD = b.idleD
+	}
 	delete(c.parked, b)
 	c.awake[b] = struct{}{}
 	if !c.on {
@@ -1345,9 +1352,11 @@ func (b *Bond) tick() bool {
 	// fell due, or there is a chunk to send, resend or hedge. Waking them on
 	// every tick of a bond that only waits out its ACK gap or its rate window
 	// cost a wakeup for each leg fifty times a second.
-	wake := len(b.pending) > 0 || len(b.unacked) > 0 || len(b.retx) > 0 || b.finSet
+	wake := len(b.pending) > 0 || len(b.unacked) > 0 || len(b.retx) > 0
 	for l := range b.legs {
-		if l.ackDue {
+		// (a FIN is work only for a leg that has not sent it yet: a bond
+		// half closed stays so for as long as the answer comes)
+		if l.ackDue || b.finSet && !l.finSent {
 			wake = true
 		}
 	}
