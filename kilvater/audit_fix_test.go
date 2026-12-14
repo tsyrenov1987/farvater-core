@@ -73,3 +73,46 @@ func TestDialFailWhy(t *testing.T) {
 		}
 	}
 }
+
+// A frame can still come for a bond after it closed (its peer sent it before
+// our CLOSE): the kick it gives must not put the closed bond back on the
+// clock, where nothing would ever take it off (review, 14.12.2026).
+func TestClosedBondLeavesTheClock(t *testing.T) {
+	onClock := func(b *Bond) bool {
+		theBondClock.mu.Lock()
+		defer theBondClock.mu.Unlock()
+		_, a := theBondClock.awake[b]
+		_, p := theBondClock.parked[b]
+		return a || p
+	}
+	b := NewBond()
+	for end := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		b.mu.Lock()
+		parked := b.parked
+		b.mu.Unlock()
+		if parked {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("an empty bond did not park")
+		}
+	}
+	b.Close()
+	// shut takes it off the clock on a goroutine of its own: the late frame
+	// comes after that.
+	for end := time.Now().Add(3 * time.Second); onClock(b); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("closing did not take the bond off the clock")
+		}
+	}
+	b.mu.Lock()
+	b.parked = true // as it was when it closed asleep
+	b.kickLocked()
+	b.mu.Unlock()
+	// And the kick that was already on its way when the bond closed.
+	theBondClock.add(b)
+	time.Sleep(300 * time.Millisecond)
+	if onClock(b) {
+		t.Fatal("a closed bond is still on the clock")
+	}
+}

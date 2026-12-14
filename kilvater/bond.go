@@ -206,7 +206,6 @@ type Bond struct {
 	err          error
 	quit         chan struct{}
 	now          func() time.Time
-	wake         chan struct{} // kicks the parked ticker
 	parked       bool          // the ticker found nothing to do and waits for a kick
 	lastRate     time.Time     // when the legs' rates were last taken
 	tickD, idleD time.Duration // the clock periods, taken when the bond was made
@@ -374,7 +373,7 @@ func ErrClass(err error) string {
 
 // NewBond makes one end of a bond.
 func NewBond() *Bond {
-	b := &Bond{legs: map[*bondLeg]struct{}{}, ooo: map[uint64][]byte{}, quit: make(chan struct{}), wake: make(chan struct{}, 1), now: time.Now}
+	b := &Bond{legs: map[*bondLeg]struct{}{}, ooo: map[uint64][]byte{}, quit: make(chan struct{}), now: time.Now}
 	b.cond = sync.NewCond(&b.mu)
 	b.progress = b.now()
 	b.lastRate = b.now()
@@ -1138,7 +1137,7 @@ func (b *Bond) restLocked(l *bondLeg, now time.Time) {
 // bondClock is the one ticker of every bond in the process. A ticker of its
 // own in each bond woke a thread fifty times a second for each bond that had
 // anything in flight; on a node with sixty such bonds the ticks and the
-// scheduling around them were over half of the daemon's CPU (advin, 14.12:
+// scheduling around them were over half of the daemon's CPU (advin, 13.12:
 // 23 % in Bond.ticker itself, 58 % under runtime.schedule, 3 % writing data).
 // One goroutine now walks the bonds that are awake: the wakeups no longer grow
 // with the number of bonds.
@@ -1157,6 +1156,16 @@ var theBondClock = &bondClock{awake: map[*Bond]struct{}{}, parked: map[*Bond]str
 
 func (c *bondClock) add(b *Bond) {
 	c.mu.Lock()
+	// A kick can come for a bond already closed (a frame its peer sent before
+	// our CLOSE), or run after the remove of one closing right now: such a
+	// bond would stay on the clock for good.
+	b.mu.Lock()
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		c.mu.Unlock()
+		return
+	}
 	c.tickD, c.idleD = b.tickD, b.idleD
 	delete(c.parked, b)
 	c.awake[b] = struct{}{}
@@ -1207,19 +1216,27 @@ func (c *bondClock) run() {
 		}
 		c.mu.Unlock()
 		for _, b := range list {
-			if b.tick() {
-				c.mu.Lock()
-				// A kick between the tick and here has put it back awake.
-				b.mu.Lock()
-				if b.parked {
-					if _, ok := c.awake[b]; ok {
-						delete(c.awake, b)
-						c.parked[b] = struct{}{}
-					}
+			idle := b.tick()
+			c.mu.Lock()
+			b.mu.Lock()
+			switch _, parked := c.parked[b]; {
+			case b.closed:
+				delete(c.awake, b)
+				delete(c.parked, b)
+			case idle && b.parked:
+				// (not parked any more: a kick between the tick and here
+				// has put it back awake)
+				if _, ok := c.awake[b]; ok {
+					delete(c.awake, b)
+					c.parked[b] = struct{}{}
 				}
-				b.mu.Unlock()
-				c.mu.Unlock()
+			case !idle && parked:
+				// the slow look found it work and no kick came for it
+				delete(c.parked, b)
+				c.awake[b] = struct{}{}
 			}
+			b.mu.Unlock()
+			c.mu.Unlock()
 		}
 		c.mu.Lock()
 		d, fast := c.idleD, c.tickD
@@ -1231,16 +1248,21 @@ func (c *bondClock) run() {
 		select {
 		case <-t.C:
 		case <-c.kick:
-			if !t.Stop() {
-				select {
-				case <-t.C:
-				default:
-				}
-			}
 			if d > fast {
+				if !t.Stop() {
+					select {
+					case <-t.C:
+					default:
+					}
+				}
 				// woken out of the slow wait: the bond that kicked has its
 				// first tick one bondTick on, as its own ticker gave it
 				time.Sleep(fast)
+			} else {
+				// Already on the fast tick: the bond that woke is walked on
+				// the next one. A round of its own for every kick would cost
+				// a walk over all the bonds awake each time one of them wakes.
+				<-t.C
 			}
 		}
 	}
@@ -1391,7 +1413,7 @@ func (b *Bond) awakeLocked() int {
 
 // kickLocked wakes the ticker if it is parked.
 func (b *Bond) kickLocked() {
-	if b.parked {
+	if b.parked && !b.closed {
 		b.parked = false
 		b.lastRate = b.now()
 		go theBondClock.add(b)

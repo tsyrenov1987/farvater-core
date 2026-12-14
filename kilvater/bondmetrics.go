@@ -105,9 +105,7 @@ func (m *Metrics) bondLegEnd(st LegStats) {
 	r.durMs += st.Dur.Milliseconds()
 	if st.RTT > 0 {
 		r.rttMs += st.RTT.Milliseconds()
-		if st.MinRTT > 0 {
-			r.minRttMs += st.MinRTT.Milliseconds()
-		}
+		r.minRttMs += st.MinRTT.Milliseconds()
 		r.rtN++
 	}
 	for k, v := range st.Ends {
