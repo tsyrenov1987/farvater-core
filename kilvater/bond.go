@@ -199,14 +199,15 @@ type Bond struct {
 	acksSent   int       // ACK frames written, all legs
 	ackForce   bool
 
-	closed    bool
-	closeCode byte
-	err       error
-	quit      chan struct{}
-	now       func() time.Time
-	wake      chan struct{} // kicks the parked ticker
-	parked    bool          // the ticker found nothing to do and waits for a kick
-	lastRate  time.Time     // when the legs' rates were last taken
+	closed       bool
+	closeCode    byte
+	err          error
+	quit         chan struct{}
+	now          func() time.Time
+	wake         chan struct{} // kicks the parked ticker
+	parked       bool          // the ticker found nothing to do and waits for a kick
+	lastRate     time.Time     // when the legs' rates were last taken
+	tickD, idleD time.Duration // the clock periods, taken when the bond was made
 
 	// counts, for Stats
 	gone      map[string]*LegStats // the legs that ended, by name
@@ -375,6 +376,7 @@ func NewBond() *Bond {
 	b.cond = sync.NewCond(&b.mu)
 	b.progress = b.now()
 	b.lastRate = b.now()
+	b.tickD, b.idleD = bondTick, bondIdleTick
 	theBondClock.add(b)
 	return b
 }
@@ -1144,12 +1146,16 @@ type bondClock struct {
 	parked map[*Bond]struct{}
 	kick   chan struct{}
 	on     bool
+	// The periods are taken from the package variables by whoever makes a
+	// bond, not read by the clock itself: tests change those variables.
+	tickD, idleD time.Duration
 }
 
 var theBondClock = &bondClock{awake: map[*Bond]struct{}{}, parked: map[*Bond]struct{}{}, kick: make(chan struct{}, 1)}
 
 func (c *bondClock) add(b *Bond) {
 	c.mu.Lock()
+	c.tickD, c.idleD = b.tickD, b.idleD
 	delete(c.parked, b)
 	c.awake[b] = struct{}{}
 	if !c.on {
@@ -1171,7 +1177,9 @@ func (c *bondClock) remove(b *Bond) {
 }
 
 func (c *bondClock) run() {
-	t := time.NewTimer(bondTick)
+	c.mu.Lock()
+	t := time.NewTimer(c.tickD)
+	c.mu.Unlock()
 	defer t.Stop()
 	var list []*Bond
 	lastSlow := time.Now()
@@ -1188,7 +1196,7 @@ func (c *bondClock) run() {
 		}
 		// The slow tick is a net under a missed kick: the parked bonds are
 		// looked at once in bondIdleTick.
-		slow := time.Since(lastSlow) >= bondIdleTick
+		slow := time.Since(lastSlow) >= c.idleD
 		if slow {
 			lastSlow = time.Now()
 			for b := range c.parked {
@@ -1212,9 +1220,9 @@ func (c *bondClock) run() {
 			}
 		}
 		c.mu.Lock()
-		d := bondIdleTick
+		d, fast := c.idleD, c.tickD
 		if len(c.awake) > 0 {
-			d = bondTick
+			d = fast
 		}
 		c.mu.Unlock()
 		t.Reset(d)
@@ -1227,10 +1235,10 @@ func (c *bondClock) run() {
 				default:
 				}
 			}
-			if d > bondTick {
+			if d > fast {
 				// woken out of the slow wait: the bond that kicked has its
 				// first tick one bondTick on, as its own ticker gave it
-				time.Sleep(bondTick)
+				time.Sleep(fast)
 			}
 		}
 	}
