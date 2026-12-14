@@ -649,6 +649,7 @@ func ProveDelivery(probeURL string, timeoutMs int) string {
 	if !asked && !p.OK && p.Bytes == 0 && probeURL != FallbackProbeURL {
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) >= fallbackProbeMin {
 			if q := proveOnce(ctx, s, addr, su, sp, FallbackProbeURL); q.OK {
+				q.Tried = switchboard.JoinProbeTries(p.Tried, q.Tried)
 				return toJSON(q)
 			}
 		}
@@ -687,9 +688,14 @@ func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, pr
 		p := proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
 		// What the paths it waited on did: their receipts are written as the
 		// flows close, a moment after the request gives up.
-		for deadline := time.Now().Add(300 * time.Millisecond); len(p.Tried) == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-			p.Tried = switchboard.ProbeTries(s.Receipts(), u.Hostname(), start.UnixMilli())
+		// (not into the time the second probe needs)
+		wait := 300 * time.Millisecond
+		if dl, ok := ctx.Deadline(); ok {
+			if left := time.Until(dl) - fallbackProbeMin; left > 0 && left < wait {
+				wait = left
+			}
 		}
+		p.Tried = switchboard.FailedProbeTries(s.Receipts, u.Hostname(), start.UnixMilli(), time.Since(start), wait)
 		return p
 	}
 	probeSize.Store(resp.ContentLength)
