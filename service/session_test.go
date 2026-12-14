@@ -235,7 +235,7 @@ func TestRoutesOnlyAfterProof(t *testing.T) {
 func TestProvingShowsAttemptAndError(t *testing.T) {
 	w := newWorld(t)
 	w.block = make(chan struct{})
-	w.proofs = []Proof{{Error: "reset"}}
+	w.proofs = []Proof{{Error: "reset", Tried: []string{"a reset 12"}}}
 	s := session(t, w, true)
 	s.Connect()
 	<-w.proving
@@ -244,7 +244,10 @@ func TestProvingShowsAttemptAndError(t *testing.T) {
 	}
 	w.block <- struct{}{}
 	<-w.proving
-	waitFor(t, "attempt 2", func() bool { st := s.CurrentState(); return st.Attempt == 2 && st.Error == "reset" })
+	waitFor(t, "attempt 2", func() bool {
+		st := s.CurrentState()
+		return st.Attempt == 2 && st.Error == "reset" && len(st.Tried) == 1 && st.Tried[0] == "a reset 12"
+	})
 	if w.ups.Load() != 0 {
 		t.Fatal("routed before a delivery was proved")
 	}

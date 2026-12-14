@@ -76,14 +76,16 @@ type Proof struct {
 
 // State is what the window shows.
 type State struct {
-	State     string `json:"state"` // off, loading, proving, on, failed
-	Attempt   int    `json:"attempt,omitempty"`
-	Error     string `json:"error,omitempty"`
-	Proof     *Proof `json:"proof,omitempty"`
-	SinceMs   int64  `json:"since_ms,omitempty"`
-	FromSaved bool   `json:"from_saved,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-	Detail    string `json:"detail,omitempty"`
+	State   string `json:"state"` // off, loading, proving, on, failed
+	Attempt int    `json:"attempt,omitempty"`
+	Error   string `json:"error,omitempty"`
+	// Tried: while proving, what the flows of the attempt before did (Proof.Tried).
+	Tried     []string `json:"tried,omitempty"`
+	Proof     *Proof   `json:"proof,omitempty"`
+	SinceMs   int64    `json:"since_ms,omitempty"`
+	FromSaved bool     `json:"from_saved,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	Detail    string   `json:"detail,omitempty"`
 }
 
 // Prefs is what the service remembers, in the folder only the machine and
@@ -533,8 +535,9 @@ func (s *Session) run(ctx context.Context) {
 		prove = s.prove
 	}
 	var proof Proof
+	var tried []string
 	for attempt, last := 1, ""; ; attempt++ {
-		s.publish(ctx, State{State: "proving", Attempt: attempt, Error: last})
+		s.publish(ctx, State{State: "proving", Attempt: attempt, Error: last, Tried: tried})
 		proof = prove(ctx, sb, l.user, l.pass, probe)
 		if ctx.Err() != nil {
 			return
@@ -542,7 +545,7 @@ func (s *Session) run(ctx context.Context) {
 		if proof.OK {
 			break
 		}
-		last = proof.Error
+		last, tried = proof.Error, proof.Tried
 		s.logf("proof %d: %s", attempt, last)
 		if !s.hooks.Sleep(ctx, retryDelays[min(attempt, len(retryDelays))-1]) {
 			return
