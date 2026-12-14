@@ -496,6 +496,20 @@ func (b *Bond) Drain(timeout time.Duration) bool {
 	return true
 }
 
+// WaitRead waits until the far end's reader has taken everything up to this
+// end's FIN; false if the bond ended first.
+func (b *Bond) WaitRead() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for !(b.finSet && b.peerRead >= b.finOff) {
+		if b.closed {
+			return false
+		}
+		b.cond.Wait()
+	}
+	return true
+}
+
 // Close ends the bond: the far end is told (CLOSE 0) and the legs close.
 func (b *Bond) Close() error { b.shut(0, nil); return nil }
 

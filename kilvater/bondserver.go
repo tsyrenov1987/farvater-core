@@ -171,10 +171,12 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	downEnded := make(chan struct{})  // the target's side has ended
 	upMoved := make(chan struct{}, 1) // the client has sent payload
 	upDone := make(chan struct{})     // the client's side has ended
-	// Once the target has ended its side, the client has a while to end its
-	// own, counted from its last payload; one that never does would hold the
-	// bond, its legs and their places in the key's stream limit for as long
-	// as its connections live (the same wait a plain stream has, closeEndWait).
+	// Once the target has ended its side and the client's reader has taken
+	// all of it, the client has a while to end its own, counted from its last
+	// payload; one that never does would hold the bond, its legs and their
+	// places in the key's stream limit for as long as its connections live
+	// (the same wait a plain stream has, closeEndWait). A client still
+	// reading is not on this clock, however slow: its tail is not cut.
 	go func() {
 		select {
 		case <-downEnded:
@@ -183,12 +185,17 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 		case <-b.quit:
 			return
 		}
+		if !b.WaitRead() {
+			return
+		}
 		t := time.NewTimer(time.Duration(closeEndWait.Load()))
 		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
-				bondEndCuts.Add(1)
+				if !b.Done() {
+					bondEndCuts.Add(1)
+				}
 				b.Abort(1, errBondClosed)
 				return
 			case <-upMoved:
