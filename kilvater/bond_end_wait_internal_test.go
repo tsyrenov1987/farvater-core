@@ -82,9 +82,12 @@ func TestBondSlowReaderKeepsItsTail(t *testing.T) {
 	upR, upW := io.Pipe()
 	downR, downW := io.Pipe()
 	cuts := bondEndCuts.Load()
-	go func() { s.join("slow", "t", body, upR, downW, nil); downW.Close() }()
+	done := make(chan struct{})
+	go func() { s.join("slow", "t", body, upR, downW, nil); downW.Close(); close(done) }()
+	defer func() { <-done }() // before bondIdle is put back: join reads it on its way out
 
 	c := NewBond()
+	defer upW.Close()
 	defer c.Close()
 	go c.RunLeg(legPipe{downR, upW}, false)
 	got, p := 0, make([]byte, 64<<10)

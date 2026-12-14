@@ -242,6 +242,10 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 					return
 				}
 				ks.addUp(n)
+				select { // the wait runs from when the target took it
+				case upMoved <- struct{}{}:
+				default:
+				}
 			}
 			if err == io.EOF {
 				closeWrite(remote)
