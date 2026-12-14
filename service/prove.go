@@ -41,6 +41,9 @@ func (s *Session) prove(ctx context.Context, sb *switchboard.Switchboard, user, 
 	// failed, so the second one is asked before the tunnel is called broken.
 	if !p.OK && p.Bytes == 0 && probeURL != fallbackProbe && ctx.Err() == nil {
 		if q := s.proveOver(ctx, sb, user, pass, fallbackProbe); q.OK {
+			// (what the first probe's flows did stays in the answer: that is
+			// where the seconds went)
+			q.Tried = switchboard.JoinProbeTries(p.Tried, q.Tried)
 			return q
 		}
 	}
@@ -116,7 +119,11 @@ func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, tim
 	req.Header.Set("User-Agent", "farvater-probe/"+Version)
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
-		return Proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
+		p := Proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
+		// What the paths it waited on did: their receipts are written as the
+		// flows close, a moment after the request gives up.
+		p.Tried = switchboard.FailedProbeTries(sb.Receipts, u.Hostname(), start.UnixMilli(), time.Since(start), 300*time.Millisecond)
+		return p
 	}
 	size.Store(resp.ContentLength)
 	n, rerr := io.Copy(counter{read}, resp.Body)
@@ -144,6 +151,7 @@ func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, tim
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	p.Tried = switchboard.ProbeTries(sb.Receipts(), host, since)
 	if p.Path != "" {
 		for _, ps := range sb.Status().Paths {
 			if ps.ID == p.Path {

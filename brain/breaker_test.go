@@ -1,6 +1,9 @@
 package brain
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func deliv(path string, at int64) Receipt {
 	return Receipt{Path: path, Ctx: "t", AtMs: at, WireReadyMs: 20, FirstByteMs: 30, Down: 64 * KB, DownAtFail: -1, End: EndRemoteFin, Dst: "h"}
@@ -115,6 +118,12 @@ func TestLeaderTripDethronesImmediately(t *testing.T) {
 	}
 	if b.J.Count("lead_trip") < 1 {
 		t.Fatal("a lead_trip should be journalled")
+	}
+	// The last delivery on A was at 7000, the reset at 8000.
+	for _, e := range b.J.Entries() {
+		if e.Act == "lead_trip" && !strings.HasSuffix(e.Why, ", clean answer 1 s ago") {
+			t.Fatalf("the trip should say how long the path had been quiet: %q", e.Why)
+		}
 	}
 }
 

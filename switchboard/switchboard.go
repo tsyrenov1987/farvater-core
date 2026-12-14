@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1382,6 +1383,61 @@ func (s *Switchboard) Journal() []brain.Entry {
 	defer s.mu.Unlock()
 	return s.b.J.Entries()
 }
+
+// ProbeTries says what the flows to host that ended since sinceMs did, oldest
+// first, the last probeTriesKeep of them: "path end wire_ms" each (wire_ms -1:
+// the wire never connected). A delivery probe that took seconds names here
+// the paths it waited on and for how long (audit P-03, 14.12.2026). They are
+// told by the host and the time alone: on a phone a flow of the person's own
+// to the same host in those seconds is among them.
+func ProbeTries(rs []ReceiptView, host string, sinceMs int64) []string {
+	var out []string
+	for _, r := range rs {
+		if r.Dst == host && r.At >= sinceMs {
+			out = append(out, r.Path+" "+r.End+" "+strconv.FormatInt(r.WireMs, 10))
+		}
+	}
+	if len(out) > probeTriesKeep {
+		out = out[len(out)-probeTriesKeep:]
+	}
+	return out
+}
+
+const probeTriesKeep = 6
+
+// JoinProbeTries puts the tries of a probe that failed before those of the
+// one asked after it, the last probeTriesKeep of them.
+func JoinProbeTries(first, second []string) []string {
+	out := append(append([]string(nil), first...), second...)
+	if len(out) > probeTriesKeep {
+		out = out[len(out)-probeTriesKeep:]
+	}
+	return out
+}
+
+// FailedProbeTries is ProbeTries for a probe that has just given up. The
+// receipt of the flow it hung on is written as that flow closes, a moment
+// later, after those of the paths that refused the dial: the list is taken
+// once it has stopped growing, within wait. took is how long the probe ran: one
+// that failed at once opened no flow, and is not waited for.
+func FailedProbeTries(receipts func() []ReceiptView, host string, sinceMs int64, took, wait time.Duration) []string {
+	out := ProbeTries(receipts(), host, sinceMs)
+	if took < probeTriesStep {
+		return out
+	}
+	for end := time.Now().Add(wait); time.Now().Before(end); {
+		time.Sleep(probeTriesStep)
+		next := ProbeTries(receipts(), host, sinceMs)
+		settled := len(next) > 0 && len(next) == len(out)
+		out = next
+		if settled {
+			break
+		}
+	}
+	return out
+}
+
+const probeTriesStep = 50 * time.Millisecond
 
 // Receipts returns the receipt history (oldest first).
 func (s *Switchboard) Receipts() []ReceiptView {

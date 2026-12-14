@@ -618,6 +618,8 @@ type proof struct {
 	Path        string `json:"path,omitempty"`
 	Rail        string `json:"rail,omitempty"`
 	Error       string `json:"error,omitempty"`
+	// Tried: what each flow of the probe did, see switchboard.ProbeTries.
+	Tried []string `json:"tried,omitempty"`
 }
 
 // ProveDelivery fetches probeURL (https; empty means the catalogue's probe, or
@@ -647,6 +649,7 @@ func ProveDelivery(probeURL string, timeoutMs int) string {
 	if !asked && !p.OK && p.Bytes == 0 && probeURL != FallbackProbeURL {
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) >= fallbackProbeMin {
 			if q := proveOnce(ctx, s, addr, su, sp, FallbackProbeURL); q.OK {
+				q.Tried = switchboard.JoinProbeTries(p.Tried, q.Tried)
 				return toJSON(q)
 			}
 		}
@@ -682,7 +685,18 @@ func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, pr
 	req.Header.Set("User-Agent", "farvater-probe/"+switchboard.Version)
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
-		return proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
+		p := proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
+		// What the paths it waited on did: their receipts are written as the
+		// flows close, a moment after the request gives up.
+		// (not into the time the second probe needs)
+		wait := 300 * time.Millisecond
+		if dl, ok := ctx.Deadline(); ok {
+			if left := time.Until(dl) - fallbackProbeMin; left > 0 && left < wait {
+				wait = left
+			}
+		}
+		p.Tried = switchboard.FailedProbeTries(s.Receipts, u.Hostname(), start.UnixMilli(), time.Since(start), wait)
+		return p
 	}
 	probeSize.Store(resp.ContentLength)
 	n, rerr := io.Copy(countingDiscard{}, resp.Body)
@@ -712,6 +726,7 @@ func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, pr
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	p.Tried = switchboard.ProbeTries(s.Receipts(), host, since)
 	if p.Path != "" {
 		for _, ps := range s.Status().Paths {
 			if ps.ID == p.Path {

@@ -514,6 +514,9 @@ func TestProtocol(t *testing.T) {
 	if st := call(t, s, `{"op":"status"}`); st["text"] != "{}" {
 		t.Fatalf("%v", st)
 	}
+	if j := call(t, s, `{"op":"journal"}`); j["text"] != "[]" {
+		t.Fatalf("%v", j)
+	}
 	if c := call(t, s, `{"op":"check","input":"https://example.com/"}`); c["ok"] != false || c["error"] != "not running" {
 		t.Fatalf("%v", c)
 	}
