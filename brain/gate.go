@@ -283,6 +283,14 @@ func (b *Brain) zoneEvident(now int64) (evident bool, proof int64) {
 			b.zoneSeen = now
 			return true, 0
 		}
+		// Yota, 14.12.2026 (audit white-transition): the open paths answered
+		// once in a while, so the quiet never lasted, and the lead went round
+		// 45 of them for five minutes on "answers now". Many silent against
+		// few that answer is a zone as well, whenever the last answer came.
+		if n >= OpenVerdictMany && n >= OpenVerdictRatio*b.openClean(now, proof) {
+			b.zoneSeen = now
+			return true, 0
+		}
 		// The network says open and its open paths answered at two addresses
 		// since the zone was seen: they agree, and the hold of a zone that
 		// came back over a proof (relapseHolds) does not outweigh both.
@@ -341,6 +349,40 @@ const OpenVerdictSilent = 3
 // OpenVerdictQuietMs is how long no path meant for the open internet must
 // have answered for that.
 const OpenVerdictQuietMs = 30_000
+
+// OpenVerdictMany silent paths meant for the open internet, and
+// OpenVerdictRatio times more of them than of those that answered since,
+// make a zone under the open verdict without the quiet (zoneEvident).
+const (
+	OpenVerdictMany  = 6
+	OpenVerdictRatio = 3
+)
+
+// openClean counts the paths meant for the open internet whose last word in
+// openSilent's window is a clean answer.
+func (b *Brain) openClean(now, proof int64) (n int) {
+	since := now - GateWindowMs
+	if proof > 0 {
+		since = max(since, proof+1)
+	}
+	for _, p := range b.paths {
+		if !openPath(p) {
+			continue
+		}
+		s := b.st[p.ID]
+		if s == nil || s.cleanAt < since {
+			continue
+		}
+		t := b.Diag.lastWireFail[p.ID]
+		if m := b.mute[p.ID]; m > t {
+			t = m
+		}
+		if s.cleanAt > t {
+			n++
+		}
+	}
+	return n
+}
 
 // zoneStands reports whether a zone read from the open paths' failures still
 // stands though the failures have grown old. They grow old only because the
@@ -672,6 +714,11 @@ func (b *Brain) stepBack(now int64) {
 		return
 	}
 	if b.stepHeld(now) {
+		return
+	}
+	// Nor while the open paths' own failures read as a zone under that
+	// verdict (zoneEvident): the proof spoke of other sites.
+	if evident, _ := b.zoneEvident(now); evident {
 		return
 	}
 	front := b.front(b.available(now), now)
