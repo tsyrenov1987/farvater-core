@@ -107,6 +107,12 @@ type Prefs struct {
 	// Apps is the person's list of programs that go around the tunnel
 	// (Windows), as typed: desktop.AppNames reads it.
 	Apps string `json:"apps,omitempty"`
+	// Only, OnlySites and OnlyApps are «only the chosen over the VPN»
+	// (desktop.SetOnly): while on, only those sites (switchboard.DirectNames)
+	// and programs (desktop.AppNames, Windows) use the tunnel, as typed.
+	Only      bool   `json:"only,omitempty"`
+	OnlySites string `json:"onlySites,omitempty"`
+	OnlyApps  string `json:"onlyApps,omitempty"`
 }
 
 // System is the machine routed into the tunnel (*desktop.System).
@@ -206,6 +212,7 @@ func New(dir string, hooks Hooks, logf func(string, ...any)) *Session {
 			logf("prefs: %v", err)
 		}
 		desktop.SetApps(desktop.AppNames(s.prefs.Apps))
+		desktop.SetOnly(s.prefs.Only, switchboard.DirectNames(s.prefs.OnlySites), desktop.AppNames(s.prefs.OnlyApps))
 	}
 	return s
 }
@@ -766,6 +773,18 @@ func (s *Session) setApps(text string) []string {
 	s.mu.Unlock()
 	desktop.SetApps(names)
 	return names
+}
+
+// setOnly keeps «only the chosen over the VPN» and its two lists. The engine
+// reads it for every new connection, so nothing is reconnected.
+func (s *Session) setOnly(on bool, sites, programs string) map[string]any {
+	names, apps := switchboard.DirectNames(sites), desktop.AppNames(programs)
+	s.mu.Lock()
+	s.prefs.Only, s.prefs.OnlySites, s.prefs.OnlyApps = on, sites, programs
+	s.writePrefs()
+	desktop.SetOnly(on, names, apps) // under the lock: two calls cannot leave the engine and the file apart
+	s.mu.Unlock()
+	return map[string]any{"ok": true, "on": on, "sites": names, "apps": apps}
 }
 
 // withoutProbes leaves out the direct names that cover a delivery probe's

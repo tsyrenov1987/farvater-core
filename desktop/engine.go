@@ -167,7 +167,7 @@ func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
-	if exe, yes := e.around(protoTCP, id); yes {
+	if exe, yes := e.around(protoTCP, id, host); yes {
 		go e.bypassTCP(r, exe, host, id.LocalPort)
 		return
 	}
@@ -206,7 +206,7 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 			return true
 		}
 		// A listed program's datagrams go straight out, QUIC too: no path carries them.
-		if exe, around = e.around(protoUDP, id); !around && id.LocalPort == 443 {
+		if exe, around = e.around(protoUDP, id, host); !around && id.LocalPort == 443 {
 			return true // QUIC: refused, apps fall back to TCP (the switchboard would refuse it too)
 		}
 	}
@@ -226,21 +226,36 @@ func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
 	return true
 }
 
-// around reports whether the flow id comes from a listed program (apps.go).
+// around reports whether the flow id, for host, goes straight to the
+// network: it comes from a listed program (apps.go), or «only the chosen»
+// is on and neither its program nor host is chosen (only.go).
 // DNS stays in the tunnel: a program that asks a server of its own on port 53
 // would meet the firewall rule that keeps names off the network
 // (blockOtherDNS), and its names are answered inside the tunnel anyway.
-func (e *Engine) around(proto int, id stack.TransportEndpointID) (string, bool) {
+func (e *Engine) around(proto int, id stack.TransportEndpointID, host string) (string, bool) {
 	if id.LocalPort == 53 {
 		return "", false
 	}
-	exe, yes := bypassed(proto, netip.AddrPortFrom(addrOf(id.RemoteAddress), id.RemotePort))
+	local := netip.AddrPortFrom(addrOf(id.RemoteAddress), id.RemotePort)
+	if exe, direct, on := outsideOnly(proto, local, host); on {
+		return exe, direct
+	}
+	exe, yes := bypassed(proto, local)
 	if yes {
 		if _, seen := appsSeen.LoadOrStore(exe, true); !seen {
 			e.logf("app %s: around the tunnel", exe)
 		}
 	}
 	return exe, yes
+}
+
+// aroundWho names in the log who went around: the program, or «only» for a
+// connection the «only the chosen» mode sent out.
+func aroundWho(exe string) string {
+	if exe == "" {
+		return "(only)"
+	}
+	return exe
 }
 
 // bypassTCP dials a listed program's destination over the physical interface
@@ -250,7 +265,7 @@ func (e *Engine) around(proto int, id stack.TransportEndpointID) (string, bool) 
 func (e *Engine) bypassTCP(r *tcp.ForwarderRequest, exe, host string, port uint16) {
 	s, err := dialAround(e.ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
-		e.logf("app %s: %s:%d: %v", exe, host, port, err)
+		e.logf("app %s: %s:%d: %v", aroundWho(exe), host, port, err)
 		r.Complete(true)
 		return
 	}
@@ -272,7 +287,7 @@ func (e *Engine) bypassUDP(c *gonet.UDPConn, exe, host string, port uint16) {
 	defer c.Close()
 	s, err := dialAround(e.ctx, "udp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
-		e.logf("app %s: udp %s:%d: %v", exe, host, port, err)
+		e.logf("app %s: udp %s:%d: %v", aroundWho(exe), host, port, err)
 		return
 	}
 	defer s.Close()

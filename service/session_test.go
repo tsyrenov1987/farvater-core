@@ -629,6 +629,39 @@ func TestAppsList(t *testing.T) {
 	}
 }
 
+// «Only the chosen over the VPN» is kept with its lists, survives the service
+// and reaches the engine; off keeps the lists for next time.
+func TestOnlyChosen(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir, newWorld(t).hooks(), t.Logf)
+	t.Cleanup(func() { s.Close(false); desktop.SetOnly(false, nil, nil) })
+	out := call(t, s, `{"op":"only","on":true,"sites":"https://chatgpt.com/\nopenai.com","apps":"C:\\Apps\\Telegram.exe"}`)
+	if out["ok"] != true || out["on"] != true || fmt.Sprint(out["sites"]) != "[chatgpt.com openai.com]" || fmt.Sprint(out["apps"]) != "[telegram.exe]" {
+		t.Fatalf("only = %v", out)
+	}
+	if p := call(t, s, `{"op":"prefs"}`); p["only"] != true || !strings.Contains(p["onlySites"].(string), "chatgpt.com") || !strings.Contains(p["onlyApps"].(string), "Telegram") {
+		t.Fatalf("prefs = %v", p)
+	}
+	desktop.SetOnly(false, nil, nil)
+	again := New(dir, newWorld(t).hooks(), t.Logf)
+	t.Cleanup(func() { again.Close(false) })
+	if p := again.prefs; !p.Only || !strings.Contains(p.OnlySites, "openai.com") {
+		t.Fatalf("did not outlive the service: %+v", p)
+	}
+	if !desktop.OnlyOn() {
+		t.Fatal("a restarted service did not turn the mode back on")
+	}
+	if out := call(t, s, `{"op":"only","on":false,"sites":"chatgpt.com"}`); out["ok"] != true || out["on"] != false {
+		t.Fatalf("off = %v", out)
+	}
+	if desktop.OnlyOn() {
+		t.Fatal("still on")
+	}
+	if p := call(t, s, `{"op":"prefs"}`); p["only"] != false || p["onlySites"] != "chatgpt.com" {
+		t.Fatalf("prefs after off = %v", p)
+	}
+}
+
 // A computer takes the lead to a quicker path sooner than a phone does
 // (desktop.Quick); a catalogue's "#lag=" line still has the last word.
 func TestComputerLag(t *testing.T) {

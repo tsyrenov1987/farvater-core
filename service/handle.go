@@ -12,6 +12,8 @@ type request struct {
 	Source string `json:"source"`
 	On     bool   `json:"on"`
 	Since  int64  `json:"since"`
+	Sites  string `json:"sites"`
+	Apps   string `json:"apps"`
 }
 
 func toJSON(v any) []byte {
@@ -57,6 +59,8 @@ func (s *Session) Handle(line []byte) []byte {
 		return toJSON(map[string]any{"ok": true, "names": s.setDirect(r.Input)})
 	case "apps":
 		return toJSON(map[string]any{"ok": true, "names": s.setApps(r.Input)})
+	case "only":
+		return toJSON(s.setOnly(r.On, r.Sites, r.Apps))
 	default:
 		return toJSON(map[string]any{"ok": false, "error": "unknown op"})
 	}
@@ -134,7 +138,7 @@ func (s *Session) prefsReply() map[string]any {
 	if p.Provider != nil {
 		provider = string(toJSON(p.Provider))
 	}
-	return map[string]any{"source": p.Source, "title": p.Title, "paths": p.Paths, "updatedMs": p.UpdatedMs, "provider": provider, "autostart": p.Autostart, "direct": p.Direct, "apps": p.Apps}
+	return map[string]any{"source": p.Source, "title": p.Title, "paths": p.Paths, "updatedMs": p.UpdatedMs, "provider": provider, "autostart": p.Autostart, "direct": p.Direct, "apps": p.Apps, "only": p.Only, "onlySites": p.OnlySites, "onlyApps": p.OnlyApps}
 }
 
 func (s *Session) setAutostart(on bool) {
