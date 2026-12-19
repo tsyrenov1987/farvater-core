@@ -111,18 +111,31 @@ type settingsShaper struct {
 	buf  []byte
 	hdr  headerShaper
 	h1   *h1Shaper // set once the first write shows HTTP/1.1 (h1shape.go)
-	h1q  []bool    // requests announced before that
+	h1q  []h1Asked // requests announced before that
 }
 
 // h1Request notes an HTTP/1.1 request the handler is about to answer.
-func (s *settingsShaper) h1Request(head bool) {
+func (s *settingsShaper) h1Request(a h1Asked) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.h1 != nil {
-		s.h1.request(head)
+		s.h1.request(a)
 	} else if !s.done {
-		s.h1q = append(s.h1q, head)
+		s.h1q = append(s.h1q, a)
 	}
+}
+
+// h1Seen reports whether the connection has had an HTTP/1.1 request.
+func (s *settingsShaper) h1Seen() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.h1 != nil || len(s.h1q) > 0
 }
 
 func (s *settingsShaper) Write(p []byte) (int, error) {

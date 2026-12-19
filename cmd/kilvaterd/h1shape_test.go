@@ -152,6 +152,8 @@ func TestH2CHTTP1RefusalsLikeNginx(t *testing.T) {
 		{"not a request", "garbage\r\n\r\n", "400 Bad Request"},
 		{"a broken header", "GET / HTTP/1.1\r\nHost: site.test\r\nno colon here\r\n\r\n", "400 Bad Request"},
 		{"a version of no one's", "GET / HTTP/9.9\r\nHost: site.test\r\n\r\n", "505 HTTP Version Not Supported"},
+		{"OPTIONS *", "OPTIONS * HTTP/1.1\r\nHost: site.test\r\n\r\n", "400 Bad Request"},
+		{"an HTTP/2 preface after a good request", "GET /a.css HTTP/1.1\r\nHost: site.test\r\n\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", "400 Bad Request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, br := h1Dial(t, addr)
@@ -185,6 +187,28 @@ func TestH2CHTTP1RefusalsLikeNginx(t *testing.T) {
 	}
 }
 
+// KV-R2: to HTTP/1.0 nginx answers in HTTP/1.1 and says the connection is
+// closed, unless the request asked to keep it.
+func TestH2CHTTP10LikeNginx(t *testing.T) {
+	addr := h1Site(t)
+	for req, conn := range map[string]string{
+		"GET /a.css HTTP/1.0\r\n\r\n":                           "close",
+		"GET /a.css HTTP/1.0\r\nConnection: keep-alive\r\n\r\n": "keep-alive",
+	} {
+		c, br := h1Dial(t, addr)
+		io.WriteString(c, req)
+		a := h1Read(t, br, false)
+		if a.status != "HTTP/1.1 200 OK" || a.value["Connection"] != conn || a.body != "body{margin:0}\n" {
+			t.Errorf("%q: %q, Connection %q, body %q; want HTTP/1.1 200 OK and %q", req, a.status, a.value["Connection"], a.body, conn)
+		}
+		if conn == "close" {
+			if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+				t.Errorf("%q: after the answer %q, %v; want the connection closed", req, rest, err)
+			}
+		}
+	}
+}
+
 // KV-R2: the shaper follows bodies of each kind to the next head, however
 // the server's writes are cut.
 func TestH1ShaperFollowsBodies(t *testing.T) {
@@ -200,9 +224,9 @@ func TestH1ShaperFollowsBodies(t *testing.T) {
 		"HTTP/1.1 304 Not Modified\r\nServer: nginx\r\nDate: D\r\nConnection: keep-alive\r\nETag: \"e\"\r\n\r\n" +
 		"HTTP/1.1 200 OK\r\nServer: nginx\r\nDate: D\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\n" +
 		"HTTP/1.1 405 Not Allowed\r\nServer: nginx\r\nDate: D\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"
-	asked := []bool{false, false, false, true, false}
+	asked := []h1Asked{{}, {}, {}, {head: true}, {}}
 	for _, cut := range []int{1, 2, 3, 7, 64, len(stream)} {
-		h := &h1Shaper{asked: append([]bool(nil), asked...)}
+		h := &h1Shaper{asked: append([]h1Asked(nil), asked...)}
 		var got []byte
 		for p := []byte(stream); len(p) > 0; {
 			n := min(cut, len(p))

@@ -35,11 +35,17 @@ import (
 // The bodies pass as they are; the shaper only follows their length to know
 // where the next head begins.
 type h1Shaper struct {
-	head  []byte // the head being gathered
-	asked []bool // requests given to the handler and not answered yet: was it HEAD
-	state int    // h1Head …
-	left  int64  // h1Body: bytes of the body to come; h1Chunk: of the chunk and its CRLF
-	line  []byte // h1ChunkSize, h1Trailer: the line being gathered
+	head  []byte    // the head being gathered
+	asked []h1Asked // requests given to the handler and not answered yet
+	state int       // h1Head …
+	left  int64     // h1Body: bytes of the body to come; h1Chunk: of the chunk and its CRLF
+	line  []byte    // h1ChunkSize, h1Trailer: the line being gathered
+}
+
+// h1Asked is what of a request shapes its answer.
+type h1Asked struct {
+	head  bool // HEAD: the answer has no body
+	close bool // nginx closes after it and says so: HTTP/1.0 with no keep-alive
 }
 
 const (
@@ -60,7 +66,7 @@ const h1HeadMax = 64 << 10
 // requests of an HTTP/1.1 connection one at a time, in order, so the heads
 // written match these one to one; a head with no request behind it is an
 // error net/http answered on its own.
-func (h *h1Shaper) request(head bool) { h.asked = append(h.asked, head) }
+func (h *h1Shaper) request(a h1Asked) { h.asked = append(h.asked, a) }
 
 // frames takes the next bytes the server writes and returns what goes on the
 // wire for them.
@@ -171,7 +177,7 @@ func (h *h1Shaper) rewrite(out, head []byte) []byte {
 		h.state = h1Drop
 		return appendNginxRefusal(out, code, time.Now())
 	}
-	isHead := h.asked[0]
+	asked := h.asked[0]
 	h.asked = h.asked[1:]
 
 	type field struct{ name, value string }
@@ -194,7 +200,13 @@ func (h *h1Shaper) rewrite(out, head []byte) []byte {
 		fields = append(fields, field{name, value})
 	}
 	if !hasConn {
-		fields = append(fields, field{"Connection", "keep-alive"}) // nginx says so on each answer
+		// nginx says which on each answer; Go says nothing of a connection
+		// it keeps, nor of one it closes after an HTTP/1.0 request.
+		conn := "keep-alive"
+		if asked.close {
+			conn = "close"
+		}
+		fields = append(fields, field{"Connection", conn})
 	}
 	reason := http.StatusText(code)
 	if r, ok := nginxReason[code]; ok {
@@ -225,7 +237,7 @@ func (h *h1Shaper) rewrite(out, head []byte) []byte {
 	out = append(out, "\r\n"...)
 
 	switch {
-	case isHead || code == http.StatusNoContent || code == http.StatusNotModified:
+	case asked.head || code == http.StatusNoContent || code == http.StatusNotModified:
 		h.state = h1Head
 	case chunked:
 		h.state = h1ChunkSize
@@ -259,7 +271,7 @@ func appendNginxRefusal(out []byte, code int, now time.Time) []byte {
 		code, title, heading = 400, "400 Bad Request", "400 Bad Request"
 	}
 	body := "<html>\r\n<head><title>" + title + "</title></head>\r\n<body>\r\n<center><h1>" + heading + "</h1></center>\r\n" +
-		note + "<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+		note + "<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n" // nginx400Body when it is the plain 400
 	out = append(out, "HTTP/1.1 "+heading+"\r\nServer: nginx\r\nDate: "+now.UTC().Format(http.TimeFormat)+
 		"\r\nContent-Type: text/html\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\nConnection: close\r\n\r\n"...)
 	return append(out, body...)
@@ -276,16 +288,42 @@ func serveH2CAs(httpSrv *http.Server, h http.Handler, h2s *http2.Server) {
 	httpSrv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, shaperKey{}, c)
 	}
+	// "OPTIONS *" comes to the handler below and not to net/http's own
+	// answer, which is 200 and closes nothing.
+	httpSrv.DisableGeneralOptionsHandler = true
 	httpSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 1 {
+		s, _ := r.Context().Value(shaperKey{}).(*settingsShaper)
+		switch {
+		case r.ProtoMajor == 1:
 			// nginx has no h2c upgrade: it answers such a request in
 			// HTTP/1.1, where x/net's handler would answer 101.
 			r.Header.Del("Upgrade")
 			r.Header.Del("Http2-Settings")
-			if s, ok := r.Context().Value(shaperKey{}).(*settingsShaper); ok {
-				s.h1Request(r.Method == http.MethodHead)
+			a := h1Asked{head: r.Method == http.MethodHead,
+				close: !r.ProtoAtLeast(1, 1) && !strings.EqualFold(r.Header.Get("Connection"), "keep-alive")}
+			if r.RequestURI == "*" { // nginx: 400, and the connection closed
+				a.close = true
+				s.h1Request(a)
+				nginxRefuse(w, a.head)
+				return
 			}
+			s.h1Request(a)
+		case s.h1Seen():
+			// An HTTP/2 preface on a connection that has spoken HTTP/1.1 is
+			// one more request to nginx, and a bad one. Handed on, it would
+			// start HTTP/2 under the HTTP/1.1 shaper.
+			s.h1Request(h1Asked{close: true})
+			nginxRefuse(w, false)
+			return
 		}
 		inner.ServeHTTP(w, r)
 	})
+}
+
+// nginxRefuse answers 400 with nginx's page from the handler, for what
+// net/http lets through and nginx does not; the connection closes after it.
+func nginxRefuse(w http.ResponseWriter, head bool) {
+	w.Header().Set("Server", "nginx")
+	w.Header().Set("Connection", "close")
+	writeNginxError(w, http.StatusBadRequest, nginx400Body, head)
 }
