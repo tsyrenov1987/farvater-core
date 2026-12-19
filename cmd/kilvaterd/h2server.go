@@ -100,9 +100,9 @@ func (l *shapedListener) Accept() (net.Conn, error) {
 }
 
 // settingsShaper reorders the server's own initial SETTINGS frame — the first
-// thing the server writes — and then gets out of the way: once that frame has
-// passed, Write is a straight pass-through, so the tunnel's data frames are not
-// copied. The connection WINDOW_UPDATE that follows needs no reshaping; its
+// thing the server writes — and then hands every Write to its headerShaper,
+// which rewrites the header blocks and passes a record without one as it is,
+// so the tunnel's data frames are not copied. The connection WINDOW_UPDATE that follows needs no reshaping; its
 // value already comes out right from nginxH2Server's MaxUploadBufferPerConnection.
 type settingsShaper struct {
 	net.Conn
@@ -210,10 +210,11 @@ func reorderSettings(payload []byte) []byte {
 // files (measured on the frame bytes, 2026-12-19) sends
 //
 //	:status, server, date, content-type, content-length, last-modified,
-//	location, then etag, expires, cache-control, content-range, accept-ranges
+//	location, vary, then etag, expires, cache-control, content-range,
+//	accept-ranges
 //
 // each as a literal with incremental indexing over the static name (0x40|idx)
-// for the first seven and as a literal with a new name (0x00) for the rest,
+// for those up to vary and as a literal with a new name (0x00) for the rest,
 // never an index into the dynamic table, values Huffman-coded when that is
 // shorter, content-length as plain digits, and a status outside the static
 // table as 0x48 with three digits. The shaper decodes each block Go wrote and

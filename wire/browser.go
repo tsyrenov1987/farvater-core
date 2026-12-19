@@ -14,8 +14,15 @@ import (
 // ordinary browser one. The values track Chrome; keep them current, or the
 // set drifts from real Chrome and stands out.
 
-// chromeMajor is the major version of Chrome stable by the host's clock.
-func chromeMajor() int { return chromeMajorAt(time.Now()) }
+// chromeMajor is the major version of Chrome stable by the host's clock, less
+// this process's updateLag.
+func chromeMajor() int { return chromeMajorAt(time.Now().Add(-updateLag)) }
+
+// updateLag is how long after a release this process goes on naming the one
+// before: up to three days, drawn once. Chrome reaches its users over days and
+// each takes it at a restart; every client of ours naming the new one from the
+// same second of the release day would be a mark of its own.
+var updateLag = time.Duration(rand.Int64N(int64(72 * time.Hour)))
 
 // tlsVerifiedMajor is the newest Chrome whose own ClientHello was laid next
 // to the one this core sends and found the same: 159.0.8154.108 on macOS,
@@ -41,21 +48,18 @@ var verifiedThrough atomic.Int32
 // Chrome's through 166. A build checked against another Chrome ignores it —
 // its hello is another one — and so does any build for a number that is not
 // a step of up to half a year. Whatever link says it, it holds for the whole
-// process: the hello is one. The calendar still bounds the name, so a wrong
-// cvok can at worst leave a build as it was before the ceiling.
+// process: the hello is one. The last word stands, so a subscription takes a
+// mistaken one back by naming a lower number, "159-159" for none at all; a
+// link without cvok says nothing. The calendar still bounds the name, so a
+// wrong cvok can at worst leave a build as it was before the ceiling.
 func VerifiedThrough(v string) {
 	a, b, ok := strings.Cut(v, "-")
 	from, err1 := strconv.Atoi(a)
 	to, err2 := strconv.Atoi(b)
-	if !ok || err1 != nil || err2 != nil || from != tlsVerifiedMajor || to <= tlsVerifiedMajor || to > tlsVerifiedMajor+12 {
+	if !ok || err1 != nil || err2 != nil || from != tlsVerifiedMajor || to < tlsVerifiedMajor || to > tlsVerifiedMajor+12 {
 		return
 	}
-	for {
-		old := verifiedThrough.Load()
-		if int32(to) <= old || verifiedThrough.CompareAndSwap(old, int32(to)) {
-			return
-		}
-	}
+	verifiedThrough.Store(int32(to))
 }
 
 // chromeStable is the day each Chrome went to everyone (chromiumdash's

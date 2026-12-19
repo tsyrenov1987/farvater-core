@@ -39,9 +39,18 @@ func TestVerifiedThroughLiftsTheCeiling(t *testing.T) {
 		}
 	}
 	VerifiedThrough(strconv.Itoa(tlsVerifiedMajor) + "-166")
-	VerifiedThrough(strconv.Itoa(tlsVerifiedMajor) + "-162") // never back down
 	if got := chromeMajorAt(far); got != 166+chromeAhead {
 		t.Fatalf("ceiling %d, want %d", got, 166+chromeAhead)
+	}
+	// the last word stands: a subscription takes a mistaken one back
+	VerifiedThrough(strconv.Itoa(tlsVerifiedMajor) + "-162")
+	if got := chromeMajorAt(far); got != 162+chromeAhead {
+		t.Fatalf("ceiling %d after a lower cvok, want %d", got, 162+chromeAhead)
+	}
+	VerifiedThrough("")
+	VerifiedThrough(strconv.Itoa(tlsVerifiedMajor) + "-" + strconv.Itoa(tlsVerifiedMajor))
+	if got := chromeMajorAt(far); got != tlsVerifiedMajor+chromeAhead {
+		t.Fatalf("ceiling %d after cvok took it all back, want %d", got, tlsVerifiedMajor+chromeAhead)
 	}
 }
 

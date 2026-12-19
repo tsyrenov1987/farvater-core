@@ -205,15 +205,19 @@ func (m *Metrics) authFailKey(id Identity, reason string) {
 		m.fails = map[failLabel]int64{}
 	}
 	// A server without an allow list cannot tell a made-up id from a real
-	// one: each is refused as FailMAC under its own label. When the labels are
-	// used up, once in failEvictEvery a newcomer takes the place of the one
-	// refused longest ago, whose count moves to "other"; the newcomers between
-	// are counted under "other". So a flood of ids cannot hold the labels for
-	// good, however often each is sent, and a key that starts failing gets a
-	// label within the minute (KV-12.4) — while the series a scraper sees
-	// change no faster than that, and a key that keeps failing keeps its
-	// label and its count. maxFailLabels bounds the ids; "other" has one more
-	// label per reason.
+	// one by the refusal: each is FailMAC under its own label. What tells
+	// them apart is that a real key has got in here at some time (m.keys has
+	// it) and a made-up id never has. When the labels are used up, a key that
+	// has got in takes at once the place of the id that never has and was
+	// refused longest ago, and its own label is never given up: a flood of
+	// ids, sent once or round and round, neither pushes it out nor keeps it
+	// waiting (KV-12.4). An id that never got in takes such a place no more
+	// than once in failEvictEvery, so the series a scraper sees change no
+	// faster than that; between those it is counted under "other", where the
+	// count of a label given up also goes. A key that fails here without ever
+	// having got in (another node's, say) is one more such id: its label
+	// lasts only while it is not the one refused longest ago. maxFailLabels
+	// bounds the ids; "other" has one more label per reason.
 	if m.failSeen == nil {
 		m.failSeen = map[failLabel]uint64{}
 	}
@@ -221,21 +225,27 @@ func (m *Metrics) authFailKey(id Identity, reason string) {
 	if m.now != nil {
 		now = m.now()
 	}
-	if _, ok := m.failSeen[l]; !ok && l.key != "other" && len(m.failSeen) >= maxFailLabels && now.Sub(m.failEvicted) < failEvictEvery {
-		l.key = "other"
-	}
 	if _, ok := m.failSeen[l]; !ok && l.key != "other" && len(m.failSeen) >= maxFailLabels {
-		m.failEvicted = now
+		known := m.keys[l.key] != nil
 		var old failLabel
-		at := ^uint64(0)
-		for k, v := range m.failSeen {
-			if v < at {
-				old, at = k, v
+		at, found := ^uint64(0), false
+		if known || now.Sub(m.failEvicted) >= failEvictEvery {
+			for k, v := range m.failSeen {
+				if v < at && m.keys[k.key] == nil {
+					old, at, found = k, v, true
+				}
 			}
 		}
-		m.fails[failLabel{"other", old.reason}] += m.fails[old]
-		delete(m.fails, old)
-		delete(m.failSeen, old)
+		if !found {
+			l.key = "other"
+		} else {
+			if !known {
+				m.failEvicted = now
+			}
+			m.fails[failLabel{"other", old.reason}] += m.fails[old]
+			delete(m.fails, old)
+			delete(m.failSeen, old)
+		}
 	}
 	if l.key != "other" {
 		m.failTick++

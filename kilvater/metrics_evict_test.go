@@ -67,3 +67,51 @@ func TestMetricsFailLabelsGiveWaySlowly(t *testing.T) {
 		t.Fatalf("the failing key's label counts %d of %d refusals, %d labels", got[late.Label()], 1+3*maxFailLabels, len(got)-1)
 	}
 }
+
+// A key that has got in here is told from a made-up id by that: a flood that
+// sends the same ids round and round, each oftener than the key fails, does
+// not take its label, and one that starts failing in the middle of the flood
+// has a label at once (review of e8b2006).
+func TestMetricsFailLabelsKeepKnownKeys(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0)
+	m := NewMetrics(nil)
+	m.now = func() time.Time { return clock }
+	id := func(i int, salt byte) Identity {
+		return Identity{V2: true, KeyID: KeyID{byte(i), byte(i >> 8), salt}}
+	}
+	real, late := id(0, 'r'), id(0, 'l')
+	m.stat(real.Label())
+	m.stat(late.Label())
+	for i := 0; i < 100; i++ {
+		m.authFailKey(real, FailMAC)
+	}
+	count := func(id Identity) int64 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.fails[failLabel{id.Label(), FailMAC}]
+	}
+	for sec := 0; sec < 1800; sec++ {
+		clock = clock.Add(time.Second)
+		for i := 0; i < 600; i++ {
+			m.authFailKey(id(i, 'f'), FailMAC)
+		}
+		if sec%5 == 0 {
+			m.authFailKey(real, FailMAC)
+		}
+		if sec == 900 {
+			m.authFailKey(late, FailMAC)
+			if count(late) != 1 {
+				t.Fatal("a key that has got in waited for a label during a flood")
+			}
+		}
+	}
+	if got := count(real); got != 100+360 {
+		t.Fatalf("the key's label counts %d of 460 refusals: the flood took it", got)
+	}
+	m.mu.Lock()
+	n := len(m.failSeen)
+	m.mu.Unlock()
+	if n != maxFailLabels {
+		t.Fatalf("%d labels, want %d", n, maxFailLabels)
+	}
+}
