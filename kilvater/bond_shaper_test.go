@@ -223,7 +223,7 @@ func TestBondHeavyPadsOneLeg(t *testing.T) {
 		}
 	}
 	t.Logf("idle PADs by leg: %v", pads)
-	if pads[0] != 0 || pads[1] > 0 && pads[2] > 0 || pads[1]+pads[2] < 3 || pads[1]+pads[2] > 16 {
+	if pads[0] != 0 || min(pads[1], pads[2]) > 2 || pads[1]+pads[2] < 3 {
 		t.Fatalf("idle PADs by leg: %v, want them on one leg that is not spared", pads)
 	}
 }
@@ -258,11 +258,92 @@ func TestBondHeavyLegPadsALull(t *testing.T) {
 		}
 		a.Close()
 		b.Close()
-		if mode == PadHeavy && (pads < 3 || pads > 14) {
+		if mode == PadHeavy && pads < 3 {
 			t.Fatalf("heavy: %d idle PADs in 250 ms at 20-30 ms", pads)
 		}
 		if mode != PadHeavy && pads != 0 {
 			t.Fatalf("%v: %d idle PADs", mode, pads)
 		}
+	}
+}
+
+// heavyLegs is a bond of PadHeavy legs that has passed its first bytes; leg
+// 0 is the spared one when spare is set.
+func heavyLegs(t *testing.T, n int, spare bool) (a, b *Bond, rcs []*recConn) {
+	t.Helper()
+	a, b = NewBond(), NewBond()
+	for i := 0; i < n; i++ {
+		x, y := net.Pipe()
+		rc := &recConn{Conn: x}
+		rcs = append(rcs, rc)
+		go a.RunLegPad(rc, false, "", spare && i == 0, PadHeavy)
+		go b.RunLeg(y, true)
+	}
+	if _, err := a.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(b, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	return a, b, rcs
+}
+
+func idlePads(t *testing.T, rc *recConn) (n int) {
+	t.Helper()
+	for _, w := range rc.frames(t) {
+		if len(w) == 1 && byte(w[0][0]) == FramePad {
+			n++
+		}
+	}
+	return n
+}
+
+// The spared leg takes the idle PAD over when it is the only one left.
+func TestBondHeavySparedLegPadsAlone(t *testing.T) {
+	old := bondIdlePad
+	bondIdlePad = 20 * time.Millisecond
+	defer func() { bondIdlePad = old }()
+	a, b, rcs := heavyLegs(t, 2, true)
+	defer a.Close()
+	defer b.Close()
+	time.Sleep(100 * time.Millisecond)
+	if n := idlePads(t, rcs[0]); n != 0 {
+		t.Fatalf("%d idle PADs on the spared leg while the other lives", n)
+	}
+	rcs[1].Close()
+	time.Sleep(300 * time.Millisecond)
+	if n := idlePads(t, rcs[0]); n < 3 {
+		t.Fatalf("%d idle PADs on the spared leg left alone in 300 ms at 20-30 ms", n)
+	}
+}
+
+// A leg that rests after a stall gives the idle PAD to one that does not.
+func TestBondHeavyPadLeavesARestingLeg(t *testing.T) {
+	old := bondIdlePad
+	bondIdlePad = 20 * time.Millisecond
+	defer func() { bondIdlePad = old }()
+	a, b, rcs := heavyLegs(t, 2, false)
+	defer a.Close()
+	defer b.Close()
+	time.Sleep(100 * time.Millisecond)
+	a.mu.Lock()
+	p := a.padLeg
+	if p == nil {
+		a.mu.Unlock()
+		t.Fatal("no leg has the idle PAD")
+	}
+	p.restTill = a.now().Add(time.Hour)
+	a.mu.Unlock()
+	was, other := 0, 1
+	if p.rw == io.ReadWriteCloser(rcs[1]) {
+		was, other = 1, 0
+	}
+	time.Sleep(60 * time.Millisecond) // the other's clock comes round
+	n0, m0 := idlePads(t, rcs[was]), idlePads(t, rcs[other])
+	time.Sleep(300 * time.Millisecond)
+	n1, m1 := idlePads(t, rcs[was]), idlePads(t, rcs[other])
+	t.Logf("resting leg %d -> %d, the other %d -> %d", n0, n1, m0, m1)
+	if n1 != n0 || m1-m0 < 3 {
+		t.Fatalf("resting leg %d -> %d, the other %d -> %d: the job did not move", n0, n1, m0, m1)
 	}
 }

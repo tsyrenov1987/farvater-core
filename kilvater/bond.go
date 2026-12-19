@@ -172,9 +172,10 @@ type bondLeg struct {
 	retx   int    // chunks it carried again after another leg lost them
 	end    string // why it ended (the first cause)
 
-	pad    PadMode // how its records are sized (bondRecord, cut)
-	early  int     // SEQs still counted as the opening of a stream; the writer's own
-	padDue bool    // an idle PAD is to go (PadHeavy)
+	pad    PadMode   // how its records are sized (bondRecord, cut)
+	early  int       // SEQs still counted as the opening of a stream; the writer's own
+	padDue bool      // an idle PAD is to go (PadHeavy)
+	padAt  time.Time // since when it is
 }
 
 // cut is how much of a new chunk of n bytes the leg sends as one SEQ, 0 for
@@ -290,7 +291,7 @@ type Bond struct {
 	tickD, idleD time.Duration // the clock periods, taken when the bond was made
 
 	quiet  bool     // no leg wrote a frame since the idle PAD's last look
-	padLeg *bondLeg // the one leg that sends the idle PAD (PadHeavy)
+	padLeg *bondLeg // the leg whose turn it is to send the idle PAD (PadHeavy); see idlePad
 
 	// counts, for Stats
 	gone      map[string]*LegStats // the legs that ended, by name
@@ -703,7 +704,7 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 	b.mu.Unlock()
 	wdone := make(chan struct{})
 	go func() { b.writer(l); close(wdone) }()
-	if pad == PadHeavy && !spare {
+	if pad == PadHeavy {
 		go b.idlePad(l, wdone)
 	}
 	b.reader(l)
@@ -735,9 +736,12 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 // idlePad has a PadHeavy leg send a small PAD whenever a whole interval went
 // by with nothing written on any leg of the bond, as a Shaper in that mode
 // does for a stream, so a flow in a lull still puts something on the wire.
-// One leg of a bond does it, the first of them alive, and never one that is
-// to be spared: a PAD on every leg would be several times what a stream
-// sends, and a spared leg is to stay near idle.
+// One leg of a bond does it at a time: a PAD on every leg would be several
+// times what a stream sends. Every PadHeavy leg keeps the clock, and the one
+// whose turn it is hands the job over when it cannot do it (padFit) or has
+// left a PAD unsent for an interval; a leg that is to be spared has it only
+// while no other PadHeavy leg is alive, since it is to stay near idle. The
+// lull counted so far goes with the job, so a handover costs no silence.
 func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 	idle := bondIdlePad
 	wait := func() time.Duration { return idle + time.Duration(mrand.Int64N(int64(idle/2)+1)) }
@@ -749,19 +753,54 @@ func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 			return
 		case <-t.C:
 			b.mu.Lock()
-			if b.padLeg == nil || b.padLeg.dead {
-				b.padLeg, b.quiet = l, false // it starts to count from here
-			} else if b.padLeg == l && !l.dead && !b.closed {
-				if b.quiet {
-					l.padDue = true
-					b.cond.Broadcast()
+			if !l.dead && !b.closed {
+				now := b.now()
+				take := false
+				switch p := b.padLeg; {
+				case p == l:
+				case l.spare && b.heavyUnsparedLocked():
+					// the job of a leg that is not spared, fit or not
+				case p == nil || p.spare && !l.spare:
+					take = true
+				default:
+					take = l.padFit(now) && (!p.padFit(now) || p.padDue && now.Sub(p.padAt) >= idle)
 				}
-				b.quiet = true
+				if take {
+					if b.padLeg != nil {
+						b.padLeg.padDue = false
+					}
+					b.padLeg = l
+				}
+				if b.padLeg == l {
+					if b.quiet && !l.padDue {
+						l.padDue, l.padAt = true, now
+						b.cond.Broadcast()
+					}
+					b.quiet = true
+				}
 			}
 			b.mu.Unlock()
 			t.Reset(wait())
 		}
 	}
+}
+
+// heavyUnsparedLocked reports whether a PadHeavy leg that is not spared is
+// alive.
+func (b *Bond) heavyUnsparedLocked() bool {
+	for o := range b.legs {
+		if !o.dead && !o.spare && o.pad == PadHeavy {
+			return true
+		}
+	}
+	return false
+}
+
+// padFit reports whether an idle PAD written on the leg now would get out:
+// the far end has answered on it, it is not resting after a stall and its
+// writer is not held in a write.
+func (l *bondLeg) padFit(now time.Time) bool {
+	return !l.dead && l.accepted && !now.Before(l.restTill) && (l.writing.IsZero() || now.Sub(l.writing) < bondWriteHeld)
 }
 
 // legDead takes a leg out: its chunks go back to be sent on the others.
@@ -771,6 +810,9 @@ func (b *Bond) legDeadLocked(l *bondLeg) {
 	}
 	l.dead = true
 	delete(b.legs, l)
+	if b.padLeg == l {
+		b.padLeg = nil
+	}
 	l.inflight = 0
 	l.marks = nil
 	for _, c := range b.unacked {
