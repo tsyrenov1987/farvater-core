@@ -1,8 +1,10 @@
 package wire
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -153,5 +155,80 @@ func TestKilvaterPathFromQuery(t *testing.T) {
 		if spec.Path != want {
 			t.Errorf("%s: path %q, want %q", link, spec.Path, want)
 		}
+	}
+}
+
+// KV-R3: an edge that holds a request until its body starts gives no answer
+// before the first datagram. Such a leg is not a refusing one: it is taken
+// after bondAnswerWait, does not rest, and its next streams do not wait.
+func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
+	defer func(d time.Duration) { bondAnswerWait = d }(bondAnswerWait)
+	bondAnswerWait = 200 * time.Millisecond
+
+	key, hexKey := kilTestKey(t)
+	spec := kilTestSpec(hexKey)
+	srv := kilServerFor(key)
+	hold := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/connect" {
+			var one [1]byte
+			if _, err := io.ReadFull(r.Body, one[:]); err != nil {
+				return
+			}
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(one[:]), r.Body), r.Body}
+		}
+		srv.ServeHTTP(w, r)
+	})
+	var ws []*kilWire
+	for range 2 {
+		kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
+			c, s := net.Pipe()
+			t.Cleanup(func() { c.Close(); s.Close() })
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: hold})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, kw)
+	}
+	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, 2),
+		restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2), mute: make([]atomic.Bool, 2)}
+	t.Cleanup(func() { w.Close() })
+	first := w.packetOrder()[0]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	ps, err := w.DialPacket(ctx)
+	if err != nil {
+		t.Fatalf("a leg that answers late was not taken: %v", err)
+	}
+	if took := time.Since(t0); took < bondAnswerWait || took > 4*bondAnswerWait {
+		t.Fatalf("the first stream took %v, want about %v", took, bondAnswerWait)
+	}
+	if w.resting(first) > 0 || !w.mute[first].Load() {
+		t.Fatalf("leg %d: resting %v, mute %v; want it taken, not resting, and noted", first, w.resting(first), w.mute[first].Load())
+	}
+	// The stream is live: the first datagram starts the body, and the server
+	// answers then.
+	if err := ps.WritePacket([]byte("ping"), Target{Host: "192.0.2.1", Port: 9}); err != nil {
+		t.Fatalf("first datagram: %v", err)
+	}
+	if err := ps.(streamAnswer).answered(ctx); err != nil {
+		t.Fatalf("the answer after the first datagram: %v", err)
+	}
+	ps.Close()
+
+	t0 = time.Now()
+	ps, err = w.DialPacket(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+	if took := time.Since(t0); took > bondAnswerWait/2 {
+		t.Fatalf("the next stream on the leg waited %v again", took)
 	}
 }
