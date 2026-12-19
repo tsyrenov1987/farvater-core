@@ -91,9 +91,9 @@ type bondWire struct {
 	// bondLegRest): unix ms until when, and how long the rest was.
 	restTill, restFor []atomic.Int64
 
-	// What each leg did with the last UDP stream asked of it, where that was
-	// not an answer in time: legHolds, legSilent (see DialPacket).
-	udp []atomic.Int32
+	// What each leg did with the last UDP stream asked of it and when:
+	// legHolds, legSilent, legAnswers (see DialPacket, legUDP).
+	udp []atomic.Int64
 
 	// what the flows waited on chunks out of order, downstream (see kilvater.BondStats)
 	holes, holeMs, holeMax, oooMax, dup atomic.Int64
@@ -313,7 +313,7 @@ func newBond(s PathSpec) (Wire, error) {
 	}
 	return &bondWire{spec: s, legs: ws, stats: make([]legCount, len(ws)),
 		restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws)),
-		udp: make([]atomic.Int32, len(ws))}, nil
+		udp: make([]atomic.Int64, len(ws))}, nil
 }
 
 func (w *bondWire) ID() string           { return w.spec.ID }
@@ -450,8 +450,14 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 // stream was before, and watched: 200 after the first datagram marks the leg
 // legHolds and its next streams are not made to wait, a refusal rests it. A
 // leg that stayed silent while another answered goes behind the others until
-// it answers. None of this touches the rest of a leg that has not answered:
-// that is the flows' word on it.
+// it answers, or bondSilentFor is over. None of this touches the rest of a
+// leg that has not answered: that is the flows' word on it.
+//
+// The wait is a round trip before the first datagram of each association,
+// a DNS query among them. A leg that has just answered is not asked to
+// prove it again: for bondAnswerTrust its streams are handed out at once and
+// watched, and the first that is refused, or not answered in bondAnswerWait,
+// ends the trust.
 func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	order := w.packetOrder()
 	sort.SliceStable(order, func(a, b int) bool {
@@ -487,8 +493,8 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 			w.rested(i, true)
 			return take(i, s)
 		}
-		if w.legUDP(i) == legHolds {
-			go w.watchUnanswered(i, a)
+		if st := w.legUDP(i); st == legHolds || st == legAnswers {
+			go w.watchUnanswered(i, a, st, bondAnswerWait)
 			return take(i, s)
 		}
 		actx, acancel := context.WithTimeout(ctx, bondAnswerWait)
@@ -496,7 +502,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 		acancel()
 		switch {
 		case err == nil:
-			w.setLegUDP(i, 0)
+			w.setLegUDP(i, legAnswers)
 			w.rested(i, true)
 			return take(i, s)
 		case ctx.Err() != nil:
@@ -520,7 +526,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	}
 	if kept != nil {
 		if ctx.Err() == nil {
-			go w.watchUnanswered(keptLeg, kept.(streamAnswer))
+			go w.watchUnanswered(keptLeg, kept.(streamAnswer), legHolds, 0)
 			return kept, nil
 		}
 		kept.Close()
@@ -528,36 +534,53 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	return nil, last
 }
 
-// What a leg did with the last UDP stream asked of it (bondWire.udp).
+// What a leg did with the last UDP stream asked of it (bondWire.udp, kept
+// with the time in ms above the two bits of it).
 const (
-	legHolds  = 1 // answered 200 only after the first datagram: its edge holds requests
-	legSilent = 2 // gave no answer while another leg did
+	legHolds   = 1 // answered 200 only after the first datagram: its edge holds requests
+	legSilent  = 2 // gave no answer while another leg did; for bondSilentFor
+	legAnswers = 3 // answered 200 in time; trusted for bondAnswerTrust
 )
 
 func (w *bondWire) legUDP(i int) int32 {
 	if i >= len(w.udp) {
 		return 0
 	}
-	return w.udp[i].Load()
+	v := w.udp[i].Load()
+	st, age := int32(v&3), time.Since(time.UnixMilli(v>>2))
+	if st == legSilent && age > bondSilentFor || st == legAnswers && age > bondAnswerTrust {
+		return 0
+	}
+	return st
 }
 
 func (w *bondWire) setLegUDP(i int, v int32) {
 	if i < len(w.udp) {
-		w.udp[i].Store(v)
+		w.udp[i].Store(time.Now().UnixMilli()<<2 | int64(v))
 	}
 }
 
-// watchUnanswered waits for the answer to a stream handed out without one.
-// It ends with the stream: closing it settles the answer.
-func (w *bondWire) watchUnanswered(i int, a streamAnswer) {
-	err := a.answered(context.Background())
+// watchUnanswered waits for the answer to a stream handed out without one
+// and notes the leg as: legHolds for a leg that had not answered (the answer
+// may come whenever the first datagram goes), legAnswers for a trusted one,
+// whose answer is due within wait. It ends with the stream: closing it
+// settles the answer.
+func (w *bondWire) watchUnanswered(i int, a streamAnswer, as int32, wait time.Duration) {
+	ctx, cancel := context.Background(), context.CancelFunc(func() {})
+	if as == legAnswers {
+		ctx, cancel = context.WithTimeout(ctx, wait)
+	}
+	err := a.answered(ctx)
+	cancel()
 	var se *H2StatusError
 	switch {
 	case err == nil:
-		w.setLegUDP(i, legHolds)
+		w.setLegUDP(i, as)
 	case errors.As(err, &se):
 		w.setLegUDP(i, 0)
 		w.rested(i, false)
+	case errors.Is(err, context.DeadlineExceeded):
+		w.setLegUDP(i, 0) // quiet: its next stream waits for the answer
 	}
 }
 
@@ -568,6 +591,14 @@ var bondPacketTry = 4 * time.Second
 // bondAnswerWait is how long a UDP stream waits for the server's answer
 // before the next leg is asked. A refusal comes in one round trip.
 var bondAnswerWait = time.Second
+
+// bondAnswerTrust is how long a leg that answered a UDP stream is handed
+// the next ones without the wait; bondSilentFor is how long one that gave no
+// answer while another did stays behind the others.
+var (
+	bondAnswerTrust = 30 * time.Second
+	bondSilentFor   = 2 * time.Minute
+)
 
 func (w *bondWire) packetOrder() []int {
 	order := make([]int, 0, len(w.legs))

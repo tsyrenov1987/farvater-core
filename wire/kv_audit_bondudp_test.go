@@ -208,7 +208,7 @@ func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
 			ws = append(ws, leg(h))
 		}
 		w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, len(ws)),
-			restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws)), udp: make([]atomic.Int32, len(ws))}
+			restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws)), udp: make([]atomic.Int64, len(ws))}
 		t.Cleanup(func() { w.Close() })
 		return w
 	}
@@ -267,12 +267,110 @@ func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
 		t.Fatalf("the leg taken has not answered: %v", err)
 	}
 	ps.Close()
-	if w.legUDP(0) != legSilent || w.resting(0) > 0 || w.legUDP(1) != 0 {
-		t.Fatalf("leg 0: mark %d, resting %v; leg 1: mark %d; want leg 0 silent and not resting", w.legUDP(0), w.resting(0), w.legUDP(1))
+	if w.legUDP(0) != legSilent || w.resting(0) > 0 || w.legUDP(1) != legAnswers {
+		t.Fatalf("leg 0: mark %d, resting %v; leg 1: mark %d; want leg 0 silent and not resting, leg 1 answering", w.legUDP(0), w.resting(0), w.legUDP(1))
 	}
 	bondAnswerWait = time.Minute
 	if ps, err = w.DialPacket(ctx); err != nil {
 		t.Fatalf("the silent leg was asked first again: %v", err)
 	}
 	ps.Close()
+
+	// The marks run out: a silent leg is asked again, a trusted one proves
+	// itself again.
+	defer func(a, b time.Duration) { bondSilentFor, bondAnswerTrust = a, b }(bondSilentFor, bondAnswerTrust)
+	bondSilentFor, bondAnswerTrust = time.Millisecond, time.Millisecond
+	time.Sleep(5 * time.Millisecond)
+	if w.legUDP(0) != 0 || w.legUDP(1) != 0 {
+		t.Fatalf("marks %d %d past their time, want none", w.legUDP(0), w.legUDP(1))
+	}
+}
+
+// KV-R3: a leg that has just answered is not made to prove it for each
+// association (the wait is a round trip before every first datagram). Its
+// streams are handed out at once and watched: a refusal rests the leg, no
+// answer in bondAnswerWait ends the trust, and either way the next stream
+// waits for its answer again.
+func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
+	defer func(d time.Duration) { bondAnswerWait = d }(bondAnswerWait)
+	bondAnswerWait = 100 * time.Millisecond
+	key, hexKey := kilTestKey(t)
+	spec := kilTestSpec(hexKey)
+	srv := kilServerFor(key)
+	var mode atomic.Int32 // 0 serve, 1 hold until a body byte, 2 refuse
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/connect" {
+			switch mode.Load() {
+			case 1:
+				var one [1]byte
+				r.Body.Read(one[:])
+				return
+			case 2:
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		srv.ServeHTTP(w, r)
+	})
+	kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
+		c, s := net.Pipe()
+		t.Cleanup(func() { c.Close(); s.Close() })
+		go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+		return c, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: []*kilWire{kw}, stats: make([]legCount, 1),
+		restTill: make([]atomic.Int64, 1), restFor: make([]atomic.Int64, 1), udp: make([]atomic.Int64, 1)}
+	t.Cleanup(func() { w.Close() })
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dial := func(what string) PacketSession {
+		t.Helper()
+		ps, err := w.DialPacket(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		return ps
+	}
+	dial("a leg that answers").Close()
+	if w.legUDP(0) != legAnswers {
+		t.Fatalf("mark %d after an answer in time, want legAnswers", w.legUDP(0))
+	}
+
+	// Trusted, the leg goes quiet: its stream is handed out with no answer
+	// (a wait would end in an error here, the leg being the only one and
+	// handed out all the same, so the mark is what tells), and the trust
+	// ends when the answer is late.
+	mode.Store(1)
+	ps := dial("a trusted leg gone quiet")
+	if w.resting(0) > 0 {
+		t.Fatal("a quiet leg rests")
+	}
+	until("the trust outlives a late answer", func() bool { return w.legUDP(0) == 0 })
+	ps.Close()
+
+	// Trusted again, it refuses: the leg rests and the trust is gone.
+	mode.Store(0)
+	dial("the leg answers again").Close()
+	if w.legUDP(0) != legAnswers {
+		t.Fatalf("mark %d, want legAnswers", w.legUDP(0))
+	}
+	mode.Store(2)
+	ps = dial("a trusted leg that refuses")
+	until("a trusted leg that refused does not rest", func() bool { return w.resting(0) > 0 && w.legUDP(0) == 0 })
+	ps.Close()
+	if ps, err := w.DialPacket(ctx); err == nil {
+		ps.Close()
+		t.Fatal("a refusing leg was taken once the trust was gone")
+	}
 }
