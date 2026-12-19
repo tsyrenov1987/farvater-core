@@ -111,6 +111,15 @@ func (w *kilWire) splitHeader(path string) http.Header {
 	return h
 }
 
+// answered is h2MuxStream.answered for the downlink, the request the server
+// admits a split flow by.
+func (c *splitConn) answered(ctx context.Context) error {
+	if a, ok := c.down.(streamAnswer); ok {
+		return a.answered(ctx)
+	}
+	return nil
+}
+
 type splitConn struct {
 	w    *kilWire
 	base string

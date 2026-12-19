@@ -729,6 +729,19 @@ func (s *h2MuxStream) connBytes() int64 {
 	return -1
 }
 
+// answered waits for the head of the response: nil for a 200, the error the
+// stream ended with otherwise (*H2StatusError for another status), ctx's if
+// it ends first. It needs nothing of the request body: the HEADERS are on
+// the wire before the body's first byte is asked for.
+func (s *h2MuxStream) answered(ctx context.Context) error {
+	select {
+	case <-s.ready:
+		return s.downErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *h2MuxStream) Read(p []byte) (int, error) {
 	<-s.ready
 	if s.downErr != nil {

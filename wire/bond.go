@@ -439,14 +439,39 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 			tctx, cancel = context.WithTimeout(ctx, bondPacketTry)
 		}
 		s, err := w.legs[i].DialPacket(tctx)
+		if err == nil {
+			// The stream is only asked for so far. A leg whose edge answers
+			// 403 or 502 on a live connection would be taken here and the
+			// association die at its first read, with the other legs never
+			// tried: the leg is taken once the server has answered 200. The
+			// last leg has no other to hand over to and no clock of its own;
+			// it gets the same time to refuse, and is handed out unanswered
+			// past it, as before (KV-R3).
+			actx, acancel := tctx, context.CancelFunc(func() {})
+			if n == len(order)-1 {
+				actx, acancel = context.WithTimeout(ctx, bondPacketTry)
+			}
+			if a, ok := s.(streamAnswer); ok {
+				err = a.answered(actx)
+			}
+			acancel()
+			if err != nil && n == len(order)-1 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				err = nil
+			}
+			if err != nil {
+				s.Close()
+			}
+		}
 		cancel()
 		if err == nil {
+			w.rested(i, true)
 			return s, nil
 		}
 		last = err
 		if ctx.Err() != nil {
-			break
+			break // the flow gave up: no word on the leg
 		}
+		w.rested(i, false)
 	}
 	return nil, last
 }

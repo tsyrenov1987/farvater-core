@@ -656,6 +656,22 @@ type kilPacketSession struct {
 
 func (s *kilPacketSession) Close() error { return s.conn.Close() }
 
+// streamAnswer is a tunnel stream that can tell how the server answered it.
+type streamAnswer interface {
+	answered(ctx context.Context) error
+}
+
+// answered waits until the server has taken the stream (KV-R3). The server
+// answers 200 as soon as the request is admitted, before it reads OPEN
+// (Server.tunnel, serveSplit), so this may be asked before the first
+// datagram: OPEN rides with that one and is not owed for the answer.
+func (s *kilPacketSession) answered(ctx context.Context) error {
+	if a, ok := s.conn.(streamAnswer); ok {
+		return a.answered(ctx)
+	}
+	return nil
+}
+
 // WritePacket sends one datagram. The contract gives it one writer at a time,
 // so opened/target need no lock.
 func (s *kilPacketSession) WritePacket(p []byte, target Target) error {
