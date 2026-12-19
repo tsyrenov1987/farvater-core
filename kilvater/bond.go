@@ -119,6 +119,7 @@ var (
 	bondRestFirst = time.Second
 	bondRestMax   = 8 * time.Second
 	bondRestProbe = 300 * time.Millisecond
+	bondIdlePad   = defaultIdlePad // a PadHeavy leg silent this long sends a small PAD
 )
 
 type bondChunkT struct {
@@ -171,8 +172,34 @@ type bondLeg struct {
 	retx   int    // chunks it carried again after another leg lost them
 	end    string // why it ended (the first cause)
 
-	pad   PadMode // how its records are sized (bondRecord)
-	early int     // SEQs still counted as the opening of a stream; the writer's own
+	pad    PadMode // how its records are sized (bondRecord, cutLocked)
+	early  int     // SEQs still counted as the opening of a stream; the writer's own
+	wrote  bool    // it wrote a frame since the idle PAD's last look (PadHeavy)
+	padDue bool    // an idle PAD is to go (PadHeavy)
+}
+
+// cut is how much of a new chunk of n bytes the leg sends as one SEQ, 0 for
+// all of it. A PadModerate or PadHeavy leg draws the size as a Shaper in its
+// mode draws a DATA frame's, so a bulk flow over it is not a run of records
+// all of the greatest size; PadSite keeps them full, as the server in front
+// sends a file, and PadOff as v1 did. A small write that is still the opening
+// of the flow stays whole: bondRecord pads it. The cut is made once, when the
+// chunk is first sent: sent again, or on a second leg, it is the same chunk,
+// because a reader keeps what waits out of order by where it starts.
+func (l *bondLeg) cut(n int) int {
+	var sz int
+	switch l.pad {
+	case PadModerate:
+		sz = moderateChunk()
+	case PadHeavy:
+		sz = heavyChunk()
+	default:
+		return 0
+	}
+	if sz >= n || l.early > 0 && n <= earlyMax {
+		return 0
+	}
+	return sz
 }
 
 // bondRecord is what a leg writes for one frame: the frame and, unless the
@@ -645,10 +672,15 @@ func (b *Bond) RunLegSpare(rw io.ReadWriteCloser, accept bool, name string, spar
 // of one bond go over different routes, and each is sized as its route's
 // streams are. In every mode but PadOff the leg's first small SEQs go out
 // with a PAD the way a Shaper pads the opening of a stream, and an ACK or FIN
-// never goes as a record of its own fixed size. One-sided: every bond's
-// reader skips PAD, and has since bonds began.
+// never goes as a record of its own fixed size. Past the opening the leg is
+// sized as a Shaper in its mode sizes a stream: PadModerate and PadHeavy cut
+// the flow into SEQs of the sizes they draw, with a PAD between two now and
+// then, and PadHeavy sends a PAD in a lull; PadSite sends full ones. A flow's
+// last bytes and its FIN go as one record in every mode. One-sided: every
+// bond's reader skips PAD and takes SEQs of any size, and has since bonds
+// began.
 func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare bool, pad PadMode) bool {
-	l := &bondLeg{rw: rw, cap: bondLegCapInit, ackDue: accept, done: make(chan struct{}), name: name, spare: spare, pad: pad, early: earlyWrites}
+	l := &bondLeg{rw: rw, cap: bondLegCapInit, ackDue: accept, done: make(chan struct{}), name: name, spare: spare, pad: pad, early: earlyWrites, wrote: true}
 	b.mu.Lock()
 	l.since = b.now()
 	if b.closed {
@@ -667,6 +699,9 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 	b.mu.Unlock()
 	wdone := make(chan struct{})
 	go func() { b.writer(l); close(wdone) }()
+	if pad == PadHeavy {
+		go b.idlePad(l, wdone)
+	}
 	b.reader(l)
 	<-wdone
 	b.mu.Lock()
@@ -691,6 +726,31 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 		cb(st)
 	}
 	return ok
+}
+
+// idlePad has a PadHeavy leg send a small PAD whenever a whole interval went
+// by with nothing written on it, as a Shaper in that mode does for a stream,
+// so a leg in a lull still puts something on the wire.
+func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
+	idle := bondIdlePad
+	wait := func() time.Duration { return idle + time.Duration(mrand.Int64N(int64(idle/2)+1)) }
+	t := time.NewTimer(wait())
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			b.mu.Lock()
+			if !l.wrote && !l.dead && !b.closed {
+				l.padDue = true
+				b.cond.Broadcast()
+			}
+			l.wrote = false
+			b.mu.Unlock()
+			t.Reset(wait())
+		}
+	}
 }
 
 // legDead takes a leg out: its chunks go back to be sent on the others.
@@ -1049,8 +1109,19 @@ func (b *Bond) pickLocked(l *bondLeg, now time.Time) *bondChunkT {
 			return nil // it would come after the others have filled the window
 		}
 		c := b.pending[0]
-		b.pending[0] = nil
-		b.pending = b.pending[1:]
+		if k := l.cut(c.n); k > 0 {
+			// The head goes as a chunk of its own; the rest stays first in
+			// line, its offset written over the end of what was copied out.
+			head := &bondChunkT{body: append(make([]byte, 0, 8+k), c.body[:8+k]...), off: c.off, n: k}
+			c.body = c.body[k:]
+			c.off += uint64(k)
+			c.n -= k
+			binary.BigEndian.PutUint64(c.body, c.off)
+			c = head
+		} else {
+			b.pending[0] = nil
+			b.pending = b.pending[1:]
+		}
 		c.leg, c.sentAt = l, now
 		l.inflight += c.n
 		l.mark(c, now)
@@ -1092,6 +1163,7 @@ func (b *Bond) writer(l *bondLeg) {
 		b.mu.Lock()
 		var typ byte
 		var body []byte
+		fin, padAfter := false, 0
 		for {
 			if l.dead {
 				b.mu.Unlock()
@@ -1123,6 +1195,14 @@ func (b *Bond) writer(l *bondLeg) {
 			if c := b.pickLocked(l, b.now()); c != nil {
 				l.busy = true
 				typ, body = FrameSeq, c.body
+				if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 && c.end() == b.finOff {
+					// The flow's last bytes and its FIN leave as one
+					// record, as a stream's do with its CLOSE (KS-009).
+					l.finSent, fin = true, true
+					binary.BigEndian.PutUint64(finBody[:], b.finOff)
+				} else if len(b.pending) > 0 && l.early == 0 && padInline(l.pad) {
+					padAfter = inlinePadSize(l.pad)
+				}
 				break
 			}
 			if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 {
@@ -1131,11 +1211,27 @@ func (b *Bond) writer(l *bondLeg) {
 				typ, body = FrameFin, finBody[:]
 				break
 			}
+			if l.padDue {
+				l.padDue = false
+				typ, body = FramePad, make([]byte, 16+mrand.IntN(81)) // 16–96, as a Shaper's
+				break
+			}
 			b.cond.Wait()
 		}
+		l.padDue = false
+		l.wrote = l.wrote || typ != FramePad
 		l.writing = b.now()
 		b.mu.Unlock()
-		_, err := l.rw.Write(bondRecord(l.pad, &l.early, typ, body))
+		rec := bondRecord(l.pad, &l.early, typ, body)
+		if fin {
+			rec = append(rec, bondRecord(l.pad, &l.early, FrameFin, finBody[:])...)
+		}
+		_, err := l.rw.Write(rec)
+		if err == nil && padAfter > 0 {
+			// between two SEQs of a run, a PAD now and then, a record of
+			// its own, as a Shaper in the leg's mode sends between DATA
+			_, err = l.rw.Write(AppendFrame(nil, FramePad, make([]byte, padAfter)))
+		}
 		b.mu.Lock()
 		l.writing = time.Time{}
 		b.mu.Unlock()

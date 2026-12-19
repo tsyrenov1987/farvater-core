@@ -389,8 +389,11 @@ func heavyChunk() int {
 }
 
 // inlinePad reports whether to slip a PAD frame in after a DATA frame.
-func (s *Shaper) inlinePad() bool {
-	switch s.mode {
+func (s *Shaper) inlinePad() bool { return padInline(s.mode) }
+
+// padInline is inlinePad for a writer that is not a Shaper (a bond's leg).
+func padInline(mode PadMode) bool {
+	switch mode {
 	case PadHeavy:
 		return rand.IntN(6) == 0
 	case PadModerate:

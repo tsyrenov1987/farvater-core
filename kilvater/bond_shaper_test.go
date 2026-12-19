@@ -1,0 +1,215 @@
+package kilvater
+
+import (
+	"bytes"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+// recConn keeps what one end of a leg writes, write by write.
+type recConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (c *recConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+// frames of every write: types and body lengths.
+func (c *recConn) frames(t *testing.T) (out [][][2]int) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, w := range c.writes {
+		var fs [][2]int
+		for r := bytes.NewReader(w); r.Len() > 0; {
+			typ, body, err := ReadFrame(r, nil)
+			if err != nil {
+				t.Fatalf("a write does not end on a frame: %v", err)
+			}
+			fs = append(fs, [2]int{int(typ), len(body)})
+		}
+		out = append(out, fs)
+	}
+	return out
+}
+
+// shapedLeg sends data over one leg in the given mode and gives back what the
+// sender wrote; the far end must have read data whole.
+func shapedLeg(t *testing.T, mode PadMode, data []byte, closeFirst bool) *recConn {
+	t.Helper()
+	a, b := NewBond(), NewBond()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	x, y := net.Pipe()
+	rc := &recConn{Conn: x}
+	if closeFirst {
+		if _, err := a.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		a.CloseWrite()
+	} else {
+		errs := make(chan error, 1)
+		sendAll(t, a, data, errs)
+		defer func() {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}()
+	}
+	go a.RunLegPad(rc, false, "", false, mode)
+	go b.RunLeg(y, true)
+	got, err := recvAll(b)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("%v: got %d/%d bytes, %v", mode, len(got), len(data), err)
+	}
+	return rc
+}
+
+// A leg sizes a bulk flow as a Shaper in its mode sizes a stream (KV-07):
+// PadModerate and PadHeavy send SEQs of many sizes with a PAD between two now
+// and then, PadSite and PadOff full ones and no PAD of their own.
+func TestBondLegSizedByMode(t *testing.T) {
+	data := randBytes(4 << 20)
+	for _, mode := range []PadMode{PadModerate, PadHeavy, PadSite, PadOff} {
+		rc := shapedLeg(t, mode, data, false)
+		sizes := map[int]int{}
+		seqs, full, pads := 0, 0, 0
+		for _, w := range rc.frames(t) {
+			for i, f := range w {
+				switch byte(f[0]) {
+				case FrameSeq:
+					seqs++
+					sizes[f[1]-8]++
+					if f[1]-8 >= 7919 { // sendAll writes 7919 at a time
+						full++
+					}
+				case FramePad:
+					if i == 0 {
+						pads++ // a record of its own
+					}
+				}
+			}
+		}
+		t.Logf("%v: %d SEQ, %d sizes, %d full, %d PAD records", mode, seqs, len(sizes), full, pads)
+		switch mode {
+		case PadModerate, PadHeavy:
+			if len(sizes) < 50 || full*10 > seqs*9 {
+				t.Fatalf("%v: %d sizes among %d SEQ, %d of them whole writes", mode, len(sizes), seqs, full)
+			}
+			if pads == 0 {
+				t.Fatalf("%v: no PAD between the SEQs", mode)
+			}
+		default:
+			// the window cuts a write short now and then; nothing else does
+			if full*10 < seqs*9 || pads != 0 {
+				t.Fatalf("%v: sizes %v, %d PAD records", mode, sizes, pads)
+			}
+		}
+	}
+}
+
+// The last bytes of a flow and its FIN are one write, in every mode.
+func TestBondFinWithTheLastBytes(t *testing.T) {
+	for _, mode := range []PadMode{PadModerate, PadHeavy, PadSite, PadOff} {
+		rc := shapedLeg(t, mode, randBytes(300), true)
+		ws := rc.frames(t)
+		var last [][2]int
+		for _, w := range ws {
+			for _, f := range w {
+				if byte(f[0]) == FrameFin {
+					last = w
+				}
+			}
+		}
+		if last == nil || byte(last[0][0]) != FrameSeq {
+			t.Fatalf("%v: the FIN went in a write of %v; all: %v", mode, last, ws)
+		}
+		n := 0
+		for _, w := range ws {
+			for _, f := range w {
+				if byte(f[0]) == FrameFin {
+					n++
+				}
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%v: %d FINs", mode, n)
+		}
+	}
+}
+
+// A chunk a leg cut to its mode's size is the same chunk on the leg that
+// sends it again: with legs dying mid-flow nothing is lost and nothing stalls.
+func TestBondCutChunksSurviveLegs(t *testing.T) {
+	a, b := NewBond(), NewBond()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	var xs []net.Conn
+	for i, mode := range []PadMode{PadHeavy, PadModerate, PadSite, PadHeavy} {
+		x, y := net.Pipe()
+		xs = append(xs, x)
+		go a.RunLegPad(&slowConn{Conn: x, delay: time.Duration(i) * 200 * time.Microsecond}, false, "", false, mode)
+		go b.RunLeg(y, true)
+	}
+	data := randBytes(8 << 20)
+	errs := make(chan error, 1)
+	sendAll(t, a, data, errs)
+	go func() {
+		for _, i := range []int{0, 2, 1} {
+			time.Sleep(25 * time.Millisecond)
+			xs[i].Close()
+		}
+	}()
+	got, err := recvAll(b)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("got %d/%d bytes, %v", len(got), len(data), err)
+	}
+	if err := <-errs; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A PadHeavy leg in a lull sends small PADs; the others stay silent.
+func TestBondHeavyLegPadsALull(t *testing.T) {
+	old := bondIdlePad
+	bondIdlePad = 20 * time.Millisecond
+	defer func() { bondIdlePad = old }()
+	for _, mode := range []PadMode{PadHeavy, PadModerate} {
+		a, b := NewBond(), NewBond()
+		x, y := net.Pipe()
+		rc := &recConn{Conn: x}
+		go a.RunLegPad(rc, false, "", false, mode)
+		go b.RunLeg(y, true)
+		if _, err := a.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		p := make([]byte, 5)
+		if _, err := b.Read(p); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(250 * time.Millisecond)
+		pads := 0
+		for _, w := range rc.frames(t) {
+			if len(w) == 1 && byte(w[0][0]) == FramePad {
+				if w[0][1] < 16 || w[0][1] > 96 {
+					t.Fatalf("idle PAD of %d bytes", w[0][1])
+				}
+				pads++
+			}
+		}
+		a.Close()
+		b.Close()
+		if mode == PadHeavy && (pads < 3 || pads > 14) {
+			t.Fatalf("heavy: %d idle PADs in 250 ms at 20-30 ms", pads)
+		}
+		if mode != PadHeavy && pads != 0 {
+			t.Fatalf("%v: %d idle PADs", mode, pads)
+		}
+	}
+}
