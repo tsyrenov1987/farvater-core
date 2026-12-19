@@ -739,9 +739,10 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 // One leg of a bond does it at a time: a PAD on every leg would be several
 // times what a stream sends. Every PadHeavy leg keeps the clock, and the one
 // whose turn it is hands the job over when it cannot do it (padFit) or has
-// left a PAD unsent for an interval; a leg that is to be spared has it only
-// while no other PadHeavy leg is alive, since it is to stay near idle. The
-// lull counted so far goes with the job, so a handover costs no silence.
+// left a PAD unsent for an interval; that PAD goes with the job, otherwise
+// the interval starts over. A leg that is to be spared has the job only
+// while no leg that is not spared, of any mode, can send: it is to stay near
+// idle.
 func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 	idle := bondIdlePad
 	wait := func() time.Duration { return idle + time.Duration(mrand.Int64N(int64(idle/2)+1)) }
@@ -755,21 +756,27 @@ func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 			b.mu.Lock()
 			if !l.dead && !b.closed {
 				now := b.now()
-				take := false
-				switch p := b.padLeg; {
+				p, take := b.padLeg, false
+				switch {
+				case l.spare && b.unsparedFitLocked(now):
+					if p == l { // one that is not spared came back: its job again
+						b.padLeg, l.padDue = nil, false
+					}
 				case p == l:
-				case l.spare && b.heavyUnsparedLocked():
-					// the job of a leg that is not spared, fit or not
 				case p == nil || p.spare && !l.spare:
-					take = true
+					take = l.padFit(now)
 				default:
 					take = l.padFit(now) && (!p.padFit(now) || p.padDue && now.Sub(p.padAt) >= idle)
 				}
 				if take {
-					if b.padLeg != nil {
-						b.padLeg.padDue = false
-					}
 					b.padLeg = l
+					if p != nil && p.padDue {
+						// the PAD it could not send is sent here
+						p.padDue, l.padDue, l.padAt = false, true, now
+						b.cond.Broadcast()
+					} else {
+						b.quiet = false // the interval starts over
+					}
 				}
 				if b.padLeg == l {
 					if b.quiet && !l.padDue {
@@ -785,11 +792,11 @@ func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 	}
 }
 
-// heavyUnsparedLocked reports whether a PadHeavy leg that is not spared is
-// alive.
-func (b *Bond) heavyUnsparedLocked() bool {
+// unsparedFitLocked reports whether a leg that is not spared, of any pad
+// mode, could send now: while one can, a spared leg sends no idle PAD.
+func (b *Bond) unsparedFitLocked(now time.Time) bool {
 	for o := range b.legs {
-		if !o.dead && !o.spare && o.pad == PadHeavy {
+		if !o.spare && o.padFit(now) {
 			return true
 		}
 	}
@@ -811,7 +818,7 @@ func (b *Bond) legDeadLocked(l *bondLeg) {
 	l.dead = true
 	delete(b.legs, l)
 	if b.padLeg == l {
-		b.padLeg = nil
+		b.padLeg, b.quiet = nil, false
 	}
 	l.inflight = 0
 	l.marks = nil

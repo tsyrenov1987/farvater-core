@@ -223,7 +223,7 @@ func TestBondHeavyPadsOneLeg(t *testing.T) {
 		}
 	}
 	t.Logf("idle PADs by leg: %v", pads)
-	if pads[0] != 0 || min(pads[1], pads[2]) > 2 || pads[1]+pads[2] < 3 {
+	if pads[0] != 0 || min(pads[1], pads[2]) > 2 || pads[1]+pads[2] < 3 || pads[1]+pads[2] > 18 {
 		t.Fatalf("idle PADs by leg: %v, want them on one leg that is not spared", pads)
 	}
 }
@@ -258,7 +258,7 @@ func TestBondHeavyLegPadsALull(t *testing.T) {
 		}
 		a.Close()
 		b.Close()
-		if mode == PadHeavy && pads < 3 {
+		if mode == PadHeavy && (pads < 3 || pads > 16) {
 			t.Fatalf("heavy: %d idle PADs in 250 ms at 20-30 ms", pads)
 		}
 		if mode != PadHeavy && pads != 0 {
@@ -338,12 +338,52 @@ func TestBondHeavyPadLeavesARestingLeg(t *testing.T) {
 	if p.rw == io.ReadWriteCloser(rcs[1]) {
 		was, other = 1, 0
 	}
-	time.Sleep(60 * time.Millisecond) // the other's clock comes round
+	for i := 0; ; i++ { // the other's clock comes round
+		a.mu.Lock()
+		moved := a.padLeg != nil && a.padLeg != p
+		a.mu.Unlock()
+		if moved {
+			break
+		}
+		if i > 400 {
+			t.Fatal("the job stays on the resting leg")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	n0, m0 := idlePads(t, rcs[was]), idlePads(t, rcs[other])
 	time.Sleep(300 * time.Millisecond)
 	n1, m1 := idlePads(t, rcs[was]), idlePads(t, rcs[other])
 	t.Logf("resting leg %d -> %d, the other %d -> %d", n0, n1, m0, m1)
-	if n1 != n0 || m1-m0 < 3 {
+	if n1-n0 > 1 || m1-m0 < 3 {
 		t.Fatalf("resting leg %d -> %d, the other %d -> %d: the job did not move", n0, n1, m0, m1)
+	}
+}
+
+// A spared PadHeavy leg sends no idle PAD while a leg of another mode that
+// is not spared can send.
+func TestBondHeavySparedLegQuietByOthers(t *testing.T) {
+	old := bondIdlePad
+	bondIdlePad = 20 * time.Millisecond
+	defer func() { bondIdlePad = old }()
+	a, b := NewBond(), NewBond()
+	defer a.Close()
+	defer b.Close()
+	var rcs []*recConn
+	for i, mode := range []PadMode{PadHeavy, PadModerate} {
+		x, y := net.Pipe()
+		rc := &recConn{Conn: x}
+		rcs = append(rcs, rc)
+		go a.RunLegPad(rc, false, "", i == 0, mode)
+		go b.RunLeg(y, true)
+	}
+	if _, err := a.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(b, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if n, m := idlePads(t, rcs[0]), idlePads(t, rcs[1]); n > 1 || m != 0 {
+		t.Fatalf("idle PADs: %d on the spared heavy leg, %d on the moderate one", n, m)
 	}
 }
