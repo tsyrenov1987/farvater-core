@@ -300,7 +300,7 @@ func serveH2CAs(httpSrv *http.Server, h http.Handler, h2s *http2.Server) {
 			r.Header.Del("Upgrade")
 			r.Header.Del("Http2-Settings")
 			a := h1Asked{head: r.Method == http.MethodHead,
-				close: !r.ProtoAtLeast(1, 1) && !strings.EqualFold(r.Header.Get("Connection"), "keep-alive")}
+				close: !r.ProtoAtLeast(1, 1)} // kept, Go says "keep-alive" itself
 			if r.RequestURI == "*" { // nginx: 400, and the connection closed
 				a.close = true
 				s.h1Request(a)

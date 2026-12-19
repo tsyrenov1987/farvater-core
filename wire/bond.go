@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,10 +91,9 @@ type bondWire struct {
 	// bondLegRest): unix ms until when, and how long the rest was.
 	restTill, restFor []atomic.Int64
 
-	// A leg that let a UDP stream wait bondAnswerWait with no answer at all:
-	// its edge holds a request until the body starts, and the next streams
-	// on it are not made to wait (see DialPacket).
-	mute []atomic.Bool
+	// What each leg did with the last UDP stream asked of it, where that was
+	// not an answer in time: legHolds, legSilent (see DialPacket).
+	udp []atomic.Int32
 
 	// what the flows waited on chunks out of order, downstream (see kilvater.BondStats)
 	holes, holeMs, holeMax, oooMax, dup atomic.Int64
@@ -313,7 +313,7 @@ func newBond(s PathSpec) (Wire, error) {
 	}
 	return &bondWire{spec: s, legs: ws, stats: make([]legCount, len(ws)),
 		restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws)),
-		mute: make([]atomic.Bool, len(ws))}, nil
+		udp: make([]atomic.Int32, len(ws))}, nil
 }
 
 func (w *bondWire) ID() string           { return w.spec.ID }
@@ -436,51 +436,129 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 // the bonds handed out is the spared one and may be resting while the others
 // carry: a leg that is neither first, then a spared one, then a resting one,
 // and the next in line if a leg does not open (KV-11).
+//
+// A stream that opened is only asked for. A leg whose edge answers 403 or
+// 502 on a live connection would be taken there and the association die at
+// its first read, with the other legs never tried: a leg is taken once the
+// server has answered 200, which it does before it reads a byte of the
+// stream, and one that refuses rests (KV-R3).
+//
+// No answer within bondAnswerWait is not a refusal. It is a connection gone
+// quiet, or an edge that holds a request until its body starts, and the two
+// look the same from here. The stream is kept and the next legs are asked;
+// if none answers, the first one kept is handed out unanswered, as every
+// stream was before, and watched: 200 after the first datagram marks the leg
+// legHolds and its next streams are not made to wait, a refusal rests it. A
+// leg that stayed silent while another answered goes behind the others until
+// it answers. None of this touches the rest of a leg that has not answered:
+// that is the flows' word on it.
 func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	order := w.packetOrder()
+	sort.SliceStable(order, func(a, b int) bool {
+		return w.legUDP(order[a]) != legSilent && w.legUDP(order[b]) == legSilent
+	})
 	var last error
+	var kept PacketSession // the first stream left unanswered
+	keptLeg := -1
+	take := func(i int, s PacketSession) (PacketSession, error) {
+		if kept != nil && kept != s {
+			kept.Close()
+			w.setLegUDP(keptLeg, legSilent) // silent while another leg answered
+		}
+		return s, nil
+	}
 	for n, i := range order {
 		tctx, cancel := ctx, context.CancelFunc(func() {})
 		if n < len(order)-1 {
 			tctx, cancel = context.WithTimeout(ctx, bondPacketTry)
 		}
 		s, err := w.legs[i].DialPacket(tctx)
-		if err == nil {
-			// The stream is only asked for so far. A leg whose edge answers
-			// 403 or 502 on a live connection would be taken here and the
-			// association die at its first read, with the other legs never
-			// tried: the leg is taken once the server has answered 200, which
-			// it does before it reads a byte of the stream. An edge may hold
-			// the request until its body starts, though: a leg silent for
-			// bondAnswerWait is taken unanswered, as all were before, and
-			// its next streams do not wait (KV-R3).
-			if a, ok := s.(streamAnswer); ok && !(i < len(w.mute) && w.mute[i].Load()) {
-				actx, acancel := context.WithTimeout(ctx, bondAnswerWait)
-				err = a.answered(actx)
-				acancel()
-				if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-					if i < len(w.mute) {
-						w.mute[i].Store(true)
-					}
-					err = nil
-				}
+		cancel()
+		if err != nil {
+			last = err
+			if ctx.Err() != nil {
+				break // the flow gave up: no word on the leg
 			}
-			if err != nil {
+			w.rested(i, false)
+			continue
+		}
+		a, ok := s.(streamAnswer)
+		if !ok {
+			w.rested(i, true)
+			return take(i, s)
+		}
+		if w.legUDP(i) == legHolds {
+			go w.watchUnanswered(i, a)
+			return take(i, s)
+		}
+		actx, acancel := context.WithTimeout(ctx, bondAnswerWait)
+		err = a.answered(actx)
+		acancel()
+		switch {
+		case err == nil:
+			w.setLegUDP(i, 0)
+			w.rested(i, true)
+			return take(i, s)
+		case ctx.Err() != nil:
+			s.Close()
+			last = err
+		case errors.Is(err, context.DeadlineExceeded):
+			if kept == nil {
+				kept, keptLeg = s, i
+			} else {
 				s.Close()
 			}
+			last = err
+			continue
+		default: // refused, or the stream broke
+			s.Close()
+			last = err
+			w.rested(i, false)
+			continue
 		}
-		cancel()
-		if err == nil {
-			w.rested(i, true)
-			return s, nil
+		break
+	}
+	if kept != nil {
+		if ctx.Err() == nil {
+			go w.watchUnanswered(keptLeg, kept.(streamAnswer))
+			return kept, nil
 		}
-		last = err
-		if ctx.Err() != nil {
-			break // the flow gave up: no word on the leg
-		}
-		w.rested(i, false)
+		kept.Close()
 	}
 	return nil, last
+}
+
+// What a leg did with the last UDP stream asked of it (bondWire.udp).
+const (
+	legHolds  = 1 // answered 200 only after the first datagram: its edge holds requests
+	legSilent = 2 // gave no answer while another leg did
+)
+
+func (w *bondWire) legUDP(i int) int32 {
+	if i >= len(w.udp) {
+		return 0
+	}
+	return w.udp[i].Load()
+}
+
+func (w *bondWire) setLegUDP(i int, v int32) {
+	if i < len(w.udp) {
+		w.udp[i].Store(v)
+	}
+}
+
+// watchUnanswered waits for the answer to a stream handed out without one.
+// It ends with the stream: closing it settles the answer.
+func (w *bondWire) watchUnanswered(i int, a streamAnswer) {
+	err := a.answered(context.Background())
+	var se *H2StatusError
+	switch {
+	case err == nil:
+		w.setLegUDP(i, legHolds)
+	case errors.As(err, &se):
+		w.setLegUDP(i, 0)
+		w.rested(i, false)
+	}
 }
 
 // bondPacketTry is how long a leg has to open for UDP while another is left
@@ -488,7 +566,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 var bondPacketTry = 4 * time.Second
 
 // bondAnswerWait is how long a UDP stream waits for the server's answer
-// before the leg is taken without it. A refusal comes in one round trip.
+// before the next leg is asked. A refusal comes in one round trip.
 var bondAnswerWait = time.Second
 
 func (w *bondWire) packetOrder() []int {

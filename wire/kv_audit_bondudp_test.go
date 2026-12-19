@@ -159,11 +159,13 @@ func TestKilvaterPathFromQuery(t *testing.T) {
 }
 
 // KV-R3: an edge that holds a request until its body starts gives no answer
-// before the first datagram. Such a leg is not a refusing one: it is taken
-// after bondAnswerWait, does not rest, and its next streams do not wait.
+// before the first datagram. Such a leg is not a refusing one: with no leg
+// answering, the first is handed out unanswered and does not rest; once it
+// has answered after a datagram its next streams do not wait; and if it
+// refuses later, it rests and loses the mark.
 func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
 	defer func(d time.Duration) { bondAnswerWait = d }(bondAnswerWait)
-	bondAnswerWait = 200 * time.Millisecond
+	bondAnswerWait = 100 * time.Millisecond
 
 	key, hexKey := kilTestKey(t)
 	spec := kilTestSpec(hexKey)
@@ -181,54 +183,96 @@ func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
 		}
 		srv.ServeHTTP(w, r)
 	})
-	var ws []*kilWire
-	for range 2 {
+	refuse := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/connect" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	})
+	leg := func(h http.Handler) *kilWire {
 		kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
 			c, s := net.Pipe()
 			t.Cleanup(func() { c.Close(); s.Close() })
-			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: hold})
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
 			return c, nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ws = append(ws, kw)
+		return kw
 	}
-	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, 2),
-		restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2), mute: make([]atomic.Bool, 2)}
-	t.Cleanup(func() { w.Close() })
-	first := w.packetOrder()[0]
-
+	bond := func(hs ...http.Handler) *bondWire {
+		var ws []*kilWire
+		for _, h := range hs {
+			ws = append(ws, leg(h))
+		}
+		w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, len(ws)),
+			restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws)), udp: make([]atomic.Int32, len(ws))}
+		t.Cleanup(func() { w.Close() })
+		return w
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	t0 := time.Now()
+
+	// Every leg holds: the first is handed out with no answer.
+	w := bond(hold, hold)
+	first := w.packetOrder()[0]
 	ps, err := w.DialPacket(ctx)
 	if err != nil {
-		t.Fatalf("a leg that answers late was not taken: %v", err)
+		t.Fatalf("no leg taken though none refused: %v", err)
 	}
-	if took := time.Since(t0); took < bondAnswerWait || took > 4*bondAnswerWait {
-		t.Fatalf("the first stream took %v, want about %v", took, bondAnswerWait)
+	if w.resting(0) > 0 || w.resting(1) > 0 {
+		t.Fatalf("resting %v %v: silence is not a refusal", w.resting(0), w.resting(1))
 	}
-	if w.resting(first) > 0 || !w.mute[first].Load() {
-		t.Fatalf("leg %d: resting %v, mute %v; want it taken, not resting, and noted", first, w.resting(first), w.mute[first].Load())
-	}
-	// The stream is live: the first datagram starts the body, and the server
-	// answers then.
 	if err := ps.WritePacket([]byte("ping"), Target{Host: "192.0.2.1", Port: 9}); err != nil {
 		t.Fatalf("first datagram: %v", err)
 	}
-	if err := ps.(streamAnswer).answered(ctx); err != nil {
-		t.Fatalf("the answer after the first datagram: %v", err)
+	until("the leg that answered after a datagram is not noted", func() bool { return w.legUDP(first) == legHolds })
+	ps.Close()
+
+	// Its next stream does not wait: with a wait past the test's, it would not come.
+	bondAnswerWait = time.Minute
+	if ps, err = w.DialPacket(ctx); err != nil {
+		t.Fatalf("the next stream on a leg known to hold: %v", err)
 	}
 	ps.Close()
 
-	t0 = time.Now()
-	ps, err = w.DialPacket(ctx)
-	if err != nil {
+	// The edge starts to refuse: the stream handed out dies, the leg rests
+	// and is asked for its answer again.
+	w.legs[first].Close()
+	w.legs[first] = leg(refuse)
+	if ps, err = w.DialPacket(ctx); err != nil {
 		t.Fatal(err)
 	}
+	until("a leg that refused after holding does not rest", func() bool { return w.resting(first) > 0 && w.legUDP(first) == 0 })
 	ps.Close()
-	if took := time.Since(t0); took > bondAnswerWait/2 {
-		t.Fatalf("the next stream on the leg waited %v again", took)
+
+	// A leg silent while another answers: that one is taken, the silent one
+	// neither rests nor is asked first again.
+	bondAnswerWait = 100 * time.Millisecond
+	w = bond(hold, srv)
+	if ps, err = w.DialPacket(ctx); err != nil {
+		t.Fatal(err)
 	}
+	if err := ps.(streamAnswer).answered(ctx); err != nil {
+		t.Fatalf("the leg taken has not answered: %v", err)
+	}
+	ps.Close()
+	if w.legUDP(0) != legSilent || w.resting(0) > 0 || w.legUDP(1) != 0 {
+		t.Fatalf("leg 0: mark %d, resting %v; leg 1: mark %d; want leg 0 silent and not resting", w.legUDP(0), w.resting(0), w.legUDP(1))
+	}
+	bondAnswerWait = time.Minute
+	if ps, err = w.DialPacket(ctx); err != nil {
+		t.Fatalf("the silent leg was asked first again: %v", err)
+	}
+	ps.Close()
 }
