@@ -18,7 +18,20 @@ import (
 func TestBondLateLegDoesNotDialAgain(t *testing.T) {
 	old := bondIdle
 	bondIdle = 300 * time.Millisecond
-	defer func() { bondIdle = old }()
+	defer func() {
+		// A bond is buried after its leg is told, by its own goroutine: the
+		// last one is waited for, and its tomb goes with the test's bondIdle.
+		for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			bonds.mu.Lock()
+			if len(bonds.m) == 0 || time.Now().After(end) {
+				bonds.gone = map[string]bondTomb{}
+				bondIdle = old
+				bonds.mu.Unlock()
+				return
+			}
+			bonds.mu.Unlock()
+		}
+	}()
 	var dials atomic.Int32
 	s := klServer()
 	s.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
