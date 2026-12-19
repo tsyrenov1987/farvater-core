@@ -1,6 +1,7 @@
 package kilvater
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -577,7 +578,7 @@ func (se *session) detach(gen uint64, grace time.Duration, maxKept, maxBytes, ma
 
 // serve carries the session over one stream until the stream or the flow
 // ends. sent is where the client's copy of the target's bytes stops.
-func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reader, down io.Writer, ks *keyStat) {
+func (s *Server) serve(ctx context.Context, se *session, gen, sent uint64, upDone uint64, up io.Reader, down io.Writer, ks *keyStat) {
 	sh := NewShaper(down, s.Pad)
 	defer sh.Close()
 	// The first frame tells the client the flow is resumable and, on a
@@ -655,7 +656,7 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 				// goes out in the same record as the last bytes (KS-009).
 				sh.Close()
 				if sh.WriteDataThen(chunk, CloseFrames(CloseOK)) == nil {
-					ks.addDown(len(chunk))
+					ks.addDown(ctx, len(chunk))
 				}
 				close(downClosed)
 				return
@@ -664,7 +665,7 @@ func (s *Server) serve(se *session, gen, sent uint64, upDone uint64, up io.Reade
 				return
 			}
 			sent += uint64(len(chunk))
-			ks.addDown(len(chunk))
+			ks.addDown(ctx, len(chunk))
 		}
 	}()
 
@@ -719,7 +720,7 @@ loop:
 				}
 				break loop
 			}
-			ks.addUp(len(body))
+			ks.addUp(ctx, len(body))
 		case FrameFlowAck:
 			if off, ok := ParseAck(body); ok {
 				se.ack(off)

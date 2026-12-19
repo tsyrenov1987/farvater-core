@@ -33,9 +33,59 @@ type bondTable struct {
 	mu     sync.Mutex
 	m      map[string]*srvBond
 	perKey map[string]int // bonds in m by key label
+
+	// gone holds, for bondIdle, the bonds whose target ended or never
+	// answered: a leg of one that comes late (the legs of a new bond start
+	// apart, each with JoinCreate) is told so at once and does not make the
+	// bond and dial its target anew (KV-R6). They are apart from m: one that
+	// is over takes none of a key's bonds nor of bondMax. Its size is
+	// bounded: bury sweeps what has run out once per bondIdle, and past
+	// bondTombMax a bond is not kept.
+	gone  map[string]bondTomb
+	swept time.Time
 }
 
-var bonds = &bondTable{m: map[string]*srvBond{}, perKey: map[string]int{}}
+// bondTomb is what is kept of a bond that is over: the CLOSE code its late
+// legs get, and until when.
+type bondTomb struct {
+	code byte
+	till time.Time
+}
+
+// bondTombMax caps the bonds remembered as over.
+const bondTombMax = bondMax
+
+var bonds = &bondTable{m: map[string]*srvBond{}, perKey: map[string]int{}, gone: map[string]bondTomb{}}
+
+// bury drops sb as drop does and, if it was still there, remembers it as
+// over for bondIdle; under mu.
+func (t *bondTable) bury(key string, sb *srvBond, code byte, now time.Time) {
+	if !t.drop(key, sb) {
+		return // idled out, or a test emptied the table: no leg is on its way
+	}
+	if now.Sub(t.swept) >= bondIdle {
+		for k, tb := range t.gone {
+			if !now.Before(tb.till) {
+				delete(t.gone, k)
+			}
+		}
+		t.swept = now
+	}
+	if len(t.gone) < bondTombMax {
+		t.gone[key] = bondTomb{code: code, till: now.Add(bondIdle)}
+	}
+}
+
+// buried reports whether the bond under key is over, and the CLOSE code for
+// a leg that asks for it; under mu.
+func (t *bondTable) buried(key string, now time.Time) (byte, bool) {
+	tb, ok := t.gone[key]
+	if ok && !now.Before(tb.till) {
+		delete(t.gone, key)
+		ok = false
+	}
+	return tb.code, ok
+}
 
 // drop removes sb from the table if it is still there; under mu.
 func (t *bondTable) drop(key string, sb *srvBond) bool {
@@ -80,6 +130,16 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 	sb := bonds.m[key]
 	creator := false
 	if sb == nil {
+		if code, over := bonds.buried(key, time.Now()); over {
+			bonds.mu.Unlock()
+			why := "nobond"
+			if code == 1 {
+				why = "dial" // as the legs that waited for the dial were told
+			}
+			s.Metrics.bondRefused(route, why)
+			down.Write(CloseFrames(code))
+			return
+		}
 		if flags&JoinCreate == 0 || len(bonds.m) >= bondMax ||
 			(s.BondMaxPerKey > 0 && bonds.perKey[label] >= s.BondMaxPerKey) {
 			why := "nobond" // a rejoin to a bond that is gone (ended, idled out, a restart)
@@ -142,9 +202,10 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 // bondTarget dials the bond's target and pumps it to and from the bond until
 // both directions end, then drops the bond.
 func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
+	code := byte(2) // what a late leg is told: no such bond
 	defer func() {
 		bonds.mu.Lock()
-		bonds.drop(key, sb)
+		bonds.bury(key, sb, code, time.Now())
 		bonds.mu.Unlock()
 	}()
 	dial := s.dialer().DialContext
@@ -157,6 +218,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	if err != nil {
 		s.log("bond dial %s: %v", addr, err)
 		s.Metrics.dialFailed(err)
+		code = 1
 		close(sb.ready)
 		sb.b.Abort(1, err)
 		s.Metrics.bondEnd(sb.b.Stats())
@@ -166,7 +228,10 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	sb.ok = true
 	close(sb.ready)
 	b := sb.b
-	go func() { <-b.quit; remote.Close() }() // the bond ended: free the target
+	// ctx ends with the bond: a pump held by the key's rate lets go then.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	go func() { <-b.quit; cancel(); remote.Close() }() // the bond ended: free the target
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -219,7 +284,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 					remote.Close()
 					return
 				}
-				ks.addDown(n)
+				ks.addDown(ctx, n)
 			}
 			if err != nil {
 				b.CloseWrite()
@@ -243,7 +308,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 					b.Abort(1, werr)
 					return
 				}
-				ks.addUp(n)
+				ks.addUp(ctx, n)
 				select { // the wait runs from when the target took it
 				case upMoved <- struct{}{}:
 				default:

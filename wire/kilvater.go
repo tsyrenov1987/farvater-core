@@ -383,14 +383,16 @@ func (w *kilWire) remember(path string, resp *http.Response) {
 
 // readPage reads a page answered in full and lists the assets to fetch.
 func (w *kilWire) readPage(resp *http.Response) ([]pageAsset, error) {
-	var err error
 	var body io.Reader = resp.Body
 	switch resp.Header.Get("Content-Encoding") {
 	case "":
 	case "gzip":
-		if body, err = gzip.NewReader(resp.Body); err != nil {
+		gr, err := gzip.NewReader(resp.Body)
+		if err != nil {
 			return nil, err
 		}
+		defer gr.Close()
+		body = gr
 	case "br": // browserHeaders offers br and zstd, and a CDN edge takes the offer
 		body = brotli.NewReader(resp.Body)
 	case "zstd":

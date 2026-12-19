@@ -140,7 +140,7 @@ func TestSessionResumeAndGrace(t *testing.T) {
 
 	// The client took 4 of the 6 bytes before the cut.
 	b := openStream(func(up io.Reader, down io.Writer) {
-		srv.resume(AppendResume(nil, testSID, 4)[1:], "k", up, down, nil)
+		srv.resume(context.Background(), AppendResume(nil, testSID, 4)[1:], "k", up, down, nil)
 	})
 	if typ, body := b.next(t); typ != FrameFlowAck || !bytes.Equal(body, AckBody(4)) {
 		t.Fatalf("resumed stream opens with %d %x, want ACK 4", typ, body)
@@ -162,7 +162,7 @@ func TestSessionResumeAndGrace(t *testing.T) {
 
 	// Another key cannot take the session over.
 	c := openStream(func(up io.Reader, down io.Writer) {
-		srv.resume(AppendResume(nil, testSID, 4)[1:], "other", up, down, nil)
+		srv.resume(context.Background(), AppendResume(nil, testSID, 4)[1:], "other", up, down, nil)
 	})
 	if typ, body := c.next(t); typ != FrameClose || len(body) != 1 || body[0] != CloseGone {
 		t.Fatalf("a stranger's resume got %d %x, want CLOSE gone", typ, body)
@@ -177,7 +177,7 @@ func TestSessionResumeAndGrace(t *testing.T) {
 		t.Fatalf("stats after the grace %+v, want nothing kept and one lost", rs)
 	}
 	d := openStream(func(up io.Reader, down io.Writer) {
-		srv.resume(AppendResume(nil, testSID, 16)[1:], "k", up, down, nil)
+		srv.resume(context.Background(), AppendResume(nil, testSID, 16)[1:], "k", up, down, nil)
 	})
 	if typ, _ := d.next(t); typ != FrameClose {
 		t.Fatalf("resume of a dropped session got %d, want CLOSE", typ)
@@ -218,7 +218,7 @@ func TestSessionStaleStreamCannotWrite(t *testing.T) {
 		t.Fatalf("frame %d after the dial, want ACK", typ)
 	}
 	b := openStream(func(up io.Reader, down io.Writer) {
-		srv.resume(AppendResume(nil, testSID, 0)[1:], "k", up, down, nil)
+		srv.resume(context.Background(), AppendResume(nil, testSID, 0)[1:], "k", up, down, nil)
 	})
 	WriteFrame(b.upW, FrameData, []byte("new"))
 	got := make([]byte, 3)

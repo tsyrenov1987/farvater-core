@@ -114,8 +114,11 @@ func chromeMajorAt(now time.Time) int {
 	return min(v, max(tlsVerifiedMajor, int(verifiedThrough.Load()))+chromeAhead)
 }
 
-func chromeUA() string {
-	v := strconv.Itoa(chromeMajor())
+func chromeUA() string { return chromeUAFor(chromeMajor()) }
+
+// chromeUAFor is the User-Agent of Chrome of major v.
+func chromeUAFor(major int) string {
+	v := strconv.Itoa(major)
 	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + v + ".0.0.0 Safari/537.36"
 }
 
@@ -154,8 +157,8 @@ func uaCHFor(brand string, v int) string {
 // browser (KV-10). Edge differs from Chrome in the two headers that name it.
 func browserHeadersAs(h http.Header, variant, fp string) {
 	if strings.EqualFold(fp, "edge") {
-		v := chromeMajor()
-		setIfAbsent(h, "User-Agent", chromeUA()+" Edg/"+strconv.Itoa(v)+".0.0.0")
+		v := chromeMajor() // read once: the two versions in the name are one (KV-R6)
+		setIfAbsent(h, "User-Agent", chromeUAFor(v)+" Edg/"+strconv.Itoa(v)+".0.0.0")
 		setIfAbsent(h, "Sec-CH-UA", uaCHFor("Microsoft Edge", v))
 	}
 	browserHeaders(h, variant)

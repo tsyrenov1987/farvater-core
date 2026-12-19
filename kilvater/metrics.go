@@ -94,22 +94,22 @@ func (ks *keyStat) windowBytes(now time.Time, win time.Duration) int64 {
 	return total - ks.winBase
 }
 
-func (ks *keyStat) addUp(n int) {
+func (ks *keyStat) addUp(ctx context.Context, n int) {
 	if ks == nil {
 		return
 	}
 	ks.up.Add(int64(n))
 	ks.m.upBytes.Add(int64(n))
-	pace(&ks.pace.up, n)
+	pace(ctx, &ks.pace.up, n)
 }
 
-func (ks *keyStat) addDown(n int) {
+func (ks *keyStat) addDown(ctx context.Context, n int) {
 	if ks == nil {
 		return
 	}
 	ks.down.Add(int64(n))
 	ks.m.downBytes.Add(int64(n))
-	pace(&ks.pace.down, n)
+	pace(ctx, &ks.pace.down, n)
 }
 
 // NewMetrics makes a metrics sink. v, if given, supplies the replay-hit count

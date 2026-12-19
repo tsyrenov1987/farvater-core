@@ -320,7 +320,7 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 		return
 	}
 	if f.body[0] == NetResume {
-		s.resume(f.body[1:], label, up, down, ks)
+		s.resume(ctx, f.body[1:], label, up, down, ks)
 		return
 	}
 	addr, rest, err := ParseAddr(f.body[1:])
@@ -365,12 +365,12 @@ func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io
 		se.close()
 		return
 	}
-	s.serve(se, gen, 0, upDone, up, down, ks)
+	s.serve(ctx, se, gen, 0, upDone, up, down, ks)
 }
 
 // resume continues a session on a new stream. A session only ever answers the
 // key that opened it.
-func (s *Server) resume(body []byte, label string, up io.Reader, down io.Writer, ks *keyStat) {
+func (s *Server) resume(ctx context.Context, body []byte, label string, up io.Reader, down io.Writer, ks *keyStat) {
 	if len(body) < SessionIDLen+8 {
 		down.Write(CloseFrames(CloseGone))
 		return
@@ -391,7 +391,7 @@ func (s *Server) resume(body []byte, label string, up io.Reader, down io.Writer,
 		return
 	}
 	s.sess.resumed.Add(1)
-	s.serve(se, gen, from, upDone, up, down, ks)
+	s.serve(ctx, se, gen, from, upDone, up, down, ks)
 }
 
 func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Writer, ks *keyStat) {
@@ -457,7 +457,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 					cancel()
 					return
 				}
-				ks.addUp(len(body))
+				ks.addUp(ctx, len(body))
 			case FramePad:
 			case FrameClose:
 				return
@@ -481,7 +481,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 					cancel()
 					return
 				}
-				ks.addDown(n)
+				ks.addDown(ctx, n)
 			}
 			if err != nil {
 				sh.Close() // stop idle PAD so CLOSE is the last frame
@@ -531,7 +531,11 @@ var udpAssocIdle = 2 * time.Minute
 // address here too. Each datagram is its own frame, so message boundaries are
 // kept across the tunnel; the shaper, which reshapes a byte stream, is not used.
 func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Writer, ks *keyStat) {
-	remote, err := s.dialer().DialContext(ctx, "udp", addr)
+	dial := s.dialer().DialContext
+	if s.Dial != nil {
+		dial = s.Dial
+	}
+	remote, err := dial(ctx, "udp", addr)
 	if err != nil {
 		s.log("dial udp %s: %v", addr, err)
 		s.Metrics.dialFailed(err)
@@ -580,7 +584,7 @@ func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Wri
 					cancel()
 					return
 				}
-				ks.addUp(len(body))
+				ks.addUp(ctx, len(body))
 			case FramePad:
 			case FrameClose:
 				cancel() // UDP has no half-close: end both ways
@@ -609,7 +613,7 @@ func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Wri
 						cancel()
 						return
 					}
-					ks.addDown(n)
+					ks.addDown(ctx, n)
 				}
 			}
 			if err != nil {

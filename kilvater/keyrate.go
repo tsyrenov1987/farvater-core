@@ -1,6 +1,7 @@
 package kilvater
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,14 +81,30 @@ func (kp *keyPace) set(bps int64) {
 
 // pace holds the caller for what n bytes cost at the key's rate. The wait is
 // slept in steps: a rate that is changed or lifted meanwhile lets go of those
-// already waiting under the old one.
-func pace(at *atomic.Pointer[pacer], n int) {
+// already waiting under the old one. It ends at once when ctx does: a stream
+// whose client has gone must not keep its place in the key's stream limit
+// for the rest of a wait of up to pacerMaxWait (KV-R6).
+func pace(ctx context.Context, at *atomic.Pointer[pacer], n int) {
 	p := at.Load()
 	if p == nil || n <= 0 {
 		return
 	}
-	for d := p.take(n, time.Now()); d > 0 && at.Load() == p; d -= pacerStep {
-		time.Sleep(min(d, pacerStep))
+	d := p.take(n, time.Now())
+	if d <= 0 || ctx.Err() != nil {
+		return
+	}
+	t := time.NewTimer(min(d, pacerStep))
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if d -= pacerStep; d <= 0 || at.Load() != p {
+			return
+		}
+		t.Reset(min(d, pacerStep))
 	}
 }
 

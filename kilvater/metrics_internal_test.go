@@ -1,6 +1,7 @@
 package kilvater
 
 import (
+	"context"
 	"crypto/rand"
 	"io"
 	"net/http"
@@ -109,8 +110,8 @@ func TestMetricsMaxBytesWindow(t *testing.T) {
 	if !ok {
 		t.Fatal("a fresh key was refused")
 	}
-	ks.addUp(60)
-	ks.addDown(60)
+	ks.addUp(context.Background(), 60)
+	ks.addDown(context.Background(), 60)
 	m.closeStream(ks)
 	if _, ok := srv.admit(id, t0.Add(30*time.Minute)); ok {
 		t.Fatal("over the cap inside the window: should be refused")
@@ -119,7 +120,7 @@ func TestMetricsMaxBytesWindow(t *testing.T) {
 	if !ok {
 		t.Fatal("a new window began: should be allowed")
 	}
-	ks.addDown(99)
+	ks.addDown(context.Background(), 99)
 	m.closeStream(ks)
 	if _, ok := srv.admit(id, t0.Add(62*time.Minute)); !ok {
 		t.Fatal("99 of 100 in the new window: should be allowed")
