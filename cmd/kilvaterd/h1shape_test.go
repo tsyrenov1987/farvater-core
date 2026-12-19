@@ -241,3 +241,31 @@ func TestH1ShaperFollowsBodies(t *testing.T) {
 		}
 	}
 }
+
+// The pages nginx writes for what it refuses before a handler, as read off
+// nginx 1.31.8 on a raw socket (19.12.2026; server_tokens and charset aside):
+// a header past the buffers is a 400 with a page of its own.
+func TestNginxRefusalPages(t *testing.T) {
+	now := time.Date(2026, 12, 19, 23, 33, 58, 0, time.UTC)
+	page := func(title, heading, note string) string {
+		return "<html>\r\n<head><title>" + title + "</title></head>\r\n<body>\r\n<center><h1>" + heading + "</h1></center>\r\n" +
+			note + "<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+	}
+	for _, c := range []struct {
+		code         int
+		status, body string
+	}{
+		{431, "400 Bad Request", page("400 Request Header Or Cookie Too Large", "400 Bad Request", "<center>Request Header Or Cookie Too Large</center>\r\n")},
+		{414, "414 Request-URI Too Large", page("414 Request-URI Too Large", "414 Request-URI Too Large", "")},
+		{501, "501 Not Implemented", page("501 Not Implemented", "501 Not Implemented", "")},
+		{413, "413 Request Entity Too Large", page("413 Request Entity Too Large", "413 Request Entity Too Large", "")},
+		{400, "400 Bad Request", nginx400Body},
+		{417, "400 Bad Request", nginx400Body},
+	} {
+		want := "HTTP/1.1 " + c.status + "\r\nServer: nginx\r\nDate: Sat, 19 Dec 2026 23:33:58 GMT\r\nContent-Type: text/html\r\nContent-Length: " +
+			strconv.Itoa(len(c.body)) + "\r\nConnection: close\r\n\r\n" + c.body
+		if got := string(appendNginxRefusal(nil, c.code, now)); got != want {
+			t.Errorf("%d:\n got %q\nwant %q", c.code, got, want)
+		}
+	}
+}
