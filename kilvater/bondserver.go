@@ -93,6 +93,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 		}
 		sb = &srvBond{label: label, b: NewBond(), ready: make(chan struct{})}
 		sb.b.OnLegEnd = s.Metrics.bondLegEnd
+		sb.b.Pad = s.Pad
 		bonds.m[key] = sb
 		bonds.perKey[label]++
 		creator = true

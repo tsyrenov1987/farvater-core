@@ -18,7 +18,9 @@ func ja4Of(t *testing.T, fp string) string {
 
 // chromeJA4 is what a real Chrome 157.0.8103.78 on macOS sent to
 // tools/ja4cap on 2026-11-14: eighteen handshakes, one value. JA4 sorts
-// ciphers and extensions, so Chrome's shuffling does not move it.
+// ciphers and extensions, so Chrome's shuffling does not move it. Chrome
+// 159.0.8154.108 on macOS sent the same on 2026-12-19, with the same
+// trust_anchors body (tlsVerifiedMajor in browser.go follows these checks).
 const chromeJA4 = "t13d1517h2_8daaf6152771_cb7bf5808d99"
 
 // The chrome profile must hash to what the browser itself sends. When this

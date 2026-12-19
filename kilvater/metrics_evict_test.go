@@ -1,0 +1,69 @@
+package kilvater
+
+import (
+	"testing"
+	"time"
+)
+
+// Without an allow list every made-up id is a "mac" refusal of its own. A
+// flood of them, each sent as often as it likes, must not push out a key
+// that keeps failing, nor keep one that starts failing later from getting a
+// label, nor change the labels faster than one in failEvictEvery (KV-12.4).
+func TestMetricsFailLabelsGiveWaySlowly(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0)
+	m := NewMetrics(nil)
+	m.now = func() time.Time { return clock }
+	id := func(i int, salt byte) Identity {
+		return Identity{V2: true, KeyID: KeyID{byte(i), byte(i >> 8), salt}}
+	}
+	real, late := id(0, 'r'), id(0, 'l')
+	m.authFailKey(real, FailMAC)
+	for r := 0; r < 2; r++ {
+		for i := 0; i < 600; i++ {
+			m.authFailKey(id(i, 'f'), FailMAC)
+		}
+	}
+	labels := func() map[string]int64 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		out := map[string]int64{}
+		for k, v := range m.fails {
+			out[k.key] += v
+		}
+		return out
+	}
+	// 512 labels were free for the first 512 ids; of the 89 after them one
+	// took the oldest label's place — the real key's, refused first — and the
+	// rest went to "other" with it
+	got := labels()
+	if len(got) != maxFailLabels+1 {
+		t.Fatalf("%d labels, want %d and other", len(got)-1, maxFailLabels)
+	}
+	if _, ok := got[real.Label()]; ok {
+		t.Fatal("the label refused longest ago was not the one given up")
+	}
+	var total int64
+	for _, v := range got {
+		total += v
+	}
+	if total != 1201 {
+		t.Fatalf("labels add up to %d refusals, want 1201: a label given up lost its count", total)
+	}
+	// a key that starts failing now waits out the minute under "other" …
+	m.authFailKey(late, FailMAC)
+	if _, ok := labels()[late.Label()]; ok {
+		t.Fatal("two labels changed hands within failEvictEvery")
+	}
+	// … and then has its label, and keeps it and its count through a flood
+	// for as long as it goes on failing
+	clock = clock.Add(failEvictEvery)
+	m.authFailKey(late, FailMAC)
+	for min := 0; min < 3*maxFailLabels; min++ {
+		clock = clock.Add(failEvictEvery)
+		m.authFailKey(id(min, 'g'), FailMAC)
+		m.authFailKey(late, FailMAC)
+	}
+	if got := labels(); got[late.Label()] != int64(1+3*maxFailLabels) || len(got) != maxFailLabels+1 {
+		t.Fatalf("the failing key's label counts %d of %d refusals, %d labels", got[late.Label()], 1+3*maxFailLabels, len(got)-1)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	mrand "math/rand/v2"
 	"sort"
 	"strings"
 	"sync"
@@ -169,6 +170,39 @@ type bondLeg struct {
 	hedges int    // copies of a held-up head it carried
 	retx   int    // chunks it carried again after another leg lost them
 	end    string // why it ended (the first cause)
+
+	pad   PadMode // how its records are sized (bondRecord)
+	early int     // SEQs still counted as the opening of a stream; the writer's own
+}
+
+// bondRecord is what a leg writes for one frame: the frame and, unless the
+// mode is PadOff, a PAD after it in the same Write when the frame alone would
+// give a size away (KV-07). A small SEQ among a leg's first earlyWrites
+// carries what the opening of a flow carries (an inner ClientHello,
+// ServerHello, Finished) and is padded as Shaper pads it — every SEQ uses
+// the count up, as every write does a Shaper's, so a short tail deep in a
+// bulk flow is not taken for an opening; an ACK is 28 bytes and a FIN 12,
+// always, and gets a random 16–143.
+func bondRecord(mode PadMode, early *int, typ byte, body []byte) []byte {
+	pad := 0
+	if mode != PadOff {
+		switch typ {
+		case FrameSeq:
+			if *early > 0 {
+				*early--
+				if n := len(body) - 8; n <= earlyMax {
+					pad = earlyPadSize(n)
+				}
+			}
+		case FrameAck, FrameFin:
+			pad = 16 + mrand.IntN(128)
+		}
+	}
+	b := AppendFrame(make([]byte, 0, len(body)+pad+8), typ, body)
+	if pad > 0 {
+		b = AppendFrame(b, FramePad, make([]byte, pad))
+	}
+	return b
 }
 
 // legMark is a chunk given to a leg, and where it ends in the leg's count.
@@ -188,6 +222,10 @@ type Bond struct {
 	legs map[*bondLeg]struct{}
 
 	ackNoLeg bool // tests: ACK as an end without [leg] does
+
+	// Pad is how the records of a leg run without a mode of its own are sized
+	// (RunLegPad has the rule). Set before the first leg runs.
+	Pad      PadMode
 	answered bool // the far end has answered on some leg (Answered)
 
 	// sending
@@ -600,7 +638,17 @@ func (b *Bond) RunLegNamed(rw io.ReadWriteCloser, accept bool, name string) bool
 
 // RunLegSpare is RunLegNamed for a leg that may be one to spare (JoinSpare).
 func (b *Bond) RunLegSpare(rw io.ReadWriteCloser, accept bool, name string, spare bool) bool {
-	l := &bondLeg{rw: rw, cap: bondLegCapInit, ackDue: accept, done: make(chan struct{}), name: name, spare: spare}
+	return b.RunLegPad(rw, accept, name, spare, b.Pad)
+}
+
+// RunLegPad is RunLegSpare for a leg with a padding mode of its own: the legs
+// of one bond go over different routes, and each is sized as its route's
+// streams are. In every mode but PadOff the leg's first small SEQs go out
+// with a PAD the way a Shaper pads the opening of a stream, and an ACK or FIN
+// never goes as a record of its own fixed size. One-sided: every bond's
+// reader skips PAD, and has since bonds began.
+func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare bool, pad PadMode) bool {
+	l := &bondLeg{rw: rw, cap: bondLegCapInit, ackDue: accept, done: make(chan struct{}), name: name, spare: spare, pad: pad, early: earlyWrites}
 	b.mu.Lock()
 	l.since = b.now()
 	if b.closed {
@@ -1087,7 +1135,7 @@ func (b *Bond) writer(l *bondLeg) {
 		}
 		l.writing = b.now()
 		b.mu.Unlock()
-		err := WriteFrame(l.rw, typ, body)
+		_, err := l.rw.Write(bondRecord(l.pad, &l.early, typ, body))
 		b.mu.Lock()
 		l.writing = time.Time{}
 		b.mu.Unlock()

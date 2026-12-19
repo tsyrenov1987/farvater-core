@@ -55,12 +55,20 @@ func TestIsDirectCoversSubdomainsOnly(t *testing.T) {
 // flow that touched it would leave a receipt.
 func directBoard(t *testing.T, direct ...string) (*Switchboard, string) {
 	t.Helper()
+	return directBoardLog(t, nil, direct...)
+}
+
+// directBoardLog is directBoard with the board's log set before it starts:
+// set after, it raced with the goroutines the board already runs.
+func directBoardLog(t *testing.T, logf func(string, ...any), direct ...string) (*Switchboard, string) {
+	t.Helper()
 	cat, err := catalogue.Parse([]byte("vless://00000000-0000-0000-0000-000000000000@127.0.0.1:9?security=tls&sni=example.com&type=tcp#dead"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := DefaultConfig()
 	cfg.Direct = direct
+	cfg.Log = logf
 	s, err := New(cfg, cat)
 	if err != nil {
 		t.Fatal(err)
@@ -149,10 +157,9 @@ func TestDirectFlowThatCannotDialGoesOverThePaths(t *testing.T) {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
-	s, addr := directBoard(t, "localhost")
 	var logged []string
 	var mu sync.Mutex
-	s.cfg.Log = func(f string, a ...any) { mu.Lock(); logged = append(logged, fmt.Sprintf(f, a...)); mu.Unlock() }
+	s, addr := directBoardLog(t, func(f string, a ...any) { mu.Lock(); logged = append(logged, fmt.Sprintf(f, a...)); mu.Unlock() }, "localhost")
 	if _, status := socksTo(t, addr, "localhost", port); status != 0 {
 		t.Fatalf("reply status %d, want 0 (taken over the paths)", status)
 	}

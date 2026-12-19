@@ -2,6 +2,7 @@ package wire
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,25 @@ func TestChromeUACHIsChromes(t *testing.T) {
 	}
 }
 
+// A subscription that says a later Chrome still sends this build's hello
+// lifts the ceiling; one about another build's hello, or a wild number, does
+// not.
+func TestVerifiedThroughLiftsTheCeiling(t *testing.T) {
+	defer verifiedThrough.Store(0)
+	far := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, v := range []string{"", "166", "158-166", "159-159", "159-900", "159-x", strconv.Itoa(tlsVerifiedMajor+1) + "-166"} {
+		VerifiedThrough(v)
+		if got := chromeMajorAt(far); got != tlsVerifiedMajor+chromeAhead {
+			t.Fatalf("cvok=%q moved the ceiling to %d", v, got)
+		}
+	}
+	VerifiedThrough(strconv.Itoa(tlsVerifiedMajor) + "-166")
+	VerifiedThrough(strconv.Itoa(tlsVerifiedMajor) + "-162") // never back down
+	if got := chromeMajorAt(far); got != 166+chromeAhead {
+		t.Fatalf("ceiling %d, want %d", got, 166+chromeAhead)
+	}
+}
+
 func TestChromeMajorFollowsTheCalendar(t *testing.T) {
 	day := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 12, 0, 0, 0, time.UTC) }
 	for _, c := range []struct {
@@ -35,8 +55,14 @@ func TestChromeMajorFollowsTheCalendar(t *testing.T) {
 		{day(2026, 11, 3), 157},  // Chrome 157 stable
 		{day(2026, 11, 16), 157}, // 13 days on
 		{day(2026, 11, 17), 158}, // two weeks on
-		{day(2027, 1, 12), 162},
-		{day(2035, 1, 1), 183}, // a clock far ahead is held to a year past the anchor
+		{day(2026, 12, 7), 158},  // 159 took three weeks
+		{day(2026, 12, 19), 159}, // 160 is out to under 1% (early stable)
+		{day(2027, 1, 5), 160},
+		{day(2027, 2, 2), 162},
+		{day(2027, 2, 15), 162},
+		{day(2027, 2, 16), 163},                           // past the days known: every two weeks
+		{day(2027, 3, 2), tlsVerifiedMajor + chromeAhead}, // no further than the handshake was checked (KV-10)
+		{day(2035, 1, 1), tlsVerifiedMajor + chromeAhead},
 	} {
 		if got := chromeMajorAt(c.at); got != c.want {
 			t.Errorf("%s: Chrome %d, want %d", c.at.Format(time.DateOnly), got, c.want)

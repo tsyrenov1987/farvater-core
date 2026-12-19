@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"net"
 	"sync"
 	"time"
 
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // The server side of the HTTP/2 fingerprint, the counterpart of the client
@@ -59,7 +61,7 @@ func nginxH2Server(idle time.Duration) *http2.Server {
 		IdleTimeout:                  idle,
 		MaxConcurrentStreams:         128,           // SETTINGS_MAX_CONCURRENT_STREAMS
 		MaxUploadBufferPerStream:     65536,         // SETTINGS_INITIAL_WINDOW_SIZE
-		MaxReadFrameSize:             1<<24 - 1,      // SETTINGS_MAX_FRAME_SIZE (16777215)
+		MaxReadFrameSize:             1<<24 - 1,     // SETTINGS_MAX_FRAME_SIZE (16777215)
 		MaxUploadBufferPerConnection: math.MaxInt32, // WINDOW_UPDATE grows the window to 2^31-1
 		// nginx uses RFC 7540 priorities and so does not send
 		// SETTINGS_NO_RFC7540_PRIORITIES; Go's default RFC 9218 scheduler does.
@@ -107,13 +109,14 @@ type settingsShaper struct {
 	mu   sync.Mutex
 	done bool
 	buf  []byte
+	hdr  headerShaper
 }
 
 func (s *settingsShaper) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.done {
-		return s.Conn.Write(p)
+		return s.writeFrames(p)
 	}
 	s.buf = append(s.buf, p...)
 	if s.buf[0] != 0 {
@@ -139,11 +142,30 @@ func (s *settingsShaper) Write(p []byte) (int, error) {
 	} else {
 		out = append(out, s.buf[:9+n]...) // not what we expected: leave it be
 	}
-	out = append(out, s.buf[9+n:]...) // anything coalesced after it, unchanged
+	rest, err := s.hdr.frames(s.buf[9+n:]) // anything coalesced after it
+	if err != nil {
+		return 0, err
+	}
+	out = append(out, rest...)
 	s.buf = nil
 	s.done = true
 	if _, err := s.Conn.Write(out); err != nil {
 		return 0, err
+	}
+	return len(p), nil
+}
+
+// writeFrames is Write once the SETTINGS frame has passed: the frames go out
+// as they are but for the header blocks (see headerShaper).
+func (s *settingsShaper) writeFrames(p []byte) (int, error) {
+	out, err := s.hdr.frames(p)
+	if err != nil {
+		return 0, err
+	}
+	if len(out) > 0 {
+		if _, err := s.Conn.Write(out); err != nil {
+			return 0, err
+		}
 	}
 	return len(p), nil
 }
@@ -154,6 +176,7 @@ func (s *settingsShaper) passThrough(p []byte) (int, error) {
 	out := s.buf
 	s.buf = nil
 	s.done = true
+	s.hdr.raw = true
 	if _, err := s.Conn.Write(out); err != nil {
 		return 0, err
 	}
@@ -177,4 +200,244 @@ func reorderSettings(payload []byte) []byte {
 	}
 	out := []byte{byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body)), h2FrameSettings, 0, 0, 0, 0, 0}
 	return append(out, body...)
+}
+
+// headerShaper rewrites the header blocks of the server's frames the way nginx
+// writes them (KV-06). Go's server sends a response's headers sorted by name
+// with content-length and date last, and names them from a dynamic table it
+// keeps filling; a visitor without a key gets those bytes for a page of the
+// decoy and can tell them from any nginx's. nginx 1.26.3 serving the same
+// files (measured on the frame bytes, 2026-12-19) sends
+//
+//	:status, server, date, content-type, content-length, last-modified,
+//	location, then etag, expires, cache-control, content-range, accept-ranges
+//
+// each as a literal with incremental indexing over the static name (0x40|idx)
+// for the first seven and as a literal with a new name (0x00) for the rest,
+// never an index into the dynamic table, values Huffman-coded when that is
+// shorter, content-length as plain digits, and a status outside the static
+// table as 0x48 with three digits. The shaper decodes each block Go wrote and
+// writes it again that way; every other frame passes through untouched, and
+// a write with no header block in it without a copy.
+type headerShaper struct {
+	raw   bool   // not HTTP/2 (an HTTP/1.1 response): pass everything
+	skip  int    // bytes of the frame under way that pass as they are
+	fr    []byte // a frame header, or a whole HEADERS/CONTINUATION, being gathered
+	block []byte // the header block so far (HEADERS and its CONTINUATIONs)
+	open  bool   // inside a header block that END_HEADERS has not closed
+	head  [5]byte
+	dec   *hpack.Decoder
+}
+
+const (
+	h2FrameHeaders      = 0x1
+	h2FrameContinuation = 0x9
+	h2FramePushPromise  = 5
+	h2FlagEndStream     = 0x1
+	h2FlagEndHeaders    = 0x4
+	h2FlagPadded        = 0x8
+	h2FlagPriority      = 0x20
+	h2MaxHeaderFrame    = 16384
+)
+
+var errHeaderShape = errors.New("kilvaterd: a header frame the shaper cannot rewrite")
+
+// frames takes the next bytes the server writes and returns what goes on the
+// wire for them: p itself while no header block is in them, so the tunnel's
+// DATA frames are not copied.
+func (h *headerShaper) frames(p []byte) ([]byte, error) {
+	if h.raw {
+		return p, nil
+	}
+	var out []byte
+	mark := 0 // p[mark:pos] is passing as it is and is not in out yet
+	at := -1  // where in p the frame being gathered began; -1: in an earlier write
+	for pos := 0; pos < len(p); {
+		if h.skip > 0 {
+			n := min(h.skip, len(p)-pos)
+			pos, h.skip = pos+n, h.skip-n
+			continue
+		}
+		if len(h.fr) == 0 {
+			at = pos
+		}
+		need := 9
+		if len(h.fr) >= 9 {
+			need = 9 + (int(h.fr[0])<<16 | int(h.fr[1])<<8 | int(h.fr[2]))
+		}
+		n := min(need-len(h.fr), len(p)-pos)
+		h.fr = append(h.fr, p[pos:pos+n]...)
+		pos += n
+		if len(h.fr) < 9 {
+			break
+		}
+		size, typ, flags := int(h.fr[0])<<16|int(h.fr[1])<<8|int(h.fr[2]), h.fr[3], h.fr[4]
+		if (typ == h2FrameContinuation) != h.open && (typ == h2FrameContinuation || h.open) {
+			return nil, errHeaderShape
+		}
+		if typ == h2FramePushPromise {
+			return nil, errHeaderShape // a block from the same encoder that this does not read
+		}
+		if typ != h2FrameHeaders && typ != h2FrameContinuation {
+			if at < 0 { // its first bytes were held back from an earlier write
+				out, mark = append(out, h.fr...), pos
+			}
+			h.skip, h.fr = size, h.fr[:0]
+			continue
+		}
+		if len(h.fr) < 9+size {
+			continue
+		}
+		if at >= 0 {
+			out = append(out, p[mark:at]...)
+		}
+		mark = pos
+		if typ == h2FrameHeaders {
+			if flags&(h2FlagPadded|h2FlagPriority) != 0 {
+				return nil, errHeaderShape // Go's server sends neither
+			}
+			copy(h.head[:], h.fr[4:9])
+			h.open = true
+		}
+		h.block = append(h.block, h.fr[9:]...)
+		h.fr = h.fr[:0]
+		if flags&h2FlagEndHeaders == 0 {
+			continue
+		}
+		var err error
+		if out, err = h.rewrite(out); err != nil {
+			return nil, err
+		}
+		h.block, h.open = h.block[:0], false
+	}
+	end := len(p)
+	if len(h.fr) > 0 { // the start of a frame, held back until the rest comes
+		end = max(at, 0)
+		if at < 0 {
+			mark = 0
+		}
+	}
+	if out == nil && mark == 0 && end == len(p) {
+		return p, nil
+	}
+	return append(out, p[mark:end]...), nil
+}
+
+// nginxNamed are the headers nginx's HTTP/2 filter writes itself, in its
+// order, with the static-table index it names each by; nginxListed are the
+// ones the modules behind it add, in the order they do.
+var (
+	nginxNamed = []struct {
+		name string
+		idx  byte
+	}{{"server", 54}, {"date", 33}, {"content-type", 31}, {"content-length", 28}, {"last-modified", 44}, {"location", 46}, {"vary", 59}}
+	nginxListed = []string{"etag", "expires", "cache-control", "content-range", "accept-ranges"}
+	nginxStatus = map[string]byte{"200": 8, "204": 9, "206": 10, "304": 11, "400": 12, "404": 13, "500": 14}
+)
+
+// rewrite appends the gathered header block to out as nginx would write it.
+func (h *headerShaper) rewrite(out []byte) ([]byte, error) {
+	if h.dec == nil {
+		h.dec = hpack.NewDecoder(4096, nil)
+		h.dec.SetAllowedMaxDynamicTableSize(1 << 20)
+	}
+	// A dynamic table size update at the head of the block answers the
+	// client's SETTINGS_HEADER_TABLE_SIZE. Go says there what its table
+	// holds; nginx, in the first block after that setting, says 0 in one
+	// byte, whatever the client offered — and 0 is the truth here, since
+	// nothing this writes refers to the table.
+	b, lead := h.block, 0
+	for lead < len(b) && b[lead]&0xe0 == 0x20 {
+		i := lead + 1
+		if b[lead]&0x1f == 0x1f {
+			for i < len(b) && b[i]&0x80 != 0 {
+				i++
+			}
+			i++
+		}
+		if i > len(b) {
+			return nil, errHeaderShape
+		}
+		lead = i
+	}
+	fields, err := h.dec.DecodeFull(b)
+	if err != nil {
+		return nil, err
+	}
+	var enc []byte
+	if lead > 0 {
+		enc = append(enc, 0x20)
+	}
+	used := make([]bool, len(fields))
+	take := func(name string, f func(hpack.HeaderField)) {
+		for i, hf := range fields {
+			if !used[i] && hf.Name == name {
+				used[i] = true
+				f(hf)
+			}
+		}
+	}
+	take(":status", func(hf hpack.HeaderField) {
+		if idx, ok := nginxStatus[hf.Value]; ok {
+			enc = append(enc, 0x80|idx)
+		} else {
+			enc = append(append(enc, 0x48, byte(len(hf.Value))), hf.Value...)
+		}
+	})
+	for _, n := range nginxNamed {
+		take(n.name, func(hf hpack.HeaderField) {
+			enc = append(enc, 0x40|n.idx)
+			if n.name == "content-length" {
+				enc = append(appendHpackInt(enc, 0, 7, uint64(len(hf.Value))), hf.Value...)
+			} else {
+				enc = appendHpackString(enc, hf.Value)
+			}
+		})
+	}
+	other := func(hf hpack.HeaderField) {
+		enc = appendHpackString(appendHpackString(append(enc, 0), hf.Name), hf.Value)
+	}
+	for _, n := range nginxListed {
+		take(n, other)
+	}
+	for i, hf := range fields {
+		if !used[i] {
+			other(hf)
+		}
+	}
+	// One HEADERS frame, and CONTINUATIONs if the block outgrew it.
+	typ, flags := byte(h2FrameHeaders), h.head[0]&h2FlagEndStream
+	for first := true; first || len(enc) > 0; first = false {
+		n := min(len(enc), h2MaxHeaderFrame)
+		fl := flags
+		if n == len(enc) {
+			fl |= h2FlagEndHeaders
+		}
+		out = append(out, byte(n>>16), byte(n>>8), byte(n), typ, fl)
+		out = append(out, h.head[1:5]...)
+		out = append(out, enc[:n]...)
+		enc, typ, flags = enc[n:], h2FrameContinuation, 0
+	}
+	return out, nil
+}
+
+// appendHpackString is a string literal, Huffman-coded when that is shorter.
+func appendHpackString(b []byte, s string) []byte {
+	if n := hpack.HuffmanEncodeLength(s); n < uint64(len(s)) {
+		return hpack.AppendHuffmanString(appendHpackInt(b, 0x80, 7, n), s)
+	}
+	return append(appendHpackInt(b, 0, 7, uint64(len(s))), s...)
+}
+
+// appendHpackInt is an HPACK integer with an n-bit prefix under the flag bits.
+func appendHpackInt(b []byte, flag byte, n uint, v uint64) []byte {
+	k := uint64(1)<<n - 1
+	if v < k {
+		return append(b, flag|byte(v))
+	}
+	b = append(b, flag|byte(k))
+	for v -= k; v >= 128; v >>= 7 {
+		b = append(b, byte(v&0x7f)|0x80)
+	}
+	return append(b, byte(v))
 }

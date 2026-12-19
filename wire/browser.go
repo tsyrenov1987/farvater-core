@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,17 +15,80 @@ import (
 // set drifts from real Chrome and stands out.
 
 // chromeMajor is the major version of Chrome stable by the host's clock.
-var chromeMajor = sync.OnceValue(func() int { return chromeMajorAt(time.Now()) })
+func chromeMajor() int { return chromeMajorAt(time.Now()) }
 
-// chromeMajorAt: Chrome 157 reached stable on 2026-11-03, and a new major
-// has come every two weeks since Chrome 153 (2026-09-08). A clock behind
-// that day gives 157; one far ahead is held to a year past it, so a wrong
-// clock cannot name a Chrome that does not exist.
+// tlsVerifiedMajor is the newest Chrome whose own ClientHello was laid next
+// to the one this core sends and found the same: 159.0.8154.108 on macOS,
+// 2026-12-19 — the JA4, the trust_anchors body byte for byte, the ML-DSA lead
+// of signature_algorithms. Move it when a newer Chrome is checked (ja4_test.go
+// says how), and only then.
+const tlsVerifiedMajor = 159
+
+// chromeAhead is how many majors past the verified one the headers may name.
+// The ClientHello did not change from Chrome 154 to 159, so a few releases on
+// it is most likely still Chrome's; a year on (the old ceiling, Chrome 183)
+// the headers would name a browser whose TLS nobody has seen (KV-10). A build
+// that old then names a Chrome behind its hello's, which is a browser that
+// exists.
+const chromeAhead = 4
+
+// verifiedThrough is tlsVerifiedMajor raised by a subscription (cvok= of a
+// kilvater link, VerifiedThrough): a later Chrome found to send the hello this
+// build sends lifts the ceiling for builds already out, with no new build.
+var verifiedThrough atomic.Int32
+
+// VerifiedThrough takes "159-166": the hello checked against Chrome 159 is
+// Chrome's through 166. A build checked against another Chrome ignores it —
+// its hello is another one — and so does any build for a number that is not
+// a step of up to half a year. Whatever link says it, it holds for the whole
+// process: the hello is one. The calendar still bounds the name, so a wrong
+// cvok can at worst leave a build as it was before the ceiling.
+func VerifiedThrough(v string) {
+	a, b, ok := strings.Cut(v, "-")
+	from, err1 := strconv.Atoi(a)
+	to, err2 := strconv.Atoi(b)
+	if !ok || err1 != nil || err2 != nil || from != tlsVerifiedMajor || to <= tlsVerifiedMajor || to > tlsVerifiedMajor+12 {
+		return
+	}
+	for {
+		old := verifiedThrough.Load()
+		if int32(to) <= old || verifiedThrough.CompareAndSwap(old, int32(to)) {
+			return
+		}
+	}
+}
+
+// chromeStable is the day each Chrome went to everyone (chromiumdash's
+// stable_date; "early stable", a week before, reaches under 1% of users).
+// The fortnight has holes — 159 came three weeks after 158 and 160 four after
+// 159 — so the days known are written down, and past the last of them a major
+// is taken to come every two weeks.
+var chromeStable = [...]time.Time{
+	time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC),  // 157
+	time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC), // 158
+	time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),  // 159
+	time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC),   // 160
+	time.Date(2027, 1, 19, 0, 0, 0, 0, time.UTC),  // 161
+	time.Date(2027, 2, 2, 0, 0, 0, 0, time.UTC),   // 162
+}
+
+// chromeMajorAt is the Chrome stable on a day: 157 for a clock behind its
+// release, and for one ahead no more than chromeAhead releases past the
+// Chrome the TLS and HTTP/2 of this build were checked against, so the
+// headers cannot run away from the handshake under them, nor a wrong clock
+// name a Chrome that does not exist.
 func chromeMajorAt(now time.Time) int {
 	const base = 157
-	baseDay := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
-	steps := int(now.Sub(baseDay) / (14 * 24 * time.Hour))
-	return base + min(max(steps, 0), 26)
+	v := base
+	for i, day := range chromeStable {
+		if !now.Before(day) {
+			v = base + i
+		}
+	}
+	if last := chromeStable[len(chromeStable)-1]; !now.Before(last) {
+		v += int(now.Sub(last) / (14 * 24 * time.Hour))
+	}
+	return min(v, max(tlsVerifiedMajor, int(verifiedThrough.Load()))+chromeAhead)
 }
 
 func chromeUA() string {

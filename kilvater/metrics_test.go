@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -231,5 +232,15 @@ func TestMetricsCountsAuthFailuresByKeyID(t *testing.T) {
 	}
 	if !strings.Contains(out, "kilvater_key_auth_failures_total{key=\"other\",reason=\"mac\"}") {
 		t.Error("overflow ids not folded into key=\"other\"")
+	}
+	total := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "kilvater_key_auth_failures_total{") {
+			n, _ := strconv.Atoi(line[strings.LastIndexByte(line, ' ')+1:])
+			total += n
+		}
+	}
+	if total != 2+600 {
+		t.Errorf("labels add up to %d refusals, want %d: a label given up lost its count", total, 2+600)
 	}
 }

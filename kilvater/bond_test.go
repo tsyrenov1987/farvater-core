@@ -202,3 +202,80 @@ func TestBondLegEndStatsNotShared(t *testing.T) {
 	a.Close()
 	b.Close()
 }
+
+// A leg's records give no size away (KV-07): a small SEQ among its first
+// earlyWrites carries a PAD as the opening of a stream does, an ACK and a
+// FIN never go as 28 and 12 bytes, a bulk SEQ stays one record, and PadOff
+// writes the bare frames. A reader gets the same frames either way.
+func TestBondRecordPadded(t *testing.T) {
+	frames := func(b []byte) (typs []byte, first []byte) {
+		r := bytes.NewReader(b)
+		for r.Len() > 0 {
+			typ, body, err := ReadFrame(r, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(typs) == 0 {
+				first = body
+			}
+			typs = append(typs, typ)
+		}
+		return
+	}
+	small := append(make([]byte, 8), bytes.Repeat([]byte{7}, 517)...)
+	early := earlyWrites
+	sizes := map[int]bool{}
+	for i := 0; i < earlyWrites; i++ {
+		rec := bondRecord(PadModerate, &early, FrameSeq, small)
+		typs, first := frames(rec)
+		if len(typs) != 2 || typs[0] != FrameSeq || typs[1] != FramePad || !bytes.Equal(first, small) {
+			t.Fatalf("early SEQ %d: frames %v", i, typs)
+		}
+		if len(rec) < earlyFloor {
+			t.Fatalf("early SEQ record of %d bytes, want at least %d", len(rec), earlyFloor)
+		}
+		sizes[len(rec)] = true
+	}
+	if len(sizes) < 2 {
+		t.Fatalf("early records all of one size: %v", sizes)
+	}
+	if rec := bondRecord(PadModerate, &early, FrameSeq, small); len(rec) != len(small)+4 {
+		t.Fatalf("SEQ after the opening: %d bytes, want the bare frame", len(rec))
+	}
+	// a bulk SEQ is one bare frame and uses the opening up all the same: a
+	// short tail after eight of them is not an opening
+	early = earlyWrites
+	bulk := make([]byte, 8+bondChunk)
+	for i := 0; i < earlyWrites; i++ {
+		if rec := bondRecord(PadModerate, &early, FrameSeq, bulk); len(rec) != len(bulk)+4 {
+			t.Fatalf("bulk SEQ: %d bytes", len(rec))
+		}
+	}
+	if rec := bondRecord(PadModerate, &early, FrameSeq, small); early != 0 || len(rec) != len(small)+4 {
+		t.Fatalf("a tail after the bulk: %d bytes, early %d", len(rec), early)
+	}
+	for _, c := range []struct {
+		typ  byte
+		body int
+	}{{FrameAck, 24}, {FrameFin, 8}} {
+		sizes := map[int]bool{}
+		for i := 0; i < 40; i++ {
+			rec := bondRecord(PadModerate, &early, c.typ, make([]byte, c.body))
+			typs, _ := frames(rec)
+			if len(typs) != 2 || typs[0] != c.typ || typs[1] != FramePad {
+				t.Fatalf("frame %d: %v", c.typ, typs)
+			}
+			sizes[len(rec)] = true
+		}
+		if len(sizes) < 5 {
+			t.Fatalf("frame %d: sizes %v", c.typ, sizes)
+		}
+		if rec := bondRecord(PadOff, &early, c.typ, make([]byte, c.body)); len(rec) != c.body+4 {
+			t.Fatalf("PadOff frame %d: %d bytes", c.typ, len(rec))
+		}
+	}
+	early = earlyWrites
+	if rec := bondRecord(PadOff, &early, FrameSeq, small); len(rec) != len(small)+4 {
+		t.Fatalf("PadOff SEQ: %d bytes", len(rec))
+	}
+}

@@ -354,6 +354,7 @@ func ParseURI(raw string) (PathSpec, error) {
 		spec.SNI = q.Get("sni")
 		spec.Fingerprint = first(kilvaterProfile(q.Get("fpc")), first(q.Get("fp"), "chrome"))
 		spec.Pad = q.Get("pad")
+		VerifiedThrough(q.Get("cvok"))
 		spec.KeyID = q.Get("kid")
 		spec.Path = u.Path
 		if spec.Path == "" || spec.Path == "/" {

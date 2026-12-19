@@ -579,7 +579,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					// The JOIN goes with a PAD in one record, so the record's
 					// size does not give the length of the target's name.
 					if _, err = st.Write(kilvater.JoinFrames(body)); err == nil {
-						accepted = b.RunLegSpare(st, false, strconv.Itoa(i), spare)
+						accepted = b.RunLegPad(st, false, strconv.Itoa(i), spare, s.w.legs[i].pad)
 					} else {
 						if lc != nil {
 							lc.cause("join:"+kilvater.ErrClass(err), 1)
