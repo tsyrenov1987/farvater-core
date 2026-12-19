@@ -92,6 +92,7 @@ var (
 	// MaxFrame-8 the frame was 16388 bytes on the wire, and every chunk of a
 	// bulk flow went as a full record and a 4-byte one after it (KV-07).
 	bondChunk      = MaxFrame - 8 - 4 - 2 - sealOverhead
+	bondRecMax     = MaxFrame - 2 - sealOverhead // what a leg writes at once: one sealed record, never a tail after it
 	bondHedgeAfter = 400 * time.Millisecond
 	bondTick       = 20 * time.Millisecond
 	bondIdleTick   = 2 * time.Second // the tick of a bond with nothing in flight: a kick wakes it sooner
@@ -232,6 +233,23 @@ func bondRecord(mode PadMode, early *int, typ byte, body []byte) []byte {
 	return b
 }
 
+// finFrameLen is a FIN frame: its header and the offset.
+const finFrameLen = 4 + 8
+
+// appendFin puts a FIN's record after the SEQ in rec, the two leaving as one
+// write. Where the FIN's PAD would take the write past bondRecMax the PAD is
+// cut to what is left, or dropped when not even its header fits (KV-R5); the
+// writer joins the two only when the FIN itself fits.
+func appendFin(rec, fin []byte) []byte {
+	if room := bondRecMax - len(rec) - finFrameLen; len(fin) > finFrameLen+room {
+		fin = fin[:finFrameLen]
+		if room >= 4 {
+			fin = AppendFrame(fin, FramePad, make([]byte, room-4))
+		}
+	}
+	return append(rec, fin...)
+}
+
 // legMark is a chunk given to a leg, and where it ends in the leg's count.
 type legMark struct {
 	end uint64
@@ -289,6 +307,7 @@ type Bond struct {
 	parked       bool          // the ticker found nothing to do and waits for a kick
 	lastRate     time.Time     // when the legs' rates were last taken
 	tickD, idleD time.Duration // the clock periods, taken when the bond was made
+	idlePadD     time.Duration // bondIdlePad, taken when the bond was made
 
 	quiet  bool     // no leg wrote a frame since the idle PAD's last look
 	padLeg *bondLeg // the leg whose turn it is to send the idle PAD (PadHeavy); see idlePad
@@ -461,6 +480,7 @@ func NewBond() *Bond {
 	b.progress = b.now()
 	b.lastRate = b.now()
 	b.tickD, b.idleD = bondTick, bondIdleTick
+	b.idlePadD = bondIdlePad // taken once: the legs' clocks read it with no lock (KV-R4)
 	theBondClock.add(b)
 	return b
 }
@@ -704,11 +724,16 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 	b.mu.Unlock()
 	wdone := make(chan struct{})
 	go func() { b.writer(l); close(wdone) }()
+	var pdone chan struct{}
 	if pad == PadHeavy {
-		go b.idlePad(l, wdone)
+		pdone = make(chan struct{})
+		go func() { b.idlePad(l, wdone); close(pdone) }()
 	}
 	b.reader(l)
 	<-wdone
+	if pdone != nil {
+		<-pdone // nothing of the leg outlives its run
+	}
 	b.mu.Lock()
 	st := l.stats(b.now(), false)
 	if !l.accepted {
@@ -744,7 +769,7 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 // while no leg that is not spared, of any mode, can send: it is to stay near
 // idle.
 func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
-	idle := bondIdlePad
+	idle := b.idlePadD
 	wait := func() time.Duration { return idle + time.Duration(mrand.Int64N(int64(idle/2)+1)) }
 	t := time.NewTimer(wait())
 	defer t.Stop()
@@ -1255,11 +1280,15 @@ func (b *Bond) writer(l *bondLeg) {
 			if c := b.pickLocked(l, b.now()); c != nil {
 				l.busy = true
 				typ, body = FrameSeq, c.body
-				if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 && c.end() == b.finOff {
+				if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 && c.end() == b.finOff &&
+					4+len(c.body)+finFrameLen <= bondRecMax {
 					// The end is known already: the last bytes and the FIN
 					// leave as one record, as a stream's do with its CLOSE
 					// (KS-009). A source that says it is done only after
-					// its last bytes were sent gets a FIN with a PAD.
+					// its last bytes were sent gets a FIN with a PAD, and
+					// so does one whose last chunk leaves no room for the
+					// FIN: past bondRecMax a sealed leg would cut a few
+					// bytes off into a record of their own (KV-R5).
 					l.finSent, fin = true, true
 					binary.BigEndian.PutUint64(finBody[:], b.finOff)
 				} else if len(b.pending) > 0 && l.early == 0 && padInline(l.pad) {
@@ -1288,7 +1317,7 @@ func (b *Bond) writer(l *bondLeg) {
 		b.mu.Unlock()
 		rec := bondRecord(l.pad, &l.early, typ, body)
 		if fin {
-			rec = append(rec, bondRecord(l.pad, &l.early, FrameFin, finBody[:])...)
+			rec = appendFin(rec, bondRecord(l.pad, &l.early, FrameFin, finBody[:]))
 		}
 		_, err := l.rw.Write(rec)
 		if err == nil && padAfter > 0 {

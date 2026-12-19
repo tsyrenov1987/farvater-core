@@ -86,3 +86,9 @@ func TestKilvaterHalfCloseResumable(t *testing.T) {
 	defer w.Close()
 	halfCloseOver(t, w)
 }
+
+// KV-R1: a bond tells the far end the app is done sending and then gives the
+// answer the same time a single stream does, not two seconds.
+func TestKilvaterHalfCloseBond(t *testing.T) {
+	halfCloseOver(t, bondOver(t, 3, nil))
+}

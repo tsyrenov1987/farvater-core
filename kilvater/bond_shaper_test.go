@@ -42,14 +42,44 @@ func (c *recConn) frames(t *testing.T) (out [][][2]int) {
 	return out
 }
 
+// pipeLeg joins a and b by one leg over a pipe, a's end in the given mode,
+// and gives back what a writes on it. When the test ends the bonds and both
+// ends of the pipe are closed and the leg's goroutines waited for: a bond
+// does not close a leg's connection, and a reader left on a pipe would
+// outlive the test (KV-R4).
+func pipeLeg(t *testing.T, a, b *Bond, spare bool, mode PadMode) *recConn {
+	t.Helper()
+	x, y := net.Pipe()
+	rc := &recConn{Conn: x}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); a.RunLegPad(rc, false, "", spare, mode) }()
+	go func() { defer wg.Done(); b.RunLeg(y, true) }()
+	t.Cleanup(func() {
+		a.Close()
+		b.Close()
+		x.Close()
+		y.Close()
+		wg.Wait()
+	})
+	return rc
+}
+
+// idlePadEvery sets the idle PAD's interval for the bonds the test makes
+// after it.
+func idlePadEvery(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := bondIdlePad
+	bondIdlePad = d
+	t.Cleanup(func() { bondIdlePad = old })
+}
+
 // shapedLeg sends data over one leg in the given mode and gives back what the
 // sender wrote; the far end must have read data whole.
 func shapedLeg(t *testing.T, mode PadMode, data []byte, closeFirst bool) *recConn {
 	t.Helper()
 	a, b := NewBond(), NewBond()
 	t.Cleanup(func() { a.Close(); b.Close() })
-	x, y := net.Pipe()
-	rc := &recConn{Conn: x}
 	if closeFirst {
 		if _, err := a.Write(data); err != nil {
 			t.Fatal(err)
@@ -64,8 +94,7 @@ func shapedLeg(t *testing.T, mode PadMode, data []byte, closeFirst bool) *recCon
 			}
 		}()
 	}
-	go a.RunLegPad(rc, false, "", false, mode)
-	go b.RunLeg(y, true)
+	rc := pipeLeg(t, a, b, false, mode)
 	got, err := recvAll(b)
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("%v: got %d/%d bytes, %v", mode, len(got), len(data), err)
@@ -155,8 +184,14 @@ func TestBondCutChunksSurviveLegs(t *testing.T) {
 	for i, mode := range []PadMode{PadHeavy, PadModerate, PadSite, PadHeavy} {
 		x, y := net.Pipe()
 		xs = append(xs, x)
-		go a.RunLegPad(&slowConn{Conn: x, delay: time.Duration(i) * 200 * time.Microsecond}, false, "", false, mode)
-		go b.RunLeg(y, true)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			a.RunLegPad(&slowConn{Conn: x, delay: time.Duration(i) * 200 * time.Microsecond}, false, "", false, mode)
+		}()
+		go func() { defer wg.Done(); b.RunLeg(y, true) }()
+		t.Cleanup(func() { a.Close(); b.Close(); x.Close(); y.Close(); wg.Wait() })
 	}
 	data := randBytes(8 << 20)
 	errs := make(chan error, 1)
@@ -193,17 +228,11 @@ func TestBondCutChunksSurviveLegs(t *testing.T) {
 
 // The idle PAD of a bond goes on one leg, and not on one to be spared.
 func TestBondHeavyPadsOneLeg(t *testing.T) {
-	old := bondIdlePad
-	bondIdlePad = 20 * time.Millisecond
-	defer func() { bondIdlePad = old }()
+	idlePadEvery(t, 20*time.Millisecond)
 	a, b := NewBond(), NewBond()
 	var rcs []*recConn
 	for i := 0; i < 3; i++ {
-		x, y := net.Pipe()
-		rc := &recConn{Conn: x}
-		rcs = append(rcs, rc)
-		go a.RunLegPad(rc, false, "", i == 0, PadHeavy) // leg 0 is the spared one
-		go b.RunLeg(y, true)
+		rcs = append(rcs, pipeLeg(t, a, b, i == 0, PadHeavy)) // leg 0 is the spared one
 	}
 	if _, err := a.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
@@ -230,15 +259,10 @@ func TestBondHeavyPadsOneLeg(t *testing.T) {
 
 // A PadHeavy leg in a lull sends small PADs; the others stay silent.
 func TestBondHeavyLegPadsALull(t *testing.T) {
-	old := bondIdlePad
-	bondIdlePad = 20 * time.Millisecond
-	defer func() { bondIdlePad = old }()
+	idlePadEvery(t, 20*time.Millisecond)
 	for _, mode := range []PadMode{PadHeavy, PadModerate} {
 		a, b := NewBond(), NewBond()
-		x, y := net.Pipe()
-		rc := &recConn{Conn: x}
-		go a.RunLegPad(rc, false, "", false, mode)
-		go b.RunLeg(y, true)
+		rc := pipeLeg(t, a, b, false, mode)
 		if _, err := a.Write([]byte("hello")); err != nil {
 			t.Fatal(err)
 		}
@@ -273,11 +297,7 @@ func heavyLegs(t *testing.T, n int, spare bool) (a, b *Bond, rcs []*recConn) {
 	t.Helper()
 	a, b = NewBond(), NewBond()
 	for i := 0; i < n; i++ {
-		x, y := net.Pipe()
-		rc := &recConn{Conn: x}
-		rcs = append(rcs, rc)
-		go a.RunLegPad(rc, false, "", spare && i == 0, PadHeavy)
-		go b.RunLeg(y, true)
+		rcs = append(rcs, pipeLeg(t, a, b, spare && i == 0, PadHeavy))
 	}
 	if _, err := a.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
@@ -300,9 +320,7 @@ func idlePads(t *testing.T, rc *recConn) (n int) {
 
 // The spared leg takes the idle PAD over when it is the only one left.
 func TestBondHeavySparedLegPadsAlone(t *testing.T) {
-	old := bondIdlePad
-	bondIdlePad = 20 * time.Millisecond
-	defer func() { bondIdlePad = old }()
+	idlePadEvery(t, 20*time.Millisecond)
 	a, b, rcs := heavyLegs(t, 2, true)
 	defer a.Close()
 	defer b.Close()
@@ -319,9 +337,7 @@ func TestBondHeavySparedLegPadsAlone(t *testing.T) {
 
 // A leg that rests after a stall gives the idle PAD to one that does not.
 func TestBondHeavyPadLeavesARestingLeg(t *testing.T) {
-	old := bondIdlePad
-	bondIdlePad = 20 * time.Millisecond
-	defer func() { bondIdlePad = old }()
+	idlePadEvery(t, 20*time.Millisecond)
 	a, b, rcs := heavyLegs(t, 2, false)
 	defer a.Close()
 	defer b.Close()
@@ -362,19 +378,13 @@ func TestBondHeavyPadLeavesARestingLeg(t *testing.T) {
 // A spared PadHeavy leg sends no idle PAD while a leg of another mode that
 // is not spared can send.
 func TestBondHeavySparedLegQuietByOthers(t *testing.T) {
-	old := bondIdlePad
-	bondIdlePad = 20 * time.Millisecond
-	defer func() { bondIdlePad = old }()
+	idlePadEvery(t, 20*time.Millisecond)
 	a, b := NewBond(), NewBond()
 	defer a.Close()
 	defer b.Close()
 	var rcs []*recConn
 	for i, mode := range []PadMode{PadHeavy, PadModerate} {
-		x, y := net.Pipe()
-		rc := &recConn{Conn: x}
-		rcs = append(rcs, rc)
-		go a.RunLegPad(rc, false, "", i == 0, mode)
-		go b.RunLeg(y, true)
+		rcs = append(rcs, pipeLeg(t, a, b, i == 0, mode))
 	}
 	if _, err := a.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
@@ -385,5 +395,103 @@ func TestBondHeavySparedLegQuietByOthers(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 	if n, m := idlePads(t, rcs[0]), idlePads(t, rcs[1]); n > 1 || m != 0 {
 		t.Fatalf("idle PADs: %d on the spared heavy leg, %d on the moderate one", n, m)
+	}
+}
+
+// sealedLeg is a leg's connection as a split leg has it: each write sealed.
+// It keeps the size of each write and of each sealed record on the wire.
+type sealedLeg struct {
+	net.Conn
+	sw     *SealWriter
+	mu     sync.Mutex
+	writes []int
+	wire   []int
+}
+
+type sealedWire struct{ l *sealedLeg }
+
+func (w sealedWire) Write(p []byte) (int, error) {
+	w.l.mu.Lock()
+	w.l.wire = append(w.l.wire, len(p))
+	w.l.mu.Unlock()
+	return w.l.Conn.Write(p)
+}
+
+func (l *sealedLeg) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	l.writes = append(l.writes, len(p))
+	l.mu.Unlock()
+	return l.sw.Write(p)
+}
+
+type unsealedLeg struct {
+	net.Conn
+	r *SealReader
+}
+
+func (l unsealedLeg) Read(p []byte) (int, error) { return l.r.Read(p) }
+
+// KV-R5: a flow's last chunk and its FIN never leave a sealed leg as a full
+// record and a few bytes after it. The FIN joins a chunk it fits beside, its
+// PAD cut to the room; past that it goes as a record of its own.
+func TestBondFinNeverSplitsASealedRecord(t *testing.T) {
+	var key Key
+	sid := []byte("0123456789abcdef")
+	for _, mode := range []PadMode{PadOff, PadModerate, PadHeavy, PadSite} {
+		for _, n := range []int{bondChunk, bondChunk - 1, bondChunk - finFrameLen + 1, bondChunk - finFrameLen,
+			bondChunk - finFrameLen - 3, bondChunk - finFrameLen - 4, bondChunk - 100, bondChunk - 160, bondChunk + 5} {
+			for round := 0; round < 4; round++ { // the FIN's PAD is drawn anew
+				data := randBytes(n)
+				a, b := NewBond(), NewBond()
+				x, y := net.Pipe()
+				sl := &sealedLeg{Conn: x}
+				sl.sw = NewSealWriter(sealedWire{sl}, key, sid, SealUp)
+				if _, err := a.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				a.CloseWrite()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); a.RunLegPad(sl, false, "", false, mode) }()
+				go func() { defer wg.Done(); b.RunLeg(unsealedLeg{y, NewSealReader(y, key, sid, SealUp)}, true) }()
+				got, err := recvAll(b)
+				sl.mu.Lock()
+				flow := len(sl.writes) // the writes of the flow and its FIN; the CLOSE comes after
+				sl.mu.Unlock()
+				a.Close()
+				b.Close()
+				x.Close()
+				y.Close()
+				wg.Wait()
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("%v, %d bytes: got %d, %v", mode, n, len(got), err)
+				}
+				for _, w := range sl.writes {
+					if w > bondRecMax {
+						t.Fatalf("%v, %d bytes: a write of %d, over %d; writes %v", mode, n, w, bondRecMax, sl.writes)
+					}
+				}
+				for _, w := range sl.wire {
+					if w > MaxFrame {
+						t.Fatalf("%v, %d bytes: a sealed record of %d on the wire; %v", mode, n, w, sl.wire)
+					}
+				}
+				if len(sl.wire) != len(sl.writes) {
+					t.Fatalf("%v, %d bytes: %d writes went as %d sealed records %v: one was cut", mode, n, len(sl.writes), len(sl.wire), sl.wire)
+				}
+				// In the modes that send chunks whole the count is exact:
+				// one write where the FIN fits beside the chunk, two where
+				// it does not (or the flow is two chunks).
+				if mode == PadSite || mode == PadOff {
+					want := 1
+					if n > bondChunk-finFrameLen {
+						want = 2
+					}
+					if flow != want {
+						t.Fatalf("%v, %d bytes: writes %v, %d of the flow, want %d", mode, n, sl.writes, flow, want)
+					}
+				}
+			}
+		}
 	}
 }

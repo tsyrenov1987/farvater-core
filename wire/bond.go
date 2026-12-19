@@ -672,7 +672,13 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		downErr <- err
 	}()
 	return settle(ctx, upErr, downErr, cancel, func() {
-		it.setTimeout(2 * time.Second)
-		b.CloseWrite()
+		// The far end is told the app is done sending, and the answer gets
+		// the time a single stream's does (runStream, KV-05): a peer may need
+		// more than a moment after the end of a request (KV-R1).
+		if b.CloseWrite() != nil {
+			it.setTimeout(2 * time.Second)
+			return
+		}
+		it.setTimeout(halfCloseWait)
 	})
 }
