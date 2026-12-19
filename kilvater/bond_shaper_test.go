@@ -2,6 +2,7 @@ package kilvater
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -160,18 +161,70 @@ func TestBondCutChunksSurviveLegs(t *testing.T) {
 	data := randBytes(8 << 20)
 	errs := make(chan error, 1)
 	sendAll(t, a, data, errs)
-	go func() {
-		for _, i := range []int{0, 2, 1} {
-			time.Sleep(25 * time.Millisecond)
-			xs[i].Close()
+	got := make([]byte, 0, len(data))
+	p := make([]byte, 64<<10)
+	kill := []int{0, 2, 1}
+	for {
+		n, err := b.Read(p)
+		got = append(got, p[:n]...)
+		if len(kill) > 0 && len(got) >= (4-len(kill))<<20 { // at 1, 2 and 3 MiB read
+			xs[kill[0]].Close()
+			kill = kill[1:]
 		}
-	}()
-	got, err := recvAll(b)
-	if err != nil || !bytes.Equal(got, data) {
-		t.Fatalf("got %d/%d bytes, %v", len(got), len(data), err)
+		if err != nil {
+			break
+		}
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("got %d/%d bytes", len(got), len(data))
 	}
 	if err := <-errs; err != nil {
 		t.Fatal(err)
+	}
+	retx := 0
+	for _, l := range a.Stats().Legs {
+		retx += l.Retx
+	}
+	t.Logf("chunks sent again: %d", retx)
+	if retx == 0 {
+		t.Fatal("no chunk was sent again: the legs died with nothing on them")
+	}
+}
+
+// The idle PAD of a bond goes on one leg, and not on one to be spared.
+func TestBondHeavyPadsOneLeg(t *testing.T) {
+	old := bondIdlePad
+	bondIdlePad = 20 * time.Millisecond
+	defer func() { bondIdlePad = old }()
+	a, b := NewBond(), NewBond()
+	var rcs []*recConn
+	for i := 0; i < 3; i++ {
+		x, y := net.Pipe()
+		rc := &recConn{Conn: x}
+		rcs = append(rcs, rc)
+		go a.RunLegPad(rc, false, "", i == 0, PadHeavy) // leg 0 is the spared one
+		go b.RunLeg(y, true)
+	}
+	if _, err := a.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(b, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	a.Close()
+	b.Close()
+	var pads [3]int
+	for i, rc := range rcs {
+		for _, w := range rc.frames(t) {
+			if len(w) == 1 && byte(w[0][0]) == FramePad {
+				pads[i]++
+			}
+		}
+	}
+	t.Logf("idle PADs by leg: %v", pads)
+	if pads[0] != 0 || pads[1] > 0 && pads[2] > 0 || pads[1]+pads[2] < 3 || pads[1]+pads[2] > 16 {
+		t.Fatalf("idle PADs by leg: %v, want them on one leg that is not spared", pads)
 	}
 }
 

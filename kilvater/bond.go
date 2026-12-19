@@ -172,9 +172,8 @@ type bondLeg struct {
 	retx   int    // chunks it carried again after another leg lost them
 	end    string // why it ended (the first cause)
 
-	pad    PadMode // how its records are sized (bondRecord, cutLocked)
+	pad    PadMode // how its records are sized (bondRecord, cut)
 	early  int     // SEQs still counted as the opening of a stream; the writer's own
-	wrote  bool    // it wrote a frame since the idle PAD's last look (PadHeavy)
 	padDue bool    // an idle PAD is to go (PadHeavy)
 }
 
@@ -289,6 +288,9 @@ type Bond struct {
 	parked       bool          // the ticker found nothing to do and waits for a kick
 	lastRate     time.Time     // when the legs' rates were last taken
 	tickD, idleD time.Duration // the clock periods, taken when the bond was made
+
+	quiet  bool     // no leg wrote a frame since the idle PAD's last look
+	padLeg *bondLeg // the one leg that sends the idle PAD (PadHeavy)
 
 	// counts, for Stats
 	gone      map[string]*LegStats // the legs that ended, by name
@@ -675,12 +677,14 @@ func (b *Bond) RunLegSpare(rw io.ReadWriteCloser, accept bool, name string, spar
 // never goes as a record of its own fixed size. Past the opening the leg is
 // sized as a Shaper in its mode sizes a stream: PadModerate and PadHeavy cut
 // the flow into SEQs of the sizes they draw, with a PAD between two now and
-// then, and PadHeavy sends a PAD in a lull; PadSite sends full ones. A flow's
-// last bytes and its FIN go as one record in every mode. One-sided: every
+// then, and PadHeavy sends a PAD in a lull; PadSite sends full ones (what a
+// leg of another mode left of a chunk it cut goes as it is). A flow's FIN
+// goes in the record of its last bytes when the end is known by the time
+// they are sent, and with a PAD of its own when it is not. One-sided: every
 // bond's reader skips PAD and takes SEQs of any size, and has since bonds
 // began.
 func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare bool, pad PadMode) bool {
-	l := &bondLeg{rw: rw, cap: bondLegCapInit, ackDue: accept, done: make(chan struct{}), name: name, spare: spare, pad: pad, early: earlyWrites, wrote: true}
+	l := &bondLeg{rw: rw, cap: bondLegCapInit, ackDue: accept, done: make(chan struct{}), name: name, spare: spare, pad: pad, early: earlyWrites}
 	b.mu.Lock()
 	l.since = b.now()
 	if b.closed {
@@ -699,7 +703,7 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 	b.mu.Unlock()
 	wdone := make(chan struct{})
 	go func() { b.writer(l); close(wdone) }()
-	if pad == PadHeavy {
+	if pad == PadHeavy && !spare {
 		go b.idlePad(l, wdone)
 	}
 	b.reader(l)
@@ -729,8 +733,11 @@ func (b *Bond) RunLegPad(rw io.ReadWriteCloser, accept bool, name string, spare 
 }
 
 // idlePad has a PadHeavy leg send a small PAD whenever a whole interval went
-// by with nothing written on it, as a Shaper in that mode does for a stream,
-// so a leg in a lull still puts something on the wire.
+// by with nothing written on any leg of the bond, as a Shaper in that mode
+// does for a stream, so a flow in a lull still puts something on the wire.
+// One leg of a bond does it, the first of them alive, and never one that is
+// to be spared: a PAD on every leg would be several times what a stream
+// sends, and a spared leg is to stay near idle.
 func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 	idle := bondIdlePad
 	wait := func() time.Duration { return idle + time.Duration(mrand.Int64N(int64(idle/2)+1)) }
@@ -742,11 +749,15 @@ func (b *Bond) idlePad(l *bondLeg, done <-chan struct{}) {
 			return
 		case <-t.C:
 			b.mu.Lock()
-			if !l.wrote && !l.dead && !b.closed {
-				l.padDue = true
-				b.cond.Broadcast()
+			if b.padLeg == nil || b.padLeg.dead {
+				b.padLeg, b.quiet = l, false // it starts to count from here
+			} else if b.padLeg == l && !l.dead && !b.closed {
+				if b.quiet {
+					l.padDue = true
+					b.cond.Broadcast()
+				}
+				b.quiet = true
 			}
-			l.wrote = false
 			b.mu.Unlock()
 			t.Reset(wait())
 		}
@@ -1196,8 +1207,10 @@ func (b *Bond) writer(l *bondLeg) {
 				l.busy = true
 				typ, body = FrameSeq, c.body
 				if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 && c.end() == b.finOff {
-					// The flow's last bytes and its FIN leave as one
-					// record, as a stream's do with its CLOSE (KS-009).
+					// The end is known already: the last bytes and the FIN
+					// leave as one record, as a stream's do with its CLOSE
+					// (KS-009). A source that says it is done only after
+					// its last bytes were sent gets a FIN with a PAD.
 					l.finSent, fin = true, true
 					binary.BigEndian.PutUint64(finBody[:], b.finOff)
 				} else if len(b.pending) > 0 && l.early == 0 && padInline(l.pad) {
@@ -1219,7 +1232,9 @@ func (b *Bond) writer(l *bondLeg) {
 			b.cond.Wait()
 		}
 		l.padDue = false
-		l.wrote = l.wrote || typ != FramePad
+		if typ != FramePad {
+			b.quiet = false
+		}
 		l.writing = b.now()
 		b.mu.Unlock()
 		rec := bondRecord(l.pad, &l.early, typ, body)
