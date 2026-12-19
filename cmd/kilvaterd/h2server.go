@@ -110,11 +110,27 @@ type settingsShaper struct {
 	done bool
 	buf  []byte
 	hdr  headerShaper
+	h1   *h1Shaper // set once the first write shows HTTP/1.1 (h1shape.go)
+	h1q  []bool    // requests announced before that
+}
+
+// h1Request notes an HTTP/1.1 request the handler is about to answer.
+func (s *settingsShaper) h1Request(head bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.h1 != nil {
+		s.h1.request(head)
+	} else if !s.done {
+		s.h1q = append(s.h1q, head)
+	}
 }
 
 func (s *settingsShaper) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.h1 != nil {
+		return s.writeOut(s.h1.frames(p), len(p))
+	}
 	if s.done {
 		return s.writeFrames(p)
 	}
@@ -125,8 +141,13 @@ func (s *settingsShaper) Write(p []byte) (int, error) {
 		// since h2c.NewHandler serves HTTP/1.1 too when the proxy offers ALPN
 		// http/1.1. Read as a frame header, those bytes give a multi-megabyte
 		// length, and waiting for "the whole frame" would hold the response
-		// forever. Send it as is.
-		return s.passThrough(p)
+		// forever. It goes out as nginx's HTTP/1.1 (h1shape.go); the two
+		// never mix on a connection, since nothing here answers 101.
+		s.done, s.hdr.raw = true, true
+		s.h1 = &h1Shaper{asked: s.h1q}
+		out := s.h1.frames(s.buf)
+		s.buf, s.h1q = nil, nil
+		return s.writeOut(out, len(p))
 	}
 	if len(s.buf) < 9 {
 		return len(p), nil // not even a frame header yet
@@ -170,17 +191,15 @@ func (s *settingsShaper) writeFrames(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// passThrough flushes what has been buffered and stops shaping; called with
-// s.mu held.
-func (s *settingsShaper) passThrough(p []byte) (int, error) {
-	out := s.buf
-	s.buf = nil
-	s.done = true
-	s.hdr.raw = true
-	if _, err := s.Conn.Write(out); err != nil {
-		return 0, err
+// writeOut sends out, what n bytes of the server's became; called with s.mu
+// held.
+func (s *settingsShaper) writeOut(out []byte, n int) (int, error) {
+	if len(out) > 0 {
+		if _, err := s.Conn.Write(out); err != nil {
+			return 0, err
+		}
 	}
-	return len(p), nil
+	return n, nil
 }
 
 // reorderSettings rebuilds a SETTINGS frame with only nginxSettings, in that

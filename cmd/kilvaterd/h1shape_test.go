@@ -1,0 +1,219 @@
+package main
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tsyrenov1987/farvater-core/kilvater"
+)
+
+// h1Site serves the -h2c listener with the shipped decoy over a directory
+// holding a page and an asset.
+func h1Site(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>a real site</html>\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "a.css"), []byte("body{margin:0}\n"), 0o644)
+	os.Mkdir(filepath.Join(dir, "docs"), 0o755)
+	os.WriteFile(filepath.Join(dir, "docs", "index.html"), []byte("docs\n"), 0o644)
+	key, _ := h2cTestKey(t)
+	return serveH2C(t, &kilvater.Server{
+		Verifier: kilvater.NewVerifier([]kilvater.Key{key}),
+		Decoy:    newNginxDecoy(&nginxFiles{root: http.Dir(dir), scheme: "https"}),
+	})
+}
+
+// h1Answer is one HTTP/1.1 response as it came off the wire: the status
+// line, the header names in order and in the case sent, and the body.
+type h1Answer struct {
+	status string
+	names  []string
+	value  map[string]string
+	body   string
+}
+
+// h1Read reads one response off a raw connection; noBody for the answer to a
+// HEAD.
+func h1Read(t *testing.T, br *bufio.Reader, noBody bool) h1Answer {
+	t.Helper()
+	a := h1Answer{value: map[string]string{}}
+	line, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("status line: %v (got %q)", err, line)
+	}
+	if !strings.HasSuffix(line, "\r\n") {
+		t.Fatalf("status line %q does not end in CRLF", line)
+	}
+	a.status = strings.TrimSuffix(line, "\r\n")
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("headers of %q: %v", a.status, err)
+		}
+		if line == "\r\n" {
+			break
+		}
+		name, value, ok := strings.Cut(strings.TrimSuffix(line, "\r\n"), ": ")
+		if !ok {
+			t.Fatalf("header line %q", line)
+		}
+		a.names = append(a.names, name)
+		a.value[name] = value
+	}
+	if n, _ := strconv.Atoi(a.value["Content-Length"]); n > 0 && !noBody {
+		b := make([]byte, n)
+		if _, err := io.ReadFull(br, b); err != nil {
+			t.Fatalf("body of %q: %v", a.status, err)
+		}
+		a.body = string(b)
+	}
+	return a
+}
+
+func h1Dial(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	return c, bufio.NewReader(c)
+}
+
+// KV-R2: over HTTP/1.1 the -h2c listener answers as a stock nginx does: its
+// header names, in its order, "Connection: keep-alive", its reason phrases,
+// and no 101 to an h2c upgrade. Checked against nginx 1.31.8, 19.12.2026.
+func TestH2CHTTP1AnswersLikeNginx(t *testing.T) {
+	c, br := h1Dial(t, h1Site(t))
+	for _, tc := range []struct {
+		name, req string
+		head      bool
+		status    string
+		names     string
+		body      string
+	}{
+		{"a file", "GET /a.css HTTP/1.1\r\nHost: site.test\r\n\r\n", false, "HTTP/1.1 200 OK",
+			"Server Date Content-Type Content-Length Last-Modified Connection ETag Cache-Control Accept-Ranges", "body{margin:0}\n"},
+		{"HEAD", "HEAD /a.css HTTP/1.1\r\nHost: site.test\r\n\r\n", true, "HTTP/1.1 200 OK",
+			"Server Date Content-Type Content-Length Last-Modified Connection ETag Cache-Control Accept-Ranges", ""},
+		{"a range", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nRange: bytes=0-3\r\n\r\n", false, "HTTP/1.1 206 Partial Content",
+			"Server Date Content-Type Content-Length Last-Modified Connection ETag Cache-Control Content-Range", "body"},
+		{"a directory", "GET /docs HTTP/1.1\r\nHost: site.test\r\n\r\n", false, "HTTP/1.1 301 Moved Permanently",
+			"Server Date Content-Type Content-Length Location Connection", ""},
+		{"a miss", "GET /nope HTTP/1.1\r\nHost: site.test\r\n\r\n", false, "HTTP/1.1 404 Not Found",
+			"Server Date Content-Type Content-Length Connection", nginx404Body},
+		{"POST", "POST / HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\n\r\n", false, "HTTP/1.1 405 Not Allowed",
+			"Server Date Content-Type Content-Length Connection", nginx405Body},
+		{"an h2c upgrade", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA\r\n\r\n", false, "HTTP/1.1 200 OK",
+			"Server Date Content-Type Content-Length Last-Modified Connection ETag Cache-Control Accept-Ranges", "body{margin:0}\n"},
+	} {
+		// All on one connection: each head is found after the body before it.
+		if _, err := io.WriteString(c, tc.req); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		a := h1Read(t, br, tc.head)
+		if a.status != tc.status {
+			t.Errorf("%s: status line %q, want %q", tc.name, a.status, tc.status)
+		}
+		if got := strings.Join(a.names, " "); got != tc.names {
+			t.Errorf("%s: headers\n got %s\nwant %s", tc.name, got, tc.names)
+		}
+		if a.value["Server"] != "nginx" || a.value["Connection"] != "keep-alive" {
+			t.Errorf("%s: Server %q, Connection %q", tc.name, a.value["Server"], a.value["Connection"])
+		}
+		if tc.name != "a directory" && a.body != tc.body {
+			t.Errorf("%s: body %q, want %q", tc.name, a.body, tc.body)
+		}
+	}
+}
+
+// KV-R2: a request net/http refuses before any handler runs (no Host, a
+// request line that is none, a version it does not speak) gets nginx's page
+// and nginx's five headers, and the connection is closed after it, with
+// nothing of Go's text on the wire.
+func TestH2CHTTP1RefusalsLikeNginx(t *testing.T) {
+	addr := h1Site(t)
+	page := func(title string) string {
+		return "<html>\r\n<head><title>" + title + "</title></head>\r\n<body>\r\n<center><h1>" + title +
+			"</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+	}
+	for _, tc := range []struct{ name, req, status string }{
+		{"no Host", "GET / HTTP/1.1\r\n\r\n", "400 Bad Request"},
+		{"no Host after a good request", "GET /a.css HTTP/1.1\r\nHost: site.test\r\n\r\nGET / HTTP/1.1\r\n\r\n", "400 Bad Request"},
+		{"not a request", "garbage\r\n\r\n", "400 Bad Request"},
+		{"a broken header", "GET / HTTP/1.1\r\nHost: site.test\r\nno colon here\r\n\r\n", "400 Bad Request"},
+		{"a version of no one's", "GET / HTTP/9.9\r\nHost: site.test\r\n\r\n", "505 HTTP Version Not Supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, br := h1Dial(t, addr)
+			io.WriteString(c, tc.req)
+			if strings.Contains(tc.name, "after") {
+				if a := h1Read(t, br, false); a.status != "HTTP/1.1 200 OK" {
+					t.Fatalf("the good request: %q", a.status)
+				}
+			}
+			a := h1Read(t, br, false)
+			if a.status != "HTTP/1.1 "+tc.status {
+				t.Errorf("status line %q, want %q", a.status, "HTTP/1.1 "+tc.status)
+			}
+			if got := strings.Join(a.names, " "); got != "Server Date Content-Type Content-Length Connection" {
+				t.Errorf("headers %s", got)
+			}
+			if a.value["Server"] != "nginx" || a.value["Content-Type"] != "text/html" || a.value["Connection"] != "close" {
+				t.Errorf("Server %q, Content-Type %q, Connection %q", a.value["Server"], a.value["Content-Type"], a.value["Connection"])
+			}
+			if _, err := http.ParseTime(a.value["Date"]); err != nil {
+				t.Errorf("Date %q: %v", a.value["Date"], err)
+			}
+			if a.body != page(tc.status) {
+				t.Errorf("body %q\nwant %q", a.body, page(tc.status))
+			}
+			// The page is all there is: then the connection ends.
+			if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+				t.Errorf("after the page: %q, %v; want the connection closed", rest, err)
+			}
+		})
+	}
+}
+
+// KV-R2: the shaper follows bodies of each kind to the next head, however
+// the server's writes are cut.
+func TestH1ShaperFollowsBodies(t *testing.T) {
+	stream := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nDate: D\r\nEtag: \"e\"\r\nServer: nginx\r\n\r\nhello" +
+		"HTTP/1.1 200 OK\r\nDate: D\r\nServer: nginx\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHTTP/\r\n3;x=y\r\n1.1\r\n0\r\nT: v\r\n\r\n" +
+		"HTTP/1.1 100 Continue\r\n\r\n" +
+		"HTTP/1.1 304 Not Modified\r\nDate: D\r\nEtag: \"e\"\r\nServer: nginx\r\n\r\n" +
+		"HTTP/1.0 200 OK\r\nContent-Length: 9\r\nDate: D\r\nServer: nginx\r\n\r\n" + // to a HEAD: no body
+		"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 2\r\nDate: D\r\nServer: nginx\r\n\r\nno"
+	want := "HTTP/1.1 200 OK\r\nServer: nginx\r\nDate: D\r\nContent-Length: 5\r\nConnection: keep-alive\r\nETag: \"e\"\r\n\r\nhello" +
+		"HTTP/1.1 200 OK\r\nServer: nginx\r\nDate: D\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nHTTP/\r\n3;x=y\r\n1.1\r\n0\r\nT: v\r\n\r\n" +
+		"HTTP/1.1 100 Continue\r\n\r\n" +
+		"HTTP/1.1 304 Not Modified\r\nServer: nginx\r\nDate: D\r\nConnection: keep-alive\r\nETag: \"e\"\r\n\r\n" +
+		"HTTP/1.1 200 OK\r\nServer: nginx\r\nDate: D\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\n" +
+		"HTTP/1.1 405 Not Allowed\r\nServer: nginx\r\nDate: D\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"
+	asked := []bool{false, false, false, true, false}
+	for _, cut := range []int{1, 2, 3, 7, 64, len(stream)} {
+		h := &h1Shaper{asked: append([]bool(nil), asked...)}
+		var got []byte
+		for p := []byte(stream); len(p) > 0; {
+			n := min(cut, len(p))
+			got = append(got, h.frames(p[:n])...)
+			p = p[n:]
+		}
+		if string(got) != want {
+			t.Fatalf("writes of %d bytes:\n got %q\nwant %q", cut, got, want)
+		}
+		if h.state != h1Head || len(h.asked) != 0 {
+			t.Fatalf("writes of %d bytes: state %d, %d requests unanswered", cut, h.state, len(h.asked))
+		}
+	}
+}

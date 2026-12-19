@@ -22,7 +22,6 @@ import (
 	"github.com/tsyrenov1987/farvater-core/kilvater"
 	"golang.org/x/crypto/acme/autocert"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 // version is set at release build time with -ldflags "-X main.version=...".
@@ -229,7 +228,7 @@ func main() {
 		// FileServer (decoy.go). The direct-TLS path below keeps the plain Go
 		// handler, where the whole stack is Go.
 		srv.Decoy = newNginxDecoy(&nginxFiles{root: http.Dir(*decoyDir), scheme: "https"})
-		httpSrv.Handler = h2c.NewHandler(srv, nginxH2Server(120*time.Second))
+		serveH2CAs(httpSrv, srv, nginxH2Server(120*time.Second))
 		log.Printf("kilvaterd listening on %s (cleartext h2c, behind a TLS proxy)", *listen)
 		log.Fatal(httpSrv.Serve(ln))
 	}

@@ -17,7 +17,6 @@ import (
 
 	"github.com/tsyrenov1987/farvater-core/kilvater"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 func h2cTestKey(t *testing.T) (kilvater.Key, string) {
@@ -72,7 +71,8 @@ func serveH2C(t *testing.T, srv *kilvater.Server) string {
 		t.Fatal(err)
 	}
 	ln = shapeServerSettings(ln)
-	httpSrv := &http.Server{Handler: h2c.NewHandler(srv, nginxH2Server(120*time.Second))}
+	httpSrv := &http.Server{}
+	serveH2CAs(httpSrv, srv, nginxH2Server(120*time.Second))
 	go httpSrv.Serve(ln)
 	t.Cleanup(func() { httpSrv.Close() })
 	return ln.Addr().String()
