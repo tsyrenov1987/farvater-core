@@ -1,6 +1,7 @@
 package kilvater
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -64,6 +65,15 @@ const JoinCreate byte = 1
 // end that does not know the flag treats the leg as any other.
 const JoinSpare byte = 2
 
+// JoinFrames is a leg's first record: the JOIN and a PAD of a random size
+// after it (the server reads the JOIN first; a bond's reader skips PAD).
+func JoinFrames(join []byte) []byte {
+	var n [1]byte
+	rand.Read(n[:])
+	b := AppendFrame(make([]byte, 0, len(join)+300), FrameJoin, join)
+	return AppendFrame(b, FramePad, make([]byte, 24+int(n[0])))
+}
+
 // SessionIDLen is the length of a bond's id.
 const SessionIDLen = 16
 
@@ -75,8 +85,12 @@ var (
 
 // Tuning. A var so tests can shrink the times.
 var (
-	bondWindow     = 1 << 20      // unread bytes one side may have in flight
-	bondChunk      = MaxFrame - 8 // payload of one SEQ
+	bondWindow = 1 << 20 // unread bytes one side may have in flight
+	// The payload of one SEQ. A full SEQ frame, sealed for a split leg, is
+	// one sealed record of 16 KiB, and on any leg one HTTP/2 DATA frame: at
+	// MaxFrame-8 the frame was 16388 bytes on the wire, and every chunk of a
+	// bulk flow went as a full record and a 4-byte one after it (KV-07).
+	bondChunk      = MaxFrame - 8 - 4 - 2 - sealOverhead
 	bondHedgeAfter = 400 * time.Millisecond
 	bondTick       = 20 * time.Millisecond
 	bondIdleTick   = 2 * time.Second // the tick of a bond with nothing in flight: a kick wakes it sooner
@@ -174,6 +188,7 @@ type Bond struct {
 	legs map[*bondLeg]struct{}
 
 	ackNoLeg bool // tests: ACK as an end without [leg] does
+	answered bool // the far end has answered on some leg (Answered)
 
 	// sending
 	pending  []*bondChunkT // never sent
@@ -523,6 +538,14 @@ func (b *Bond) Done() bool {
 	return b.closed
 }
 
+// Answered reports whether the far end has answered on any leg: it has the
+// bond, so no leg may ask it to start one any more (JoinCreate).
+func (b *Bond) Answered() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.answered
+}
+
 // Legs is the number of live legs.
 func (b *Bond) Legs() int {
 	b.mu.Lock()
@@ -686,6 +709,7 @@ func (b *Bond) reader(l *bondLeg) {
 			}
 			b.mu.Lock()
 			l.accepted = true
+			b.answered = true
 			b.kickLocked()
 			if !b.peerFinSet {
 				b.peerFinSet, b.peerFin = true, binary.BigEndian.Uint64(body)
@@ -719,6 +743,7 @@ func (b *Bond) recv(l *bondLeg, off uint64, data []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.accepted = true
+	b.answered = true
 	b.kickLocked()
 	l.rcvd += uint64(len(data))
 	if l.rcvd-l.rcvdAcked >= uint64(bondAckEvery) {
@@ -781,6 +806,7 @@ func (b *Bond) ack(l *bondLeg, rcv, read uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.accepted = true
+	b.answered = true
 	b.kickLocked()
 	if rcv > b.nextOff {
 		rcv = b.nextOff
@@ -1027,7 +1053,7 @@ func (b *Bond) writer(l *bondLeg) {
 				code := b.closeCode
 				l.endLocked("done")
 				b.mu.Unlock()
-				WriteFrame(l.rw, FrameClose, []byte{code})
+				l.rw.Write(CloseFrames(code))
 				return
 			}
 			if l.ackDue {

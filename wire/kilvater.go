@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -213,7 +215,7 @@ func (w *kilWire) openTunnel(ctx context.Context) (net.Conn, error) {
 		h.Set("Origin", origin)
 		h.Set("Referer", origin+"/")
 		h.Set("Accept-Encoding", chromeAcceptEncoding)
-		browserHeaders(h, "fetch")
+		browserHeadersAs(h, "fetch", w.spec.Fingerprint)
 		return h
 	})
 }
@@ -297,7 +299,7 @@ func (w *kilWire) loadPage(cc *http2.ClientConn, wrote chan<- struct{}, headers 
 	defer done()
 	origin := "https://" + w.authority()
 	h := http.Header{}
-	browserHeaders(h, "navigate")
+	browserHeadersAs(h, "navigate", w.spec.Fingerprint)
 	w.conditional(h, "/")
 	req, err := newGet(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: signal}), origin+"/", h)
 	if err != nil {
@@ -309,7 +311,19 @@ func (w *kilWire) loadPage(cc *http2.ClientConn, wrote chan<- struct{}, headers 
 	}
 	defer resp.Body.Close()
 	if d, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
-		w.skew.Store(int64(d.Sub(w.now())))
+		// A cache on the way (a CDN edge) may answer with the Date the origin
+		// wrote and the Age the page has spent in it: Date alone would set
+		// the clock back by that much, and every tag would come out stale.
+		// Other edges write their own Date beside the Age, and adding the
+		// two there would set it forward as far. Which it is the answer does
+		// not say: of the two readings the one nearer this clock is taken.
+		now := w.now()
+		if age, err := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("Age")), 10, 31); err == nil && age > 0 {
+			if aged := d.Add(time.Duration(age) * time.Second); aged.Sub(now).Abs() < d.Sub(now).Abs() {
+				d = aged
+			}
+		}
+		w.skew.Store(int64(d.Sub(now)))
 		w.clocked.Store(true)
 	}
 	done()
@@ -375,6 +389,15 @@ func (w *kilWire) readPage(resp *http.Response) ([]pageAsset, error) {
 		if body, err = gzip.NewReader(resp.Body); err != nil {
 			return nil, err
 		}
+	case "br": // browserHeaders offers br and zstd, and a CDN edge takes the offer
+		body = brotli.NewReader(resp.Body)
+	case "zstd":
+		zr, err := zstd.NewReader(resp.Body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(8<<20))
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		body = zr
 	default:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, warmPageMax))
 		return nil, errors.New("kilvater: page encoding not read")
@@ -451,7 +474,7 @@ func (w *kilWire) fetchAsset(cc *http2.ClientConn, origin string, a pageAsset) {
 	defer cancel()
 	h := http.Header{}
 	h.Set("Referer", origin+"/")
-	browserHeaders(h, a.kind)
+	browserHeadersAs(h, a.kind, w.spec.Fingerprint)
 	w.conditional(h, a.path)
 	req, err := newGet(ctx, origin+a.path, h)
 	if err != nil {
@@ -565,6 +588,10 @@ func (fw *kilFrameWriter) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
+// halfClose tells the server the app sent its last byte: the server ends its
+// writing to the target and goes on reading the answer.
+func (fw *kilFrameWriter) halfClose() error { return fw.sh.WriteClose(0) }
 
 type kilFrameReader struct {
 	r   io.Reader

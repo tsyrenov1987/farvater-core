@@ -1,6 +1,8 @@
 package wire
 
 import (
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +40,31 @@ func TestChromeMajorFollowsTheCalendar(t *testing.T) {
 	} {
 		if got := chromeMajorAt(c.at); got != c.want {
 			t.Errorf("%s: Chrome %d, want %d", c.at.Format(time.DateOnly), got, c.want)
+		}
+	}
+}
+
+// KV-10: with Edge's TLS the headers name Edge, as Edge 131 really does; with
+// Chrome's they name Chrome.
+func TestBrowserHeadersNameTheBrowserOfTheTLS(t *testing.T) {
+	if got, want := uaCHFor("Microsoft Edge", 131), `"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"`; got != want {
+		t.Fatalf("Edge 131 Sec-CH-UA %q, want %q", got, want)
+	}
+	for _, variant := range []string{"navigate", "fetch", "style"} {
+		e, c := http.Header{}, http.Header{}
+		browserHeadersAs(e, variant, "edge")
+		browserHeadersAs(c, variant, "chrome")
+		if ua := e.Get("User-Agent"); !strings.Contains(ua, " Chrome/") || !strings.Contains(ua, " Safari/537.36 Edg/") {
+			t.Errorf("%s: Edge User-Agent %q", variant, ua)
+		}
+		if ch := e.Get("Sec-CH-UA"); !strings.Contains(ch, `"Microsoft Edge"`) || strings.Contains(ch, "Google Chrome") {
+			t.Errorf("%s: Edge Sec-CH-UA %q", variant, ch)
+		}
+		if strings.Contains(c.Get("User-Agent"), "Edg/") || !strings.Contains(c.Get("Sec-CH-UA"), `"Google Chrome"`) {
+			t.Errorf("%s: Chrome headers %q %q", variant, c.Get("User-Agent"), c.Get("Sec-CH-UA"))
+		}
+		if len(e) != len(c) {
+			t.Errorf("%s: Edge sends %d headers, Chrome %d", variant, len(e), len(c))
 		}
 	}
 }

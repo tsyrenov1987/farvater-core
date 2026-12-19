@@ -426,9 +426,47 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 	return nil, last
 }
 
-// DialPacket: UDP rides the first leg alone.
+// DialPacket: UDP rides one leg alone. Not the first as written, which in
+// the bonds handed out is the spared one and may be resting while the others
+// carry: a leg that is neither first, then a spared one, then a resting one,
+// and the next in line if a leg does not open (KV-11).
 func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
-	return w.legs[0].DialPacket(ctx)
+	order := w.packetOrder()
+	var last error
+	for n, i := range order {
+		tctx, cancel := ctx, context.CancelFunc(func() {})
+		if n < len(order)-1 {
+			tctx, cancel = context.WithTimeout(ctx, bondPacketTry)
+		}
+		s, err := w.legs[i].DialPacket(tctx)
+		cancel()
+		if err == nil {
+			return s, nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, last
+}
+
+// bondPacketTry is how long a leg has to open for UDP while another is left
+// to try.
+var bondPacketTry = 4 * time.Second
+
+func (w *bondWire) packetOrder() []int {
+	order := make([]int, 0, len(w.legs))
+	for _, rest := range []bool{false, true} {
+		for _, spare := range []bool{false, true} {
+			for i, l := range w.legs {
+				if (w.resting(i) > 0) == rest && l.Spec().Spare == spare {
+					order = append(order, i)
+				}
+			}
+		}
+	}
+	return order
 }
 
 var _ PacketWire = (*bondWire)(nil)
@@ -533,8 +571,14 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 						st = countedLeg{st, lc}
 					}
 					spare := s.w.legs[i].Spec().Spare
-					body, _ := join(create, spare)
-					if err = kilvater.WriteFrame(st, kilvater.FrameJoin, body); err == nil {
+					// Only until the server is known to have the bond: a leg
+					// that joins late (its rest ran out, a slow open) after the
+					// server lost the bond would otherwise have it dial the
+					// target anew in the middle of the flow (KV-03).
+					body, _ := join(create && !b.Answered(), spare)
+					// The JOIN goes with a PAD in one record, so the record's
+					// size does not give the length of the target's name.
+					if _, err = st.Write(kilvater.JoinFrames(body)); err == nil {
 						accepted = b.RunLegSpare(st, false, strconv.Itoa(i), spare)
 					} else {
 						if lc != nil {

@@ -190,6 +190,15 @@ func EndFrames() []byte {
 	return AppendFrame(b, FrameEnd, nil)
 }
 
+// WriteClose writes CLOSE with a PAD ahead of it as one write, so the frame's
+// fixed five bytes never make a record of their own.
+func (s *Shaper) WriteClose(code byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.w.Write(CloseFrames(code))
+	return err
+}
+
 // WriteRaw writes b, frames made already, under the shaper's lock.
 func (s *Shaper) WriteRaw(w func([]byte) error, b []byte) error {
 	s.mu.Lock()

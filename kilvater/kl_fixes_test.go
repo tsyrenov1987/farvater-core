@@ -68,7 +68,7 @@ func TestBondMaxPerKey(t *testing.T) {
 		downR, downW := io.Pipe()
 		done := make(chan struct{})
 		go func() { s.join(label, "t", body, upR, downW, nil); downW.Close(); close(done) }()
-		typ, fb, err := ReadFrame(downR, nil)
+		typ, fb, err := readSkipPad(downR)
 		go io.Copy(io.Discard, downR)
 		upW.Close()
 		<-done

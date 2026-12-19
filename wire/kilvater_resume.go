@@ -179,6 +179,7 @@ type kilResume struct {
 	off        bool   // the flow cannot be resumed (or no longer)
 	recovering bool
 	closed     bool
+	fin        bool // the app finished sending; said again on every new stream
 	probe      *time.Timer
 
 	// the reader's own
@@ -231,6 +232,28 @@ func (r *kilResume) Write(p []byte) (int, error) {
 		// p was held, and went out again with the rest on the new stream.
 	}
 	return len(p), nil
+}
+
+// halfClose tells the server the app sent its last byte: the server ends its
+// writing to the target and goes on reading the answer. CLOSE, not END, which
+// would end the flow.
+func (r *kilResume) halfClose() error {
+	r.mu.Lock()
+	for r.recovering && !r.closed {
+		r.cond.Wait()
+	}
+	if r.closed {
+		r.mu.Unlock()
+		return errKilClosed
+	}
+	r.fin = true
+	sh, gen := r.sh, r.gen
+	r.mu.Unlock()
+	if err := sh.WriteClose(0); err != nil {
+		// A stream that takes the flow over says it again.
+		return r.recover(gen)
+	}
+	return nil
 }
 
 // giveUp stops keeping the sent bytes for a server that has said nothing.
@@ -555,6 +578,7 @@ func (r *kilResume) reattachOn(ctx context.Context, w *kilWire) error {
 		return fail(errKilNoResume)
 	}
 	again := append([]byte(nil), rest...) // before Ack, which moves the buffer
+	fin := r.fin
 	r.up.Ack(from)
 	r.st, r.sh = st, sh
 	r.gen++
@@ -567,6 +591,11 @@ func (r *kilResume) reattachOn(ctx context.Context, w *kilWire) error {
 	// the bytes sent again.
 	if len(again) > 0 {
 		if err := sh.WriteData(again); err != nil {
+			return fail(err)
+		}
+	}
+	if fin {
+		if err := sh.WriteClose(0); err != nil {
 			return fail(err)
 		}
 	}

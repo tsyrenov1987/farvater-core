@@ -84,7 +84,7 @@ func TestSplitPutOrder(t *testing.T) {
 // reaper leaves at once instead of ticking for the life of the process.
 func TestSplitReapLeavesWithEndedDownlink(t *testing.T) {
 	var tb splitTable
-	s, ok := tb.get("AAAA", Identity{}, time.Now())
+	s, ok := tb.get(testSplitSID, Identity{}, time.Now(), true, false)
 	if !ok {
 		t.Fatal("no session")
 	}
@@ -92,9 +92,9 @@ func TestSplitReapLeavesWithEndedDownlink(t *testing.T) {
 	s.downOn = true
 	s.mu.Unlock()
 	left := make(chan struct{})
-	go func() { tb.reap("AAAA", s); close(left) }()
-	tb.drop("AAAA", s, io.EOF)
-	tb.drop("AAAA", s, io.EOF) // a second drop is harmless
+	go func() { tb.reap(testSplitSID, s); close(left) }()
+	tb.drop(testSplitSID, s, io.EOF)
+	tb.drop(testSplitSID, s, io.EOF) // a second drop is harmless
 	select {
 	case <-left:
 	case <-time.After(2 * time.Second):

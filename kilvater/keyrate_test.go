@@ -53,3 +53,43 @@ func TestSetKeyRatesReachesOpenAndNewKeys(t *testing.T) {
 	var nilM *Metrics
 	nilM.SetKeyRates(map[string]int64{"x": 1}) // must not panic
 }
+
+// KV-04: many streams of one key share its rate, and the debt of a burst is
+// over within the wait bound.
+func TestPacerSharedByStreamsAndDebtBounded(t *testing.T) {
+	const rate = 100 << 10
+	p := newPacer(rate)
+	now := time.Unix(0, 0)
+	// 32 streams, each moving a 32 KiB buffer and then sleeping what it is told.
+	wake := make([]time.Time, 32)
+	for i := range wake {
+		wake[i] = now
+	}
+	moved := 0
+	end := now.Add(60 * time.Second)
+	for {
+		i := 0
+		for j := range wake {
+			if wake[j].Before(wake[i]) {
+				i = j
+			}
+		}
+		if !wake[i].Before(end) {
+			break
+		}
+		moved += 32 << 10
+		wake[i] = wake[i].Add(p.take(32<<10, wake[i]))
+	}
+	if got := float64(moved) / 60; got > 1.3*rate {
+		t.Fatalf("32 streams moved %.0f B/s at a rate of %d", got, rate)
+	}
+	// After any burst a small read waits no longer than the bound, and after
+	// the bound has passed it does not wait at all.
+	p.take(1<<30, end)
+	if d := p.take(40, end); d > pacerMaxWait {
+		t.Fatalf("a read waits %v after a burst, over the %v bound", d, pacerMaxWait)
+	}
+	if d := p.take(40, end.Add(pacerMaxWait+time.Second)); d != 0 {
+		t.Fatalf("a read still waits %v once the bound has passed", d)
+	}
+}

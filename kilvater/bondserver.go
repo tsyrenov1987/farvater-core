@@ -71,7 +71,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 	}
 	if network != NetTCP {
 		s.Metrics.bondRefused(route, "network")
-		WriteFrame(down, FrameClose, []byte{1})
+		down.Write(CloseFrames(1))
 		return
 	}
 	key := label + "/" + hex.EncodeToString(sid[:])
@@ -88,7 +88,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 			}
 			bonds.mu.Unlock()
 			s.Metrics.bondRefused(route, why)
-			WriteFrame(down, FrameClose, []byte{2}) // no such bond
+			down.Write(CloseFrames(2)) // no such bond
 			return
 		}
 		sb = &srvBond{label: label, b: NewBond(), ready: make(chan struct{})}
@@ -131,7 +131,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 	}
 	if !sb.ok {
 		s.Metrics.bondRefused(route, "dial")
-		WriteFrame(down, FrameClose, []byte{1})
+		down.Write(CloseFrames(1))
 		return
 	}
 	s.Metrics.bondLegStart(route)
@@ -155,6 +155,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	cancel()
 	if err != nil {
 		s.log("bond dial %s: %v", addr, err)
+		s.Metrics.dialFailed(err)
 		close(sb.ready)
 		sb.b.Abort(1, err)
 		s.Metrics.bondEnd(sb.b.Stats())

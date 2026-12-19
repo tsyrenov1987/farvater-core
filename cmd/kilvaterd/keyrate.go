@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -62,7 +63,9 @@ func parseBitRate(s string) (int64, error) {
 		}
 	}
 	v, err := strconv.ParseFloat(t, 64)
-	if err != nil || v <= 0 || v*float64(mul) < 64e3 {
+	// NaN passes every comparison below, and a rate past int64 wraps: both
+	// used to leave the key with no limit at all, silently.
+	if err != nil || math.IsNaN(v) || v <= 0 || v*float64(mul) < 64e3 || v*float64(mul) > 1e12 {
 		return 0, fmt.Errorf("rate %q: want 64kbit or more", s)
 	}
 	return int64(v * float64(mul)), nil

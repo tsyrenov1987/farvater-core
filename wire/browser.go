@@ -4,6 +4,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -39,7 +40,12 @@ func chromeUACH() string { return chromeUACHFor(chromeMajor()) }
 // (user_agent_utils.cc, seed = major), so one version always sends the same
 // string: Chrome 133 sends "Not(A:Brand";v="99", "Google Chrome";v="133",
 // "Chromium";v="133". A random order per request is no Chrome's.
-func chromeUACHFor(v int) string {
+func chromeUACHFor(v int) string { return uaCHFor("Google Chrome", v) }
+
+// uaCHFor is chromeUACHFor for any Chromium browser: Edge makes its list the
+// same way with its own brand, and Edge 131 sends "Microsoft Edge";v="131",
+// "Chromium";v="131", "Not_A Brand";v="24".
+func uaCHFor(brand string, v int) string {
 	chars := [...]string{" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"}
 	greaseVersions := [...]string{"8", "99", "24"}
 	orders := [6][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
@@ -47,13 +53,26 @@ func chromeUACHFor(v int) string {
 	in := [3]string{
 		`"Not` + chars[v%len(chars)] + "A" + chars[(v+1)%len(chars)] + `Brand";v="` + greaseVersions[v%len(greaseVersions)] + `"`,
 		`"Chromium";v="` + vs + `"`,
-		`"Google Chrome";v="` + vs + `"`,
+		`"` + brand + `";v="` + vs + `"`,
 	}
 	var out [3]string
 	for i, at := range orders[v%len(orders)] {
 		out[at] = in[i]
 	}
 	return out[0] + ", " + out[1] + ", " + out[2]
+}
+
+// browserHeadersAs is browserHeaders for the browser whose TLS the path
+// wears. An edge that ends the TLS (a CDN's) sees the ClientHello and the
+// headers together, and Edge's hello with Chrome's name in them is neither
+// browser (KV-10). Edge differs from Chrome in the two headers that name it.
+func browserHeadersAs(h http.Header, variant, fp string) {
+	if strings.EqualFold(fp, "edge") {
+		v := chromeMajor()
+		setIfAbsent(h, "User-Agent", chromeUA()+" Edg/"+strconv.Itoa(v)+".0.0.0")
+		setIfAbsent(h, "Sec-CH-UA", uaCHFor("Microsoft Edge", v))
+	}
+	browserHeaders(h, variant)
 }
 
 // browserHeaders adds the headers Chrome sends, for the request variant

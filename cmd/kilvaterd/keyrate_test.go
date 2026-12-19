@@ -26,3 +26,14 @@ func TestReadKeyRates(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBitRateRefusesNaNAndHuge(t *testing.T) {
+	for _, s := range []string{"NaN", "nanmbit", "Inf", "1e30", "1e30gbit"} {
+		if v, err := parseBitRate(s); err == nil {
+			t.Fatalf("%q parsed as %d", s, v)
+		}
+	}
+	if v, err := parseBitRate("5mbit"); err != nil || v != 5e6 {
+		t.Fatalf("5mbit: %d, %v", v, err)
+	}
+}

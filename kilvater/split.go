@@ -1,6 +1,7 @@
 package kilvater
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -46,6 +47,20 @@ const (
 	// drops idle responses does not cut the stream. Yandex Cloud CDN kept a
 	// response through 40 s of quiet and cut it at 70 s (measured 18.11).
 	splitKeepalive = 15 * time.Second
+)
+
+// A session whose downlink has not come yet is held by nothing but its key's
+// tag: it has no place in the key's stream limit. What such sessions may hold
+// is bounded here, per key and for the server, so a key cannot fill the
+// memory with uplink pieces of sessions it never opens (KV-02). A client's
+// own pieces run ahead of its downlink by at most splitInFlight pieces, and a
+// flow's last piece often arrives after its downlink has gone and makes a
+// session of its own for splitIdle: the counts are generous for that.
+const (
+	splitOrphanKeySess  = 1024
+	splitOrphanSess     = 16384
+	splitOrphanKeyBytes = 16 << 20
+	splitOrphanBytes    = 256 << 20
 )
 
 var errSplitPending = errors.New("kilvater: split uplink too far ahead")
@@ -114,31 +129,95 @@ type splitSess struct {
 	wmu sync.Mutex // one writer to pw at a time, in order
 	pr  *io.PipeReader
 	pw  *io.PipeWriter
+
+	// Under the table's mu: the session has had no downlink yet, and the
+	// bytes of uplink it has been charged for while so.
+	orphan      bool
+	orphanV2    bool
+	orphanBytes int
 }
 
 type splitTable struct {
 	mu sync.Mutex
 	m  map[string]*splitSess
+
+	orphans     int            // sessions with no downlink yet
+	orphanBytes int            // uplink bytes they were given
+	keyOrphans  map[string]int // the same per v2 key
+	keyBytes    map[string]int
 }
 
-func (t *splitTable) get(sid string, id Identity, now time.Time) (*splitSess, bool) {
+// charge counts n more uplink bytes to a session that has no downlink yet,
+// or refuses them when its key or the server holds enough of such already.
+func (t *splitTable) charge(s *splitSess, n int) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !s.orphan {
+		return true
+	}
+	if t.orphanBytes+n > splitOrphanBytes || (s.orphanV2 && t.keyBytes[s.label]+n > splitOrphanKeyBytes) {
+		return false
+	}
+	s.orphanBytes += n
+	t.orphanBytes += n
+	if s.orphanV2 {
+		t.keyBytes[s.label] += n
+	}
+	return true
+}
+
+// adopt takes s off the count of sessions without a downlink; under mu.
+func (t *splitTable) adopt(s *splitSess) {
+	if !s.orphan {
+		return
+	}
+	s.orphan = false
+	t.orphans--
+	t.orphanBytes -= s.orphanBytes
+	if s.orphanV2 {
+		if t.keyOrphans[s.label]--; t.keyOrphans[s.label] <= 0 {
+			delete(t.keyOrphans, s.label)
+		}
+		if t.keyBytes[s.label] -= s.orphanBytes; t.keyBytes[s.label] <= 0 {
+			delete(t.keyBytes, s.label)
+		}
+	}
+}
+
+// get finds the session, or makes it when fresh allows (the key is within
+// its limits) and there is room for one more without a downlink.
+func (t *splitTable) get(sid string, id Identity, now time.Time, fresh, down bool) (*splitSess, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.m == nil {
 		t.m = map[string]*splitSess{}
+		t.keyOrphans = map[string]int{}
+		t.keyBytes = map[string]int{}
 	}
 	if s, ok := t.m[sid]; ok {
 		// A session belongs to the key that opened it: another key's tag on
 		// the same sid is refused, not joined.
 		return s, s.label == id.Label() && s.key == id.Key()
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(sid)
-	if err != nil {
+	// Strict: one session id has one spelling, not four.
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(sid)
+	if err != nil || len(raw) != 16 {
+		return nil, false
+	}
+	// The room is for sessions made by an uplink piece. A downlink is the
+	// session's owner arriving, taken off the count as soon as it is made:
+	// it is never refused for the pieces that came with no one behind them.
+	if !fresh || (!down && (t.orphans >= splitOrphanSess || (id.V2 && t.keyOrphans[id.Label()] >= splitOrphanKeySess))) {
 		return nil, false
 	}
 	pr, pw := io.Pipe()
-	s := &splitSess{label: id.Label(), key: id.Key(), sid: raw, pend: map[uint64][]byte{}, finAt: -1, last: now, done: make(chan struct{}), pr: pr, pw: pw}
+	s := &splitSess{label: id.Label(), key: id.Key(), sid: raw, pend: map[uint64][]byte{}, finAt: -1, last: now, done: make(chan struct{}), pr: pr, pw: pw,
+		orphan: true, orphanV2: id.V2}
 	t.m[sid] = s
+	t.orphans++
+	if id.V2 {
+		t.keyOrphans[s.label]++
+	}
 	go t.reap(sid, s)
 	return s, true
 }
@@ -172,6 +251,7 @@ func (t *splitTable) drop(sid string, s *splitSess, err error) {
 	if t.m[sid] == s {
 		delete(t.m, sid)
 	}
+	t.adopt(s)
 	t.mu.Unlock()
 	s.mu.Lock()
 	if s.err == nil {
@@ -237,7 +317,10 @@ func (s *splitSess) put(seq uint64, data []byte, fin bool) error {
 // serveSplit handles an admitted split request (ServeHTTP has verified its
 // tag and parsed its path).
 func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity, kind splitKind, sid string, seq uint64) {
-	ss, ok := s.split.get(sid, id, time.Now())
+	// A key over its byte limit opens no new session; a running one goes on.
+	fresh := !(id.V2 && s.Metrics != nil && s.MaxBytesPerKey > 0 &&
+		s.Metrics.stat(id.Label()).windowBytes(time.Now(), s.MaxBytesWindow) >= s.MaxBytesPerKey)
+	ss, ok := s.split.get(sid, id, time.Now(), fresh, kind == splitDown)
 	if !ok {
 		s.Decoy.ServeHTTP(w, r)
 		return
@@ -245,6 +328,9 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 	switch kind {
 	case splitUp:
 		data, fin, err := splitPiece(r)
+		if err == nil && !s.split.charge(ss, len(data)) {
+			err = errSplitPending
+		}
 		if err == nil {
 			err = ss.put(seq, data, fin)
 		}
@@ -260,6 +346,9 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		taken := ss.downOn
 		ss.downOn = true
 		ss.mu.Unlock()
+		s.split.mu.Lock()
+		s.split.adopt(ss)
+		s.split.mu.Unlock()
 		if taken {
 			s.Decoy.ServeHTTP(w, r) // one downlink per session
 			return
@@ -273,6 +362,11 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		}
 		defer s.Metrics.closeStream(ks)
 		defer s.split.drop(sid, ss, io.EOF)
+		// The uplink is not this request's body: when the downlink goes away
+		// (the edge cut it, the client's network died) nothing else ends a
+		// read of the session's pipe, and the stream would stay, with its
+		// place in the key's limit, for the life of the process.
+		defer context.AfterFunc(r.Context(), func() { s.split.drop(sid, ss, io.ErrClosedPipe) })()
 		fl, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)

@@ -357,7 +357,13 @@ func ParseURI(raw string) (PathSpec, error) {
 		spec.KeyID = q.Get("kid")
 		spec.Path = u.Path
 		if spec.Path == "" || spec.Path == "/" {
+			// The links handed out carry the path as path= beside the rest,
+			// not after the port: read there too, or a path other than the
+			// default is silently lost (KV-12).
 			spec.Path = "/connect"
+			if p := q.Get("path"); strings.HasPrefix(p, "/") && p != "/" {
+				spec.Path = p
+			}
 		}
 		spec.HostHeader = q.Get("host")
 		// mode=split carries each flow as separate requests, for a CDN that

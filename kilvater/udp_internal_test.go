@@ -89,3 +89,26 @@ func mustUDPEcho(t *testing.T) *net.UDPConn {
 	t.Cleanup(func() { c.Close() })
 	return c
 }
+
+// KV-08: when the idle limit ends an association, a client that stays silent
+// with its stream open must not hold the handler.
+func TestUDPIdleFreesSilentClient(t *testing.T) {
+	old := udpAssocIdle
+	udpAssocIdle = 100 * time.Millisecond
+	t.Cleanup(func() { udpAssocIdle = old })
+	echo := mustUDPEcho(t)
+	upR, upW := io.Pipe()
+	defer upW.Close()
+	downR, downW := io.Pipe()
+	go io.Copy(io.Discard, downR)
+	done := make(chan struct{})
+	go func() {
+		(&Server{AllowPrivate: true}).udp(context.Background(), echo.LocalAddr().String(), upR, downW, nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the handler still waits on a silent client after the idle limit")
+	}
+}

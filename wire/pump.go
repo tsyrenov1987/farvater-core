@@ -125,8 +125,30 @@ func runStream(ctx context.Context, conn io.Closer, w io.Writer, r io.Reader, up
 	go func() { upErr <- pumpUp(ctx, up, w, m, it) }()
 	downErr := make(chan error, 1)
 	go func() { downErr <- pumpDown(r, down, m, it) }()
-	return settle(ctx, upErr, downErr, cancel, func() { it.setTimeout(2 * time.Second) })
+	return settle(ctx, upErr, downErr, cancel, func() {
+		// A path that can tell the remote the app is done sending does so, and
+		// the answer gets the time a peer may need after the end of a request
+		// (KV-05); elsewhere the remote never learns of it, and waits in vain.
+		// Only the paths that name it: a CloseWrite of a bare TLS or TCP
+		// connection is another thing, and stays unused as before. Said aside,
+		// as a flow that is being taken over by a new stream holds it until
+		// that is done, and this loop has the answer to watch meanwhile.
+		if hc, ok := w.(interface{ halfClose() error }); ok {
+			it.setTimeout(halfCloseWait)
+			go func() {
+				if hc.halfClose() != nil {
+					it.setTimeout(2 * time.Second)
+				}
+			}()
+			return
+		}
+		it.setTimeout(2 * time.Second)
+	})
 }
+
+// halfCloseWait is how long a flow whose app finished sending, and whose
+// remote was told so, may stay quiet before it is closed.
+var halfCloseWait = time.Minute
 
 // settleClose is settle for a flow whose caller set up its own pumps (to read
 // a response header first): it closes conn and maps the two pumps' results.

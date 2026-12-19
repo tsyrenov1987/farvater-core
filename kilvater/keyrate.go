@@ -21,8 +21,12 @@ type pacer struct {
 }
 
 // pacerMaxWait bounds one sleep, so a stream that ends while its key is deep
-// in debt is not held long after it.
-const pacerMaxWait = 2 * time.Second
+// in debt is not held long after it, and the debt itself: what a key owes
+// past it is forgiven. At 2 s with no bound on the debt, K streams of a key
+// each moved a buffer every 2 s whatever the rate (32 streams at 800 kbit
+// ran five times over it), and the debt they ran up then held every later
+// read of the key for the full 2 s, for minutes (KV-04).
+const pacerMaxWait = 30 * time.Second
 
 func newPacer(bytesPerSec int64) *pacer {
 	r := float64(bytesPerSec)
@@ -48,11 +52,10 @@ func (p *pacer) take(n int, now time.Time) time.Duration {
 	if p.tokens >= 0 {
 		return 0
 	}
-	d := time.Duration(-p.tokens / p.rate * float64(time.Second))
-	if d > pacerMaxWait {
-		d = pacerMaxWait
+	if floor := -p.rate * pacerMaxWait.Seconds(); p.tokens < floor {
+		p.tokens = floor
 	}
-	return d
+	return time.Duration(-p.tokens / p.rate * float64(time.Second))
 }
 
 // keyPace is a key's pair of pacers; nil pointers mean no limit.
@@ -75,14 +78,20 @@ func (kp *keyPace) set(bps int64) {
 	kp.down.Store(newPacer(bps))
 }
 
-func pace(p *pacer, n int) {
+// pace holds the caller for what n bytes cost at the key's rate. The wait is
+// slept in steps: a rate that is changed or lifted meanwhile lets go of those
+// already waiting under the old one.
+func pace(at *atomic.Pointer[pacer], n int) {
+	p := at.Load()
 	if p == nil || n <= 0 {
 		return
 	}
-	if d := p.take(n, time.Now()); d > 0 {
-		time.Sleep(d)
+	for d := p.take(n, time.Now()); d > 0 && at.Load() == p; d -= pacerStep {
+		time.Sleep(min(d, pacerStep))
 	}
 }
+
+const pacerStep = time.Second
 
 // SetKeyRates sets per-key byte rates (bytes per second, each direction on its
 // own) by key label; keys not in rates run unlimited. It applies at once to

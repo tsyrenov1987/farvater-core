@@ -107,7 +107,7 @@ func (w *kilWire) splitHeader(path string) http.Header {
 	h.Set("Origin", origin)
 	h.Set("Referer", origin+"/")
 	h.Set("Accept-Encoding", chromeAcceptEncoding)
-	browserHeaders(h, "fetch")
+	browserHeadersAs(h, "fetch", w.spec.Fingerprint)
 	return h
 }
 
@@ -189,10 +189,11 @@ func (c *splitConn) Close() error {
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	err := c.down.Close()
-	go func() {
-		time.Sleep(splitPieceTimeout)
-		c.cancel()
-	}()
+	// The last pieces get splitPieceTimeout to go up. A timer, dropped as soon
+	// as they have gone, not a goroutine asleep for all of it after every
+	// flow (KV-12).
+	t := time.AfterFunc(splitPieceTimeout, c.cancel)
+	context.AfterFunc(c.ctx, func() { t.Stop() })
 	return err
 }
 

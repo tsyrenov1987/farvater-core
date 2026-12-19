@@ -93,7 +93,7 @@ func (ks *keyStat) addUp(n int) {
 	}
 	ks.up.Add(int64(n))
 	ks.m.upBytes.Add(int64(n))
-	pace(ks.pace.up.Load(), n)
+	pace(&ks.pace.up, n)
 }
 
 func (ks *keyStat) addDown(n int) {
@@ -102,7 +102,7 @@ func (ks *keyStat) addDown(n int) {
 	}
 	ks.down.Add(int64(n))
 	ks.m.downBytes.Add(int64(n))
-	pace(ks.pace.down.Load(), n)
+	pace(&ks.pace.down, n)
 }
 
 // NewMetrics makes a metrics sink. v, if given, supplies the replay-hit count

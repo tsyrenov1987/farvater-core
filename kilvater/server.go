@@ -544,10 +544,15 @@ func (s *Server) udp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	defer cancel()
 
 	// When the association ends from either side, close the socket so the
-	// reader below cannot block on it forever.
+	// reader below cannot block on it forever, and the client's side with
+	// it: UDP has no half-close, and a client gone quiet behind a dead NAT
+	// would otherwise hold the stream after the idle limit (KV-08).
 	go func() {
 		<-ctx.Done()
 		remote.Close()
+		if c, ok := up.(io.Closer); ok {
+			c.Close()
+		}
 	}()
 
 	// Reclaim an association that has gone quiet both ways; reset on traffic.
