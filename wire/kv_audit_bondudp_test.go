@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -287,52 +288,54 @@ func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
 }
 
 // KV-R3: a leg that has just answered is not made to prove it for each
-// association (the wait is a round trip before every first datagram). Its
-// streams are handed out at once and watched: a refusal rests the leg, no
-// answer in bondAnswerWait ends the trust, and either way the next stream
-// waits for its answer again.
+// association (the wait is a round trip before every first datagram): its
+// stream is handed out at once. If that stream is then refused, or left
+// unanswered, the association does not die with it, as it would with the
+// path sent to the back for ten minutes by the flow above: the leg loses its
+// trust, and what was written goes again on a stream asked for the slow way.
 func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 	defer func(d time.Duration) { bondAnswerWait = d }(bondAnswerWait)
-	bondAnswerWait = 100 * time.Millisecond
 	key, hexKey := kilTestKey(t)
 	spec := kilTestSpec(hexKey)
 	srv := kilServerFor(key)
-	var mode atomic.Int32 // 0 serve, 1 hold until a body byte, 2 refuse
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/connect" {
-			switch mode.Load() {
-			case 1:
-				var one [1]byte
-				r.Body.Read(one[:])
-				return
-			case 2:
-				w.WriteHeader(http.StatusForbidden)
-				return
+	echo := udpEcho(t)
+	to := Target{Host: "127.0.0.1", Port: echo.Port}
+	var mode [2]atomic.Int32 // per leg: 0 serve, 1 hold until a body byte, 2 refuse
+	leg := func(i int) *kilWire {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/connect" {
+				switch mode[i].Load() {
+				case 1:
+					var one [1]byte
+					if _, err := io.ReadFull(r.Body, one[:]); err != nil {
+						return
+					}
+					r.Body = struct {
+						io.Reader
+						io.Closer
+					}{io.MultiReader(bytes.NewReader(one[:]), r.Body), r.Body}
+				case 2:
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
 			}
+			srv.ServeHTTP(w, r)
+		})
+		kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
+			c, s := net.Pipe()
+			t.Cleanup(func() { c.Close(); s.Close() })
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		srv.ServeHTTP(w, r)
-	})
-	kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
-		c, s := net.Pipe()
-		t.Cleanup(func() { c.Close(); s.Close() })
-		go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
-		return c, nil
-	})
-	if err != nil {
-		t.Fatal(err)
+		return kw
 	}
-	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: []*kilWire{kw}, stats: make([]legCount, 1),
-		restTill: make([]atomic.Int64, 1), restFor: make([]atomic.Int64, 1), udp: make([]atomic.Int64, 1)}
+	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: []*kilWire{leg(0), leg(1)}, stats: make([]legCount, 2),
+		restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2), udp: make([]atomic.Int64, 2)}
 	t.Cleanup(func() { w.Close() })
-	until := func(what string, ok func() bool) {
-		t.Helper()
-		for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
-			if time.Now().After(end) {
-				t.Fatal(what)
-			}
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	dial := func(what string) PacketSession {
 		t.Helper()
@@ -342,35 +345,94 @@ func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 		}
 		return ps
 	}
-	dial("a leg that answers").Close()
-	if w.legUDP(0) != legAnswers {
-		t.Fatalf("mark %d after an answer in time, want legAnswers", w.legUDP(0))
+	pong := func(what string, ps PacketSession, msg string) {
+		t.Helper()
+		if err := ps.WritePacket([]byte(msg), to); err != nil {
+			t.Fatalf("%s: write: %v", what, err)
+		}
+		p, _, err := ps.ReadPacket()
+		if err != nil || !strings.HasSuffix(string(p), ":"+msg) {
+			t.Fatalf("%s: got %q, %v; want the echo of %q", what, p, err, msg)
+		}
 	}
 
-	// Trusted, the leg goes quiet: its stream is handed out with no answer
-	// (a wait would end in an error here, the leg being the only one and
-	// handed out all the same, so the mark is what tells), and the trust
-	// ends when the answer is late.
-	mode.Store(1)
-	ps := dial("a trusted leg gone quiet")
-	if w.resting(0) > 0 {
-		t.Fatal("a quiet leg rests")
+	first := w.packetOrder()[0]
+	other := 1 - first
+	ps := dial("a leg that answers")
+	if _, trusted := ps.(*trustPacket); trusted || w.legUDP(first) != legAnswers {
+		t.Fatalf("the first stream: trusted %v, mark %d; want it waited for and the leg marked legAnswers", trusted, w.legUDP(first))
 	}
-	until("the trust outlives a late answer", func() bool { return w.legUDP(0) == 0 })
+	pong("the first stream", ps, "one")
 	ps.Close()
 
-	// Trusted again, it refuses: the leg rests and the trust is gone.
-	mode.Store(0)
-	dial("the leg answers again").Close()
-	if w.legUDP(0) != legAnswers {
-		t.Fatalf("mark %d, want legAnswers", w.legUDP(0))
+	// Trusted and answering: handed out with no wait (one past the test's
+	// would not come), and the trust is renewed.
+	bondAnswerWait = time.Minute
+	ps = dial("a trusted leg")
+	if _, trusted := ps.(*trustPacket); !trusted {
+		t.Fatalf("a leg that has just answered was made to prove it again: %T", ps)
 	}
-	mode.Store(2)
+	pong("a trusted leg", ps, "two")
+	ps.Close()
+
+	// Trusted, it starts to refuse: the datagram written goes on the other
+	// leg and its answer comes back; the refusing leg rests, untrusted.
+	mode[first].Store(2)
+	bondAnswerWait = 2 * time.Second
 	ps = dial("a trusted leg that refuses")
-	until("a trusted leg that refused does not rest", func() bool { return w.resting(0) > 0 && w.legUDP(0) == 0 })
+	pong("a trusted leg that refuses", ps, "three")
+	if w.resting(first) == 0 || w.legUDP(first) != 0 {
+		t.Fatalf("the refusing leg: resting %v, mark %d; want it resting and unmarked", w.resting(first), w.legUDP(first))
+	}
+	if w.legUDP(other) != legAnswers {
+		t.Fatalf("the leg that took over: mark %d, want legAnswers", w.legUDP(other))
+	}
+	pong("the same association, later", ps, "four")
 	ps.Close()
-	if ps, err := w.DialPacket(ctx); err == nil {
-		ps.Close()
-		t.Fatal("a refusing leg was taken once the trust was gone")
+
+	// Trusted, the other leg goes quiet (its edge holds the request now):
+	// the stream is not left to hang, the datagram goes on the first leg.
+	mode[first].Store(0) // still resting: the other leg is asked first
+	mode[other].Store(1)
+	bondAnswerWait = 100 * time.Millisecond
+	ps = dial("a trusted leg gone quiet")
+	tp, trusted := ps.(*trustPacket)
+	if !trusted {
+		t.Fatalf("the leg that took over is not trusted: %T", ps)
+	}
+	<-tp.landed
+	bondAnswerWait = 2 * time.Second
+	if w.legUDP(other) != legSilent || w.resting(other) > 0 {
+		t.Fatalf("the quiet leg: mark %d, resting %v; want it silent and not resting", w.legUDP(other), w.resting(other))
+	}
+	pong("a trusted leg gone quiet", ps, "five")
+	ps.Close()
+
+	// An edge that holds the request and answers once the datagram goes is
+	// no worse off for the trust: the answer comes in time.
+	w.setLegUDP(other, legAnswers)
+	w.restTill[first].Store(time.Now().Add(time.Minute).UnixMilli())
+	ps = dial("a trusted leg whose edge holds requests")
+	pong("a trusted leg whose edge holds requests", ps, "six")
+	if w.legUDP(other) != legAnswers {
+		t.Fatalf("the holding leg that answered: mark %d, want legAnswers", w.legUDP(other))
+	}
+	ps.Close()
+
+	// Closed before its answer: nothing is dialled for it.
+	mode[first].Store(1)
+	mode[other].Store(1)
+	w.setLegUDP(w.packetOrder()[0], legAnswers)
+	bondAnswerWait = time.Minute
+	ps = dial("a trusted leg, closed at once")
+	tp = ps.(*trustPacket)
+	ps.Close()
+	select {
+	case <-tp.landed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a closed stream still waits for its answer")
+	}
+	if _, _, err := ps.ReadPacket(); err == nil {
+		t.Fatal("a closed stream reads")
 	}
 }

@@ -455,9 +455,10 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 //
 // The wait is a round trip before the first datagram of each association,
 // a DNS query among them. A leg that has just answered is not asked to
-// prove it again: for bondAnswerTrust its streams are handed out at once and
-// watched, and the first that is refused, or not answered in bondAnswerWait,
-// ends the trust.
+// prove it again: for bondAnswerTrust its streams are handed out at once,
+// inside a trustPacket. A stream refused there, or not answered in
+// bondAnswerWait, ends the trust and is not the association's end: what was
+// written is sent again on a stream asked for the slow way.
 func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	order := w.packetOrder()
 	sort.SliceStable(order, func(a, b int) bool {
@@ -466,10 +467,12 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	var last error
 	var kept PacketSession // the first stream left unanswered
 	keptLeg := -1
-	take := func(i int, s PacketSession) (PacketSession, error) {
+	take := func(s PacketSession, answered bool) (PacketSession, error) {
 		if kept != nil && kept != s {
 			kept.Close()
-			w.setLegUDP(keptLeg, legSilent) // silent while another leg answered
+			if answered {
+				w.setLegUDP(keptLeg, legSilent) // silent while another leg answered
+			}
 		}
 		return s, nil
 	}
@@ -491,11 +494,14 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 		a, ok := s.(streamAnswer)
 		if !ok {
 			w.rested(i, true)
-			return take(i, s)
+			return take(s, true)
 		}
-		if st := w.legUDP(i); st == legHolds || st == legAnswers {
-			go w.watchUnanswered(i, a, st, bondAnswerWait)
-			return take(i, s)
+		switch w.legUDP(i) {
+		case legHolds:
+			go w.watchUnanswered(i, a)
+			return take(s, false)
+		case legAnswers:
+			return take(w.trusted(i, s, a), false)
 		}
 		actx, acancel := context.WithTimeout(ctx, bondAnswerWait)
 		err = a.answered(actx)
@@ -504,7 +510,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 		case err == nil:
 			w.setLegUDP(i, legAnswers)
 			w.rested(i, true)
-			return take(i, s)
+			return take(s, true)
 		case ctx.Err() != nil:
 			s.Close()
 			last = err
@@ -526,7 +532,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	}
 	if kept != nil {
 		if ctx.Err() == nil {
-			go w.watchUnanswered(keptLeg, kept.(streamAnswer), legHolds, 0)
+			go w.watchUnanswered(keptLeg, kept.(streamAnswer))
 			return kept, nil
 		}
 		kept.Close()
@@ -538,7 +544,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 // with the time in ms above the two bits of it).
 const (
 	legHolds   = 1 // answered 200 only after the first datagram: its edge holds requests
-	legSilent  = 2 // gave no answer while another leg did; for bondSilentFor
+	legSilent  = 2 // gave no answer while another leg did, or when trusted; for bondSilentFor
 	legAnswers = 3 // answered 200 in time; trusted for bondAnswerTrust
 )
 
@@ -560,28 +566,144 @@ func (w *bondWire) setLegUDP(i int, v int32) {
 	}
 }
 
-// watchUnanswered waits for the answer to a stream handed out without one
-// and notes the leg as: legHolds for a leg that had not answered (the answer
-// may come whenever the first datagram goes), legAnswers for a trusted one,
-// whose answer is due within wait. It ends with the stream: closing it
-// settles the answer.
-func (w *bondWire) watchUnanswered(i int, a streamAnswer, as int32, wait time.Duration) {
-	ctx, cancel := context.Background(), context.CancelFunc(func() {})
-	if as == legAnswers {
-		ctx, cancel = context.WithTimeout(ctx, wait)
-	}
-	err := a.answered(ctx)
-	cancel()
+// watchUnanswered waits for the answer to a stream handed out without one,
+// on a leg whose edge holds requests or on the last one left: 200 marks the
+// leg legHolds, a refusal rests it and has its next stream wait again. It
+// ends with the stream: closing it settles the answer.
+func (w *bondWire) watchUnanswered(i int, a streamAnswer) {
+	err := a.answered(context.Background())
 	var se *H2StatusError
 	switch {
 	case err == nil:
-		w.setLegUDP(i, as)
+		w.setLegUDP(i, legHolds)
 	case errors.As(err, &se):
 		w.setLegUDP(i, 0)
 		w.rested(i, false)
-	case errors.Is(err, context.DeadlineExceeded):
-		w.setLegUDP(i, 0) // quiet: its next stream waits for the answer
 	}
+}
+
+// trustPacket is a UDP stream of a trusted leg, handed out before the
+// server's answer to it (see DialPacket). Until the answer comes it keeps
+// what is written, up to bondTrustKeep. If the stream is refused or stays
+// unanswered, the leg loses its trust, the stream is closed and another is
+// asked for the slow way, on whichever leg answers; what was kept goes there
+// first. The flow above sees none of it but the delay.
+type trustPacket struct {
+	w      *bondWire
+	leg    int
+	mark   int64 // the leg's mark the stream was handed out on
+	stop   context.CancelFunc
+	landed chan struct{} // closed once cur is the stream to read, or err is set
+
+	mu     sync.Mutex
+	cur    PacketSession
+	sent   []trustSent
+	size   int
+	done   bool
+	closed bool
+	err    error
+}
+
+type trustSent struct {
+	p      []byte
+	target Target
+}
+
+// bondTrustKeep is how much of an association's first datagrams a
+// trustPacket keeps for another leg.
+const bondTrustKeep = 16 << 10
+
+func (w *bondWire) trusted(i int, s PacketSession, a streamAnswer) PacketSession {
+	ctx, stop := context.WithCancel(context.Background())
+	t := &trustPacket{w: w, leg: i, mark: w.udp[i].Load(), stop: stop, landed: make(chan struct{}), cur: s}
+	go t.land(ctx, a, bondAnswerWait)
+	return t
+}
+
+func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Duration) {
+	defer close(t.landed)
+	defer t.stop()
+	actx, cancel := context.WithTimeout(ctx, wait)
+	err := a.answered(actx)
+	cancel()
+	w := t.w
+	t.mu.Lock()
+	if t.closed {
+		t.done, t.err = true, net.ErrClosed
+		t.mu.Unlock()
+		return
+	}
+	if err == nil {
+		t.done, t.sent = true, nil
+		t.mu.Unlock()
+		// Renewed only if no other stream has changed the leg's mark since.
+		w.udp[t.leg].CompareAndSwap(t.mark, time.Now().UnixMilli()<<2|legAnswers)
+		return
+	}
+	old := t.cur
+	t.mu.Unlock()
+	var se *H2StatusError
+	if errors.As(err, &se) {
+		w.setLegUDP(t.leg, 0)
+		w.rested(t.leg, false)
+	} else {
+		w.setLegUDP(t.leg, legSilent) // quiet when its answer was due
+	}
+	old.Close()
+	dctx, dcancel := context.WithTimeout(ctx, 2*bondPacketTry)
+	next, derr := w.DialPacket(dctx)
+	dcancel()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.done = true
+	switch {
+	case derr != nil:
+		t.err = derr
+	case t.closed:
+		next.Close()
+		t.err = net.ErrClosed
+	default:
+		for _, d := range t.sent {
+			next.WritePacket(d.p, d.target)
+		}
+		t.cur = next
+	}
+	t.sent = nil
+}
+
+func (t *trustPacket) WritePacket(p []byte, target Target) error {
+	t.mu.Lock()
+	cur, done, err := t.cur, t.done, t.err
+	if !done && t.size+len(p) <= bondTrustKeep {
+		t.sent = append(t.sent, trustSent{append([]byte(nil), p...), target})
+		t.size += len(p)
+	}
+	t.mu.Unlock()
+	if done {
+		if err != nil {
+			return err
+		}
+		return cur.WritePacket(p, target)
+	}
+	cur.WritePacket(p, target) // what its failure means is for land to say
+	return nil
+}
+
+func (t *trustPacket) ReadPacket() ([]byte, Target, error) {
+	<-t.landed // no datagram comes before the answer
+	if t.err != nil {
+		return nil, Target{}, t.err
+	}
+	return t.cur.ReadPacket()
+}
+
+func (t *trustPacket) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	cur := t.cur
+	t.mu.Unlock()
+	t.stop()
+	return cur.Close()
 }
 
 // bondPacketTry is how long a leg has to open for UDP while another is left
