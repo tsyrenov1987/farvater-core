@@ -50,9 +50,15 @@ func TestBondDialPacketPicksAndFallsBack(t *testing.T) {
 // not taken for UDP: the bond hands over to the next leg at once, the leg
 // that refused rests, and one that answers 200 is not resting after.
 func TestBondDialPacketSkipsARefusingLeg(t *testing.T) {
-	for _, code := range []int{http.StatusForbidden, http.StatusBadGateway} {
-		t.Run(strconv.Itoa(code), func(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		pad  string // "site" gathers the request body: the answer must not wait for its first byte
+	}{{http.StatusForbidden, ""}, {http.StatusBadGateway, ""}, {http.StatusForbidden, "site"}} {
+		code := tc.code
+		t.Run(strconv.Itoa(code)+tc.pad, func(t *testing.T) {
 			key, hexKey := kilTestKey(t)
+			spec := kilTestSpec(hexKey)
+			spec.Pad = tc.pad
 			srv := kilServerFor(key)
 			refuse := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/connect" {
@@ -64,7 +70,7 @@ func TestBondDialPacketSkipsARefusingLeg(t *testing.T) {
 			var asked [2]atomic.Int64
 			var ws []*kilWire
 			for i, h := range []http.Handler{refuse, srv} {
-				kw, err := newKilWire(kilTestSpec(hexKey), func(ctx context.Context) (net.Conn, error) {
+				kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
 					asked[i].Add(1)
 					c, s := net.Pipe()
 					t.Cleanup(func() { c.Close(); s.Close() })
@@ -110,7 +116,7 @@ func TestBondDialPacketSkipsARefusingLeg(t *testing.T) {
 
 			// Every leg refusing: the error names the status, and both rest.
 			w.legs[1].Close()
-			kw, _ := newKilWire(kilTestSpec(hexKey), func(ctx context.Context) (net.Conn, error) {
+			kw, _ := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
 				c, s := net.Pipe()
 				t.Cleanup(func() { c.Close(); s.Close() })
 				go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: refuse})
