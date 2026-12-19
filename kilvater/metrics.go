@@ -39,6 +39,7 @@ type Metrics struct {
 	failSeen    map[failLabel]uint64
 	failTick    uint64
 	failEvicted time.Time        // when a label was last given up
+	failFull    time.Time        // the last look that found every label a known key's
 	now         func() time.Time // a test's clock
 
 	bond bondMetrics
@@ -229,11 +230,18 @@ func (m *Metrics) authFailKey(id Identity, reason string) {
 		known := m.keys[l.key] != nil
 		var old failLabel
 		at, found := ^uint64(0), false
-		if known || now.Sub(m.failEvicted) >= failEvictEvery {
+		// A look that found no place to take is not repeated for
+		// failEvictEvery: every label is then a known key's, none of them is
+		// given up, and a flood would have each refusal walk them all under
+		// the lock the admissions take.
+		if now.Sub(m.failFull) >= failEvictEvery && (known || now.Sub(m.failEvicted) >= failEvictEvery) {
 			for k, v := range m.failSeen {
 				if v < at && m.keys[k.key] == nil {
 					old, at, found = k, v, true
 				}
+			}
+			if !found {
+				m.failFull = now
 			}
 		}
 		if !found {

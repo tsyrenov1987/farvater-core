@@ -103,6 +103,7 @@ func newKilWire(s PathSpec, dial func(context.Context) (net.Conn, error)) (*kilW
 		return nil, err
 	}
 	VerifiedThrough(s.ChromeOK)
+	lagFromKey(s.Key)
 	w := &kilWire{spec: s, key: k, pad: kilvater.ParsePadMode(s.Pad), now: time.Now}
 	if s.KeyID != "" {
 		id, err := kilvater.ParseKeyID(s.KeyID)

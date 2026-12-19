@@ -115,3 +115,39 @@ func TestMetricsFailLabelsKeepKnownKeys(t *testing.T) {
 		t.Fatalf("%d labels, want %d", n, maxFailLabels)
 	}
 }
+
+// When every label is a known key's, a flood finds no place and is counted
+// under "other" without walking the labels at each refusal; once ids that
+// never got in hold labels again, a known key still takes one at once.
+func TestMetricsFailLabelsAllKnown(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0)
+	m := NewMetrics(nil)
+	m.now = func() time.Time { return clock }
+	id := func(i int, salt byte) Identity {
+		return Identity{V2: true, KeyID: KeyID{byte(i), byte(i >> 8), salt}}
+	}
+	for i := 0; i < maxFailLabels; i++ {
+		m.stat(id(i, 'k').Label())
+		m.authFailKey(id(i, 'k'), FailMAC)
+	}
+	for sec := 0; sec < 300; sec++ {
+		clock = clock.Add(time.Second)
+		for i := 0; i < 50; i++ {
+			m.authFailKey(id(i, 'f'), FailMAC)
+		}
+	}
+	m.mu.Lock()
+	other, full := m.fails[failLabel{"other", FailMAC}], m.failFull
+	for i := 0; i < maxFailLabels; i++ {
+		if m.fails[failLabel{id(i, 'k').Label(), FailMAC}] != 1 {
+			t.Errorf("known key %d lost its label", i)
+		}
+	}
+	m.mu.Unlock()
+	if other != 300*50 {
+		t.Fatalf("other counts %d of %d", other, 300*50)
+	}
+	if clock.Sub(full) >= failEvictEvery {
+		t.Fatalf("the last look was %v ago: the flood is not walking the labels, but nor is anyone", clock.Sub(full))
+	}
+}

@@ -1,10 +1,13 @@
 package wire
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -16,13 +19,29 @@ import (
 
 // chromeMajor is the major version of Chrome stable by the host's clock, less
 // this process's updateLag.
-func chromeMajor() int { return chromeMajorAt(time.Now().Add(-updateLag)) }
+func chromeMajor() int { return chromeMajorAt(time.Now().Add(-time.Duration(updateLag.Load()))) }
 
 // updateLag is how long after a release this process goes on naming the one
-// before: up to three days, drawn once. Chrome reaches its users over days and
-// each takes it at a restart; every client of ours naming the new one from the
-// same second of the release day would be a mark of its own.
-var updateLag = time.Duration(rand.Int64N(int64(72 * time.Hour)))
+// before: up to three days. Chrome reaches its users over days and each takes
+// it at a restart; every client of ours naming the new one from the same
+// second of the release day would be a mark of its own. The lag is the
+// install's own, made from its key (lagFromKey): one drawn anew at each start
+// would have the same person name 160, then 159 after a restart, and Chrome
+// does not go back. Until a kilvater path is made it is a drawn one.
+var (
+	updateLag     atomic.Int64
+	updateLagOnce sync.Once
+)
+
+func init() { updateLag.Store(rand.Int64N(int64(72 * time.Hour))) }
+
+// lagFromKey fixes the lag by the first key a path is made with.
+func lagFromKey(key string) {
+	updateLagOnce.Do(func() {
+		sum := sha256.Sum256([]byte("chrome-update-lag\x00" + key))
+		updateLag.Store(int64(binary.BigEndian.Uint64(sum[:8]) % uint64(72*time.Hour)))
+	})
+}
 
 // tlsVerifiedMajor is the newest Chrome whose own ClientHello was laid next
 // to the one this core sends and found the same: 159.0.8154.108 on macOS,

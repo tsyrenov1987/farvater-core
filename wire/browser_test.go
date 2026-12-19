@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,5 +121,22 @@ func TestCvokAppliesWhenThePathIsMade(t *testing.T) {
 	}
 	if got := chromeMajorAt(far); got != 166+chromeAhead {
 		t.Fatalf("ceiling %d after the path was made, want %d", got, 166+chromeAhead)
+	}
+}
+
+// The lag is the install's: the same key gives the same one at every start.
+func TestUpdateLagIsTheKeysOwn(t *testing.T) {
+	was := updateLag.Load()
+	defer func() { updateLag.Store(was); updateLagOnce = sync.Once{} }()
+	var seen [2]int64
+	for i := range seen {
+		updateLagOnce = sync.Once{}
+		updateLag.Store(-1)
+		lagFromKey(strings.Repeat("ab", 32))
+		lagFromKey(strings.Repeat("cd", 32)) // the first key stands
+		seen[i] = updateLag.Load()
+	}
+	if seen[0] != seen[1] || seen[0] < 0 || seen[0] >= int64(72*time.Hour) {
+		t.Fatalf("lags %v", seen)
 	}
 }
