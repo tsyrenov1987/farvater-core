@@ -103,3 +103,22 @@ func TestBrowserHeadersNameTheBrowserOfTheTLS(t *testing.T) {
 		}
 	}
 }
+
+// Reading a link leaves the ceiling alone; the path made from it applies cvok.
+func TestCvokAppliesWhenThePathIsMade(t *testing.T) {
+	defer verifiedThrough.Store(0)
+	far := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
+	spec, err := ParseURI("kilvater://" + strings.Repeat("ab", 32) + "@192.0.2.1:8080?sni=a.example&path=%2Fconnect&cvok=" + strconv.Itoa(tlsVerifiedMajor) + "-166")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := chromeMajorAt(far); got != tlsVerifiedMajor+chromeAhead {
+		t.Fatalf("reading the link moved the ceiling to %d", got)
+	}
+	if _, err := newKilvater(spec); err != nil {
+		t.Fatal(err)
+	}
+	if got := chromeMajorAt(far); got != 166+chromeAhead {
+		t.Fatalf("ceiling %d after the path was made, want %d", got, 166+chromeAhead)
+	}
+}

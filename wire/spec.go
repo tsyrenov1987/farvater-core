@@ -90,6 +90,11 @@ type PathSpec struct {
 	// link's optional "pad" parameter. Empty means the default (moderate).
 	Pad string
 
+	// ChromeOK is the link's optional "cvok" parameter (browser.go,
+	// VerifiedThrough): how far the ClientHello was checked against Chrome.
+	// The path that is made from the link applies it; reading a link does not.
+	ChromeOK string
+
 	// KeyID is the kilvater v2 key id (16 hex), from the link's optional "kid"
 	// parameter. Set, the client sends v2 tags (the server verifies in O(1) by
 	// id); empty, it sends v1 tags. The link's key is the derived key.
@@ -354,7 +359,7 @@ func ParseURI(raw string) (PathSpec, error) {
 		spec.SNI = q.Get("sni")
 		spec.Fingerprint = first(kilvaterProfile(q.Get("fpc")), first(q.Get("fp"), "chrome"))
 		spec.Pad = q.Get("pad")
-		VerifiedThrough(q.Get("cvok"))
+		spec.ChromeOK = q.Get("cvok")
 		spec.KeyID = q.Get("kid")
 		spec.Path = u.Path
 		if spec.Path == "" || spec.Path == "/" {
