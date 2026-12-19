@@ -553,7 +553,7 @@ func (w *bondWire) legUDP(i int) int32 {
 		return 0
 	}
 	v := w.udp[i].Load()
-	st, age := int32(v&3), time.Since(time.UnixMilli(v>>2))
+	st, age := int32(v&3), time.Since(legEpoch)-time.Duration(v>>2)*time.Millisecond
 	if st == legSilent && age > bondSilentFor || st == legAnswers && age > bondAnswerTrust {
 		return 0
 	}
@@ -562,9 +562,15 @@ func (w *bondWire) legUDP(i int) int32 {
 
 func (w *bondWire) setLegUDP(i int, v int32) {
 	if i < len(w.udp) {
-		w.udp[i].Store(time.Now().UnixMilli()<<2 | int64(v))
+		w.udp[i].Store(legMark(v))
 	}
 }
+
+// legEpoch is what a mark's time counts from: the monotonic clock, which a
+// phone's wall clock set back does not stretch a mark's life by.
+var legEpoch = time.Now()
+
+func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | int64(v) }
 
 // watchUnanswered waits for the answer to a stream handed out without one,
 // on a leg whose edge holds requests or on the last one left: 200 marks the
@@ -582,6 +588,11 @@ func (w *bondWire) watchUnanswered(i int, a streamAnswer) {
 	}
 }
 
+// ErrBondLegsGone ends a UDP association whose stream was handed out on a
+// leg's trust when neither that leg nor another took it. It says the bond's
+// legs went away under the association, not that the path refuses UDP.
+var ErrBondLegsGone = errors.New("bond: the trusted leg did not answer and no other took the stream")
+
 // trustPacket is a UDP stream of a trusted leg, handed out before the
 // server's answer to it (see DialPacket). Until the answer comes it keeps
 // what is written, up to bondTrustKeep. If the stream is refused or stays
@@ -595,10 +606,13 @@ type trustPacket struct {
 	stop   context.CancelFunc
 	landed chan struct{} // closed once cur is the stream to read, or err is set
 
+	wmu sync.Mutex // one write at a time: the flow's, or the kept ones going again
+
 	mu     sync.Mutex
 	cur    PacketSession
 	sent   []trustSent
 	size   int
+	full   bool // a datagram did not fit: nothing after it is kept
 	done   bool
 	closed bool
 	err    error
@@ -637,47 +651,54 @@ func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Durati
 		t.done, t.sent = true, nil
 		t.mu.Unlock()
 		// Renewed only if no other stream has changed the leg's mark since.
-		w.udp[t.leg].CompareAndSwap(t.mark, time.Now().UnixMilli()<<2|legAnswers)
+		w.udp[t.leg].CompareAndSwap(t.mark, legMark(legAnswers))
 		return
 	}
 	old := t.cur
 	t.mu.Unlock()
-	var se *H2StatusError
-	if errors.As(err, &se) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		// Quiet when its answer was due; not if it has answered another
+		// stream since.
+		w.udp[t.leg].CompareAndSwap(t.mark, legMark(legSilent))
+	} else { // refused, or the stream broke
 		w.setLegUDP(t.leg, 0)
 		w.rested(t.leg, false)
-	} else {
-		w.setLegUDP(t.leg, legSilent) // quiet when its answer was due
 	}
 	old.Close()
-	dctx, dcancel := context.WithTimeout(ctx, 2*bondPacketTry)
+	dctx, dcancel := context.WithTimeout(ctx, bondPacketTry)
 	next, derr := w.DialPacket(dctx)
 	dcancel()
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.done = true
+	sent := t.sent
+	t.done, t.sent = true, nil
 	switch {
-	case derr != nil:
-		t.err = derr
 	case t.closed:
-		next.Close()
-		t.err = net.ErrClosed
-	default:
-		for _, d := range t.sent {
-			next.WritePacket(d.p, d.target)
+		if derr == nil {
+			next.Close()
 		}
-		t.cur = next
+		t.err = net.ErrClosed
+	case derr != nil:
+		t.err = fmt.Errorf("%w: %v", ErrBondLegsGone, derr)
+	default:
+		t.cur = next // Close reaches it from here on, a stuck write below too
 	}
-	t.sent = nil
+	failed := t.err != nil
+	t.mu.Unlock()
+	if failed {
+		return
+	}
+	for _, d := range sent {
+		next.WritePacket(d.p, d.target)
+	}
 }
 
 func (t *trustPacket) WritePacket(p []byte, target Target) error {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	t.mu.Lock()
 	cur, done, err := t.cur, t.done, t.err
-	if !done && t.size+len(p) <= bondTrustKeep {
-		t.sent = append(t.sent, trustSent{append([]byte(nil), p...), target})
-		t.size += len(p)
-	}
 	t.mu.Unlock()
 	if done {
 		if err != nil {
@@ -685,7 +706,21 @@ func (t *trustPacket) WritePacket(p []byte, target Target) error {
 		}
 		return cur.WritePacket(p, target)
 	}
-	cur.WritePacket(p, target) // what its failure means is for land to say
+	// What a failure of the stream means is for land to say; a datagram the
+	// stream would not carry on any leg is the caller's to hear of.
+	if err := cur.WritePacket(p, target); errors.Is(err, errKilUDPTarget) {
+		return err
+	}
+	t.mu.Lock()
+	if !t.done && !t.full {
+		if t.size+len(p) <= bondTrustKeep {
+			t.sent = append(t.sent, trustSent{append([]byte(nil), p...), target})
+			t.size += len(p)
+		} else {
+			t.full = true // no later one either: a stream is not sent with a hole in it
+		}
+	}
+	t.mu.Unlock()
 	return nil
 }
 

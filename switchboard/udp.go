@@ -170,7 +170,7 @@ func (s *Switchboard) serveUDP(ctx context.Context, c net.Conn) {
 		a.up.Add(int64(len(d.data)))
 		a.c.up.Add(int64(len(d.data)))
 		if err := a.ps.WritePacket(d.data, d.to); err != nil {
-			a.pathEnded(ctx)
+			a.pathEnded(ctx, err)
 			break
 		}
 	}
@@ -255,7 +255,7 @@ func (a *udpAssoc) pumpDown(ctx context.Context, cancel context.CancelFunc, c ne
 	for {
 		p, src, err := a.ps.ReadPacket()
 		if err != nil {
-			a.pathEnded(ctx)
+			a.pathEnded(ctx, err)
 			return
 		}
 		a.last.Store(nowMs())
@@ -275,7 +275,13 @@ func (a *udpAssoc) pumpDown(ctx context.Context, cancel context.CancelFunc, c ne
 
 // pathEnded is called when the path ended the association: if that came early
 // and with no answer, the path most likely refuses UDP and goes to the back.
-func (a *udpAssoc) pathEnded(ctx context.Context) {
+// Not a bond whose legs went away under a stream it had handed out: that is
+// its legs' trouble of the moment, and its next association says so on
+// opening, where the next path is tried.
+func (a *udpAssoc) pathEnded(ctx context.Context, err error) {
+	if errors.Is(err, wire.ErrBondLegsGone) {
+		return
+	}
 	if ctx.Err() == nil && a.answers.Load() == 0 && time.Since(a.start) < udpEarly {
 		a.s.mu.Lock()
 		a.s.udpBack[a.path] = nowMs() + udpBackFor.Milliseconds()

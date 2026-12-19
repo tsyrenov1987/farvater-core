@@ -435,4 +435,65 @@ func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 	if _, _, err := ps.ReadPacket(); err == nil {
 		t.Fatal("a closed stream reads")
 	}
+
+	// Trusted, and every leg refuses: the association ends with the error
+	// that tells the flow above it was the legs, not UDP on the path.
+	mode[first].Store(2)
+	mode[other].Store(2)
+	w.restTill[first].Store(0)
+	w.restTill[other].Store(0)
+	lead := w.packetOrder()[0]
+	w.setLegUDP(lead, legAnswers)
+	w.setLegUDP(1-lead, 0)
+	bondAnswerWait = 2 * time.Second
+	ps = dial("a trusted leg, all refusing")
+	ps.WritePacket([]byte("seven"), to)
+	if _, _, err := ps.ReadPacket(); !errors.Is(err, ErrBondLegsGone) {
+		t.Fatalf("every leg refused: %v, want ErrBondLegsGone", err)
+	}
+	if err := ps.WritePacket([]byte("eight"), to); !errors.Is(err, ErrBondLegsGone) {
+		t.Fatalf("a write after: %v, want ErrBondLegsGone", err)
+	}
+	ps.Close()
+	if w.resting(0) == 0 || w.resting(1) == 0 || w.legUDP(0) != 0 || w.legUDP(1) != 0 {
+		t.Fatalf("refusing legs: resting %v %v, marks %d %d; want both resting, unmarked", w.resting(0), w.resting(1), w.legUDP(0), w.legUDP(1))
+	}
 }
+
+// A trustPacket keeps no datagram after one that did not fit (the stream is
+// not sent again with a hole in it), tells of a second target at once, and
+// a mark's age is not the wall clock's.
+func TestTrustPacketKeeps(t *testing.T) {
+	w := &bondWire{udp: make([]atomic.Int64, 1), restTill: make([]atomic.Int64, 1), restFor: make([]atomic.Int64, 1)}
+	sink := &sinkPacket{}
+	tp := &trustPacket{w: w, cur: sink, landed: make(chan struct{}), stop: func() {}}
+	to := Target{Host: "192.0.2.1", Port: 9}
+	tp.WritePacket(make([]byte, 100), to)
+	tp.WritePacket(make([]byte, bondTrustKeep), to)
+	tp.WritePacket(make([]byte, 100), to)
+	if len(tp.sent) != 1 || !tp.full || sink.n != 3 {
+		t.Fatalf("kept %d, full %v, written %d; want 1 kept, full, all 3 written", len(tp.sent), tp.full, sink.n)
+	}
+	sink.err = errKilUDPTarget
+	if err := tp.WritePacket([]byte("x"), to); !errors.Is(err, errKilUDPTarget) {
+		t.Fatalf("a second target: %v", err)
+	}
+	sink.err = io.ErrClosedPipe
+	if err := tp.WritePacket([]byte("x"), to); err != nil {
+		t.Fatalf("a stream's failure before its answer is land's to tell: %v", err)
+	}
+
+	w.setLegUDP(0, legSilent)
+	if v := w.udp[0].Load() >> 2; v > time.Since(legEpoch).Milliseconds() || v > 1<<40 {
+		t.Fatalf("mark time %d ms: not counted from legEpoch", v)
+	}
+}
+
+type sinkPacket struct {
+	n   int
+	err error
+}
+
+func (s *sinkPacket) WritePacket([]byte, Target) error    { s.n++; return s.err }
+func (s *sinkPacket) ReadPacket() ([]byte, Target, error) { return nil, Target{}, io.EOF }
+func (s *sinkPacket) Close() error                        { return nil }
