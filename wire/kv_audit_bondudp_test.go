@@ -398,6 +398,17 @@ func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 	pong("a trusted leg", ps, "two")
 	ps.Close()
 
+	// Past bondCarryFresh and not heard from since, the leg proves it again.
+	bondAnswerWait = 2 * time.Second
+	w.udp[first].Store((time.Since(legEpoch)-bondCarryFresh-time.Second).Milliseconds()<<2 | legAnswers)
+	w.stats[first].heard.Store(0)
+	ps = dial("a leg trusted long ago, silent since")
+	if _, trusted := ps.(*trustPacket); trusted {
+		t.Fatal("a leg silent past bondCarryFresh was trusted")
+	}
+	pong("a leg trusted long ago", ps, "two-b")
+	ps.Close()
+
 	// A leg asked before the trusted one and silent is marked so once the
 	// trusted one has answered, and is not asked first for each association.
 	w.setLegUDP(other, legAnswers)

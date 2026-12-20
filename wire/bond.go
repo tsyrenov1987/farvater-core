@@ -115,6 +115,7 @@ type legCount struct {
 
 	rests, hedges, retx atomic.Int64 // from the bond: rested as stalled, carried a copy of a held-up chunk, a lost one again
 	rtt, minRTT, durMs  atomic.Int64 // ms: the last leg's smoothed chunk delay, the least seen, time the legs ran
+	heard               atomic.Int64 // ms since legEpoch the far end was last read from on the leg, this network (heardIn)
 
 	mu  sync.Mutex
 	why map[string]int64 // why legs failed to open or ended, by cause
@@ -235,11 +236,23 @@ func (w *bondWire) count(i int) *legCount {
 type countedLeg struct {
 	net.Conn
 	c *legCount
+
+	on  int32         // the network the stream was opened on
+	cur *atomic.Int32 // the network the device is on (bondWire.net)
 }
 
 func (l countedLeg) Read(p []byte) (int, error) {
 	n, err := l.Conn.Read(p)
-	l.c.down.Add(int64(n))
+	if n > 0 {
+		l.c.down.Add(int64(n))
+		if l.cur == nil || l.cur.Load() == l.on { // a stream from the network before says nothing of this one
+			h := time.Since(legEpoch).Milliseconds() + 1
+			l.c.heard.Store(h)
+			if l.cur != nil && l.cur.Load() != l.on { // NetChanged came between: take it back
+				l.c.heard.CompareAndSwap(h, 0)
+			}
+		}
+	}
 	return n, err
 }
 
@@ -368,6 +381,17 @@ func (w *bondWire) legFresh(net int32, i int) bool {
 	return i >= len(w.seen) || w.seen[i].Load() >= net
 }
 
+// streamNet is the network a stream leg i opens now is on: the one before, if
+// the leg is not refreshed yet and the stream may ride its old connection.
+// Ask before the stream takes its connection.
+func (w *bondWire) streamNet(i int) int32 {
+	n := w.net.Load()
+	if !w.legFresh(n, i) {
+		n--
+	}
+	return n
+}
+
 // NetChanged drops what the legs did for UDP: it was learnt on the network
 // left behind, or before the device slept, and the clock the marks run out
 // by stood still meanwhile. Every leg is asked for its answer again. at is
@@ -378,6 +402,9 @@ func (w *bondWire) NetChanged(at time.Time) {
 	w.net.Add(1)
 	for i := range w.udp {
 		w.udp[i].Store(0)
+	}
+	for i := range w.stats { // what the legs did on the old network says nothing of this one
+		w.stats[i].heard.Store(0)
 	}
 }
 
@@ -396,7 +423,9 @@ var bondDialStagger = 1500 * time.Millisecond
 // no leg open nothing rests: that is the network, not a leg.
 func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 	// The legs that are not resting first, then the resting ones: a flow
-	// never fails for a rest.
+	// never fails for a rest. A spared leg written first (spare=0, the CDN
+	// leg that lives under the white lists) stays first: a flow started on it
+	// has it at once, bondSpareJoin is for a spared leg written after others.
 	order := make([]int, 0, len(w.legs))
 	for _, rest := range []bool{false, true} {
 		for i := range w.legs {
@@ -409,6 +438,7 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 		n   int // the place in order
 		st  net.Conn
 		err error
+		on  int32 // the network the stream is on (streamNet)
 	}
 	dctx, cancel := context.WithCancel(ctx)
 	out := make(chan opened, len(order))
@@ -418,8 +448,9 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 		next++
 		pending++
 		go func() {
+			on := w.streamNet(order[n])
 			st, err := w.legs[order[n]].openTunnel(dctx)
-			out <- opened{n, st, err}
+			out <- opened{n, st, err, on}
 		}()
 	}
 	start()
@@ -470,7 +501,7 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 					}
 				}
 			}(pending)
-			return &bondSession{w: w, first: r.st, firstLeg: order[r.n]}, nil
+			return &bondSession{w: w, first: r.st, firstLeg: order[r.n], firstNet: r.on}, nil
 		case <-tick:
 			start()
 			stagger.Reset(bondDialStagger)
@@ -580,7 +611,7 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 		if i < len(w.udp) {
 			mark = w.udp[i].Load()
 		}
-		switch st := legState(mark); {
+		switch st := w.markState(i, mark); {
 		case st == legHolds:
 			go w.watchUnanswered(snet, i, a, take(s, false), mark)
 			return s, nil
@@ -642,7 +673,29 @@ func (w *bondWire) legUDP(i int) int32 {
 	if i >= len(w.udp) {
 		return 0
 	}
-	return legState(w.udp[i].Load())
+	return w.markState(i, w.udp[i].Load())
+}
+
+// markState is legState of leg i's mark v, but past bondCarryFresh an answer
+// is trusted on only while the leg is heard from: one silent since may have
+// died with no sign yet.
+func (w *bondWire) markState(i int, v int64) int32 {
+	st := legState(v)
+	if st == legAnswers && time.Since(legEpoch)-time.Duration(v>>2)*time.Millisecond > bondCarryFresh && !w.heardIn(i, bondCarryFresh) {
+		return 0
+	}
+	return st
+}
+
+// heardIn reports whether the far end was read from on leg i within d, on
+// the network the device is on (the clock is the monotonic one of legEpoch).
+func (w *bondWire) heardIn(i int, d time.Duration) bool {
+	if i >= len(w.stats) {
+		return false
+	}
+	h := w.stats[i].heard.Load()
+	age := time.Since(legEpoch).Milliseconds() + 1 - h
+	return h > 0 && age >= 0 && age < d.Milliseconds()
 }
 
 // legState is what the mark v says of its leg now: nothing once its time is up.
@@ -902,11 +955,21 @@ var bondPacketTry = 4 * time.Second
 // before the next leg is asked. A refusal comes in one round trip.
 var bondAnswerWait = time.Second
 
-// bondAnswerTrust is how long a leg that answered a UDP stream is handed
+// bondAnswerTrust is how long a leg that answered a UDP stream (and, past
+// bondCarryFresh, is still heard from: legUDP) is handed
 // the next ones without the wait; bondSilentFor is how long one that gave no
-// answer while another did stays behind the others.
+// answer while another did stays behind the others. 90 s, not 30, but past
+// 30 s (bondCarryFresh) only for a leg whose TCP flows were read from lately
+// (heard: UDP reads do not count): a page whose other requests run is followed
+// by a click whose DNS query would otherwise wait a round trip again; a leg
+// quiet that long proves it again, as before. A leg that died silently in that time (sleep without a
+// network change, a NAT that forgot it) costs the next association
+// bondAnswerWait, what was written goes again on another leg (bondTrustKeep)
+// and may so reach the target twice from another port, and with no other leg
+// taking a stream the association ends (ErrBondLegsGone) with its first
+// datagram lost.
 var (
-	bondAnswerTrust = 30 * time.Second
+	bondAnswerTrust = 90 * time.Second
 	bondSilentFor   = 2 * time.Minute
 	// bondHoldsFor is how long a leg whose answer came only after the first
 	// datagram is taken for one whose edge holds requests. Its own streams
@@ -937,6 +1000,7 @@ type bondSession struct {
 	w        *bondWire
 	first    net.Conn
 	firstLeg int
+	firstNet int32 // the network first is on
 	once     sync.Once
 }
 
@@ -944,6 +1008,18 @@ func (s *bondSession) Close() error {
 	s.once.Do(func() { s.first.Close() })
 	return nil
 }
+
+// bondSpareJoin is how long a flow waits before its spared leg (spare=, the
+// paid one) is opened and joined, unless that leg is the one it was dialed
+// on (spare=0: Dial asks it first, so such a bond saves nothing here) or no
+// other leg carries (othersCarry): then it joins at once, as before, for the
+// first leg may be the one the white lists froze. The price: legs frozen with
+// no NetChanged are still taken to carry until bondCarryFresh runs out, and
+// a flow in that window has its spared leg after the wait. With another leg carrying, a
+// web or API request is done inside the wait and costs the spared edge no
+// JOIN, PADs and their answers; a longer flow has it after the wait, and a
+// flow whose first leg ended (refused or dropped) at once.
+var bondSpareJoin = 300 * time.Millisecond
 
 // Defaults for bondTune. bondLegRetry is how long a dead leg waits before it is opened again, and
 // bondLegTries how many times in a row it may fail before it is let go when
@@ -962,6 +1038,23 @@ const (
 	bondLegRejoins      = 12
 	bondLegRejoinsAlone = 2
 )
+
+// bondCarryFresh: a leg the far end was heard on this recently is taken to
+// carry a new flow beside its first leg (othersCarry).
+const bondCarryFresh = 30 * time.Second
+
+// othersCarry reports whether a leg other than spared leg i and the flow's
+// first leg is there to carry it now: not spared, not resting, and heard from
+// lately. A leg not yet heard (the first flows, a leg whose opens hang) does
+// not count: the first leg may be frozen, and the spared one is then the way.
+func (s *bondSession) othersCarry(i int) bool {
+	for j, l := range s.w.legs {
+		if j != i && j != s.firstLeg && !l.Spec().Spare && s.w.resting(j) <= 0 && s.w.heardIn(j, bondCarryFresh) {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up <-chan []byte, down io.Writer, m Meter) (Outcome, error) {
 	var sid [kilvater.SessionIDLen]byte
@@ -1001,6 +1094,8 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 	alive := make(chan struct{}, len(s.w.legs)) // a leg ended
 	everUp := make(chan struct{})
 	var everOnce sync.Once
+	firstDown := make(chan struct{}) // the first leg's first try is over: a spared leg waits no more
+	var firstOnce sync.Once
 	for i := range s.w.legs {
 		i := i
 		legsWG.Add(1)
@@ -1008,29 +1103,41 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			defer legsWG.Done()
 			defer func() { alive <- struct{}{} }()
 			create, fails, pause := true, 0, tn.retry
-			if d := s.w.resting(i); d > 0 && i != s.firstLeg {
-				select { // the leg failed the flows before this one: it joins when its rest is over
+			d := s.w.resting(i)
+			var wake chan struct{}
+			if s.w.legs[i].Spec().Spare && d <= 0 && s.othersCarry(i) {
+				d, wake = bondSpareJoin, firstDown // a short flow is over before the spared leg is asked
+			}
+			if d > 0 && i != s.firstLeg { // the leg failed the flows before this one, or is spared: it joins after the wait
+				t := time.NewTimer(d)
+				select {
 				case <-ctx.Done():
+					t.Stop()
 					return
-				case <-time.After(d):
+				case <-wake:
+				case <-t.C:
 				}
+				t.Stop()
 			}
 			for ctx.Err() == nil && !b.Done() {
 				var st net.Conn
 				var err error
+				var on int32
 				if i == s.firstLeg && create {
-					st = s.first
+					st, on = s.first, s.firstNet
 				} else {
+					on = s.w.streamNet(i)
 					st, err = s.w.legs[i].openTunnel(ctx)
 				}
 				accepted := false
 				lc := s.w.count(i)
 				if err != nil && lc != nil && ctx.Err() == nil {
 					lc.cause("open:"+kilvater.ErrClass(err), 1)
+					lc.heard.Store(0) // what its older streams read does not have it carry
 				}
 				if err == nil {
 					if lc != nil {
-						st = countedLeg{st, lc}
+						st = countedLeg{st, lc, on, &s.w.net}
 					}
 					spare := s.w.legs[i].Spec().Spare
 					// Only until the server is known to have the bond: a leg
@@ -1045,9 +1152,13 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					} else {
 						if lc != nil {
 							lc.cause("join:"+kilvater.ErrClass(err), 1)
+							lc.heard.Store(0)
 						}
 						st.Close()
 					}
+				}
+				if i == s.firstLeg {
+					firstOnce.Do(func() { close(firstDown) })
 				}
 				if accepted {
 					everOnce.Do(func() { close(everUp) })

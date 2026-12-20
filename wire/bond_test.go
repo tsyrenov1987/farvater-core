@@ -200,6 +200,13 @@ func (c *legCtl) now() (int, int64) {
 	return c.dials, c.read
 }
 
+// heardAll has every leg heard from just now, as after the flows before.
+func heardAll(w *bondWire) {
+	for i := range w.stats {
+		w.stats[i].heard.Store(time.Since(legEpoch).Milliseconds() + 1)
+	}
+}
+
 func bondCtl(t *testing.T, ctl []*legCtl) *bondWire {
 	t.Helper()
 	key, hexKey := kilTestKey(t)
@@ -495,5 +502,192 @@ func TestBondDialFirstLegAlone(t *testing.T) {
 	sess.Close()
 	if a, b := dials[1].Load(), dials[2].Load(); a != 0 || b != 0 {
 		t.Fatalf("Dial knocked on the other legs: %d %d", a, b)
+	}
+}
+
+// A flow shorter than bondSpareJoin never opens the spared leg; a longer one
+// has it joined.
+func TestBondSpareJoinsLate(t *testing.T) {
+	defer func(d time.Duration) { bondSpareJoin = d }(bondSpareJoin)
+	for _, sp := range []int{1, 2} {
+		bondSpareJoin = 5 * time.Second
+		ctl := []*legCtl{{}, {}, {}}
+		w := bondCtl(t, ctl)
+		w.legs[sp].spec.Spare = true
+		heardAll(w)
+		pacedEcho(t, w, 16<<10, 0, func() {})
+		if d, _ := ctl[sp].now(); d != 0 {
+			t.Fatalf("spare=%d: a short flow opened the spared leg: %d dials", sp, d)
+		}
+		bondSpareJoin = 50 * time.Millisecond
+		pacedEcho(t, w, 1<<20, 10*time.Millisecond, func() {})
+		if d, _ := ctl[sp].now(); d == 0 {
+			t.Fatalf("spare=%d: a flow of 640 ms never joined the spared leg", sp)
+		}
+	}
+}
+
+// A spared leg that is the only one beside the first joins at once: the first
+// leg may open and then say nothing (frozen by the white lists).
+func TestBondSpareJoinsWhenFirstLegMute(t *testing.T) {
+	defer func(d time.Duration) { bondSpareJoin = d }(bondSpareJoin)
+	bondSpareJoin = 10 * time.Second
+	key, hexKey := kilTestKey(t)
+	srv := kilServerFor(key)
+	var dials [2]atomic.Int64
+	var ws []*kilWire
+	for i := 0; i < 2; i++ {
+		i := i
+		w, err := newKilWire(kilTestSpec(hexKey), func(ctx context.Context) (net.Conn, error) {
+			dials[i].Add(1)
+			c, s := net.Pipe()
+			t.Cleanup(func() { s.Close() })
+			var h http.Handler = srv
+			if i == 0 { // the edge takes the stream and what is sent on it, and answers nothing
+				h = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) })
+			}
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, w)
+	}
+	bw := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, len(ws)),
+		restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws))}
+	t.Cleanup(func() { bw.Close() })
+	bw.legs[1].spec.Spare = true
+	t0 := time.Now()
+	pacedEcho(t, bw, 16<<10, 0, func() {})
+	if took := time.Since(t0); took > 4*time.Second { // 0.9–1.3 s as before; held back, 10 s
+		t.Fatalf("a flow on a mute first leg took %v", took)
+	}
+	if dials[1].Load() == 0 {
+		t.Fatal("the spared leg never joined")
+	}
+}
+
+// A third leg whose opens hang carries nothing: the spared leg beside a mute
+// first leg still joins at once.
+func TestBondSpareJoinsWhenOtherLegHangs(t *testing.T) {
+	defer func(d time.Duration) { bondSpareJoin = d }(bondSpareJoin)
+	bondSpareJoin = 10 * time.Second
+	key, hexKey := kilTestKey(t)
+	srv := kilServerFor(key)
+	var dials [3]atomic.Int64
+	var ws []*kilWire
+	for i := 0; i < 3; i++ {
+		i := i
+		w, err := newKilWire(kilTestSpec(hexKey), func(ctx context.Context) (net.Conn, error) {
+			dials[i].Add(1)
+			if i == 1 { // the open never comes back
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			c, s := net.Pipe()
+			t.Cleanup(func() { s.Close() })
+			var h http.Handler = srv
+			if i == 0 {
+				h = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) })
+			}
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, w)
+	}
+	bw := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, len(ws)),
+		restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws))}
+	t.Cleanup(func() { bw.Close() })
+	bw.legs[2].spec.Spare = true
+	t0 := time.Now()
+	pacedEcho(t, bw, 16<<10, 0, func() {})
+	if took := time.Since(t0); took > 4*time.Second { // 0.9–1.3 s as before; held back, 10 s
+		t.Fatalf("a flow on a mute first leg took %v", took)
+	}
+	if dials[2].Load() == 0 {
+		t.Fatal("the spared leg never joined")
+	}
+}
+
+// A flow whose first leg ends does not wait out bondSpareJoin for the spared
+// leg, though another leg carries: the spared one joins at once.
+func TestBondSpareWakesWhenFirstLegEnds(t *testing.T) {
+	defer func(d time.Duration) { bondSpareJoin = d }(bondSpareJoin)
+	bondSpareJoin = 10 * time.Second
+	ctl := []*legCtl{{}, {}, {}}
+	w := shrunk(bondCtl(t, ctl), 50)
+	w.legs[2].spec.Spare = true
+	heardAll(w)
+	var took time.Duration
+	done := make(chan struct{})
+	pacedEcho(t, w, 1<<20, 10*time.Millisecond, func() {
+		defer close(done)
+		time.Sleep(100 * time.Millisecond)
+		if d, _ := ctl[2].now(); d != 0 {
+			return
+		}
+		t0 := time.Now()
+		ctl[0].cut()
+		for time.Since(t0) < 5*time.Second {
+			if d, _ := ctl[2].now(); d > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		took = time.Since(t0)
+		ctl[0].heal()
+	})
+	<-done
+	if took == 0 {
+		t.Fatal("the spared leg was opened before the first leg ended")
+	}
+	if took > 3*time.Second { // at once: some 0.1 s; held back, 10 s
+		t.Fatalf("the spared leg joined %v after the first leg ended", took)
+	}
+}
+
+// What the legs were heard doing on the old network is forgotten on a new one:
+// the spared leg beside a mute first leg joins at once.
+func TestBondNetChangedForgetsHeard(t *testing.T) {
+	w := bondCtl(t, []*legCtl{{}, {}, {}})
+	heardAll(w)
+	s := &bondSession{w: w, firstLeg: 0}
+	if !s.othersCarry(2) {
+		t.Fatal("leg 1, heard just now, does not carry")
+	}
+	w.NetChanged(time.Now())
+	if s.othersCarry(2) {
+		t.Fatal("leg 1 carries on the new network on what it did on the old one")
+	}
+	a, c := net.Pipe()
+	defer a.Close()
+	defer c.Close()
+	go c.Write([]byte("x"))
+	old := countedLeg{a, &w.stats[1], w.net.Load() - 1, &w.net} // a stream that outlived the change
+	if _, err := old.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if s.othersCarry(2) {
+		t.Fatal("a stream of the old network had leg 1 heard on the new one")
+	}
+}
+
+// An answer is trusted past bondCarryFresh only while the leg is heard from.
+func TestBondAnswerTrustNeedsHeard(t *testing.T) {
+	w := bondCtl(t, []*legCtl{{}, {}})
+	w.udp = make([]atomic.Int64, 2)
+	old := (time.Since(legEpoch)-bondCarryFresh-time.Second).Milliseconds()<<2 | legAnswers
+	w.udp[0].Store(old)
+	w.udp[1].Store(old)
+	w.stats[1].heard.Store(time.Since(legEpoch).Milliseconds() + 1)
+	if w.legUDP(0) != 0 || w.markState(0, old) != 0 {
+		t.Fatal("a leg silent past bondCarryFresh is still trusted")
+	}
+	if w.legUDP(1) != legAnswers {
+		t.Fatal("a leg heard from lost its trust before bondAnswerTrust")
 	}
 }
