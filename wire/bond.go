@@ -517,9 +517,13 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 			take(s, true)
 			return s, nil
 		}
-		switch st := w.legUDP(i); {
+		var mark int64
+		if i < len(w.udp) {
+			mark = w.udp[i].Load()
+		}
+		switch st := legState(mark); {
 		case st == legHolds:
-			go w.watchUnanswered(i, a, take(s, false), w.udp[i].Load())
+			go w.watchUnanswered(i, a, take(s, false), mark)
 			return s, nil
 		case st == legAnswers && i != untrusted:
 			return w.trusted(i, s, a, take(s, false)), nil
@@ -574,7 +578,11 @@ func (w *bondWire) legUDP(i int) int32 {
 	if i >= len(w.udp) {
 		return 0
 	}
-	v := w.udp[i].Load()
+	return legState(w.udp[i].Load())
+}
+
+// legState is what the mark v says of its leg now: nothing once its time is up.
+func legState(v int64) int32 {
 	st, age := int32(v&3), time.Since(legEpoch)-time.Duration(v>>2)*time.Millisecond
 	if st == legSilent && age > bondSilentFor || st == legAnswers && age > bondAnswerTrust || st == legHolds && age > bondHoldsFor {
 		return 0
@@ -591,8 +599,11 @@ func (w *bondWire) setLegUDP(i int, v int32) {
 // legEpoch is what a mark's time counts from: the monotonic clock, which a
 // phone's wall clock set back does not stretch a mark's life by. It stands
 // still while the device sleeps: NetChanged, called when the network changes
-// or is given back, drops the marks. Refresh is no place for that: it is
-// called for every flow whose first byte was late.
+// or is given back, drops the marks, and Refresh is no place for that, being
+// called for every flow whose first byte was late. A sleep the platform says
+// nothing of leaves them: a trusted leg whose connection died meanwhile costs
+// one wait for an answer (trustPacket), one known to hold loses the mark with
+// the first stream that ends unanswered (watchUnanswered).
 var legEpoch = time.Now()
 
 func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | int64(v) }
@@ -811,8 +822,11 @@ var (
 	bondAnswerTrust = 30 * time.Second
 	bondSilentFor   = 2 * time.Minute
 	// bondHoldsFor is how long a leg whose answer came only after the first
-	// datagram is taken for one whose edge holds requests; each such answer
-	// renews it. A leg that was only slow once is asked the slow way again.
+	// datagram is taken for one whose edge holds requests. Its own streams
+	// do not renew the mark: a leg that was only slow once is asked the slow
+	// way again, and one whose edge does hold costs an association a
+	// bondAnswerWait once in that time. No edge of the fleet holds (12 legs
+	// asked, direct, relayed and through both CDNs, 19.12.2026).
 	bondHoldsFor = 10 * time.Minute
 )
 

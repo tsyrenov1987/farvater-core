@@ -71,6 +71,13 @@ func newShapedPipe(rate float64, delay time.Duration) *shapedPipe {
 	return s
 }
 
+// set changes the pipe's settings once it runs: its ticker reads them.
+func (s *shapedPipe) set(f func(s *shapedPipe)) {
+	s.mu.Lock()
+	f(s)
+	s.mu.Unlock()
+}
+
 func (s *shapedPipe) frozen(now time.Time) bool {
 	if s.freezeAt.IsZero() || now.Before(s.freezeAt) {
 		return false
@@ -163,10 +170,12 @@ func shapedThroughputOld(t *testing.T, n int, shapes []legShape, old bool) float
 	for _, s := range shapes {
 		ab, ba := newShapedPipe(s.rate, s.delay), newShapedPipe(s.rate, s.delay)
 		if s.queue > 0 {
-			ab.queue, ba.queue = s.queue, s.queue
+			ab.set(func(p *shapedPipe) { p.queue = s.queue })
+			ba.set(func(p *shapedPipe) { p.queue = s.queue })
 		}
 		if s.freezeFor > 0 {
-			ab.freezeAt, ab.freezeFor, ab.slowRate = time.Now().Add(s.freezeAt), s.freezeFor, s.slowRate
+			at := time.Now().Add(s.freezeAt)
+			ab.set(func(p *shapedPipe) { p.freezeAt, p.freezeFor, p.slowRate = at, s.freezeFor, s.slowRate })
 		}
 		go a.RunLeg(&shapedEnd{in: ba, out: ab}, false)
 		go b.RunLeg(&shapedEnd{in: ab, out: ba}, true)
@@ -330,11 +339,14 @@ func TestBondOneLegCrawls(t *testing.T) {
 		good := 300 << 10
 		mk := func(rate float64, delay time.Duration, queue int, crawl bool) {
 			ab, ba := newShapedPipe(rate, delay), newShapedPipe(rate, delay)
-			ab.queue, ba.queue = queue, queue
-			if crawl {
-				at := time.Now().Add(500 * time.Millisecond)
-				ab.freezeAt, ab.freezeFor, ab.every = at, c.freeze, c.every
-				ba.freezeAt, ba.freezeFor, ba.every = at, c.freeze, c.every
+			at := time.Now().Add(500 * time.Millisecond)
+			for _, p := range []*shapedPipe{ab, ba} {
+				p.set(func(p *shapedPipe) {
+					p.queue = queue
+					if crawl {
+						p.freezeAt, p.freezeFor, p.every = at, c.freeze, c.every
+					}
+				})
 			}
 			go a.RunLeg(&shapedEnd{in: ba, out: ab}, false)
 			go b.RunLeg(&shapedEnd{in: ab, out: ba}, true)
