@@ -84,6 +84,13 @@ type Refresher interface {
 	Refresh(t time.Time)
 }
 
+// NetChanger is a wire that keeps what it learnt of its network beyond its
+// connections (a bond: which leg answers a UDP stream). NetChanged tells it
+// the device is on another network, or back on its own after being cut off.
+type NetChanger interface {
+	NetChanged()
+}
+
 // ConnEnd says how a connection shared by a wire's flows ended.
 type ConnEnd int
 

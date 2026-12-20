@@ -245,7 +245,30 @@ func TestBondDialPacketTakesALegThatAnswersLate(t *testing.T) {
 	if ps, err = w.DialPacket(ctx); err != nil {
 		t.Fatalf("the next stream on a leg known to hold: %v", err)
 	}
+	// Answered, it leaves the mark as old as it was: the mark runs out by
+	// the time the leg last had to prove it.
+	mark := w.udp[first].Load()
+	time.Sleep(3 * time.Millisecond)
+	if err := ps.WritePacket([]byte("ping"), Target{Host: "192.0.2.1", Port: 9}); err != nil {
+		t.Fatalf("a datagram on a leg known to hold: %v", err)
+	}
+	if err := ps.(streamAnswer).answered(ctx); err != nil {
+		t.Fatalf("the leg known to hold has not answered: %v", err)
+	}
 	ps.Close()
+	time.Sleep(20 * time.Millisecond)
+	if got := w.udp[first].Load(); got != mark {
+		t.Fatalf("an answer on a leg known to hold renewed its mark: %d, was %d", got, mark)
+	}
+
+	// A stream handed out on the mark that ends unanswered takes it away:
+	// the leg's next stream waits for its answer.
+	if ps, err = w.DialPacket(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ps.Close()
+	until("a stream that ended unanswered left the leg known to hold", func() bool { return w.legUDP(first) == 0 })
+	w.udp[first].Store(mark)
 
 	// The edge starts to refuse: the stream handed out dies, the leg rests
 	// and is asked for its answer again.
@@ -490,7 +513,7 @@ func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 // not sent again with a hole in it), tells of a second target at once, and
 // a mark's age is not the wall clock's.
 func TestTrustPacketKeeps(t *testing.T) {
-	w := &bondWire{udp: make([]atomic.Int64, 1), restTill: make([]atomic.Int64, 1), restFor: make([]atomic.Int64, 1)}
+	w := &bondWire{udp: make([]atomic.Int64, 2), restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2)}
 	sink := &sinkPacket{}
 	tp := &trustPacket{w: w, cur: sink, landed: make(chan struct{}), stop: func() {}}
 	to := Target{Host: "192.0.2.1", Port: 9}
@@ -519,6 +542,20 @@ func TestTrustPacketKeeps(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	if w.legUDP(0) != 0 {
 		t.Fatalf("legHolds past its time: %d", w.legUDP(0))
+	}
+
+	// Another network: nothing learnt on the last one holds.
+	bondHoldsFor = time.Minute
+	w.setLegUDP(0, legAnswers)
+	w.setLegUDP(1, legHolds)
+	w.Refresh(time.Now()) // a flow's late first byte: no word on the legs
+	if w.legUDP(0) != legAnswers || w.legUDP(1) != legHolds {
+		t.Fatalf("marks after Refresh: %d %d", w.legUDP(0), w.legUDP(1))
+	}
+	var _ NetChanger = w
+	w.NetChanged()
+	if w.legUDP(0) != 0 || w.legUDP(1) != 0 {
+		t.Fatalf("marks after NetChanged: %d %d, want none", w.legUDP(0), w.legUDP(1))
 	}
 
 	w.setLegUDP(0, legSilent)

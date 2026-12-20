@@ -18,8 +18,9 @@ import (
 // every flow over it is ready at once and never answered, until Refresh makes
 // the next flow dial a fresh connection.
 type sharedWire struct {
-	id   string
-	dead atomic.Bool
+	id      string
+	dead    atomic.Bool
+	changed atomic.Int32 // times it was told of another network (wire.NetChanger)
 }
 
 func (w *sharedWire) ID() string           { return w.id }
@@ -27,6 +28,7 @@ func (w *sharedWire) Spec() wire.PathSpec  { return wire.PathSpec{ID: w.id} }
 func (w *sharedWire) NeedsHandshake() bool { return false }
 func (w *sharedWire) Close() error         { return nil }
 func (w *sharedWire) Refresh(time.Time)    { w.dead.Store(false) }
+func (w *sharedWire) NetChanged()          { w.changed.Add(1) }
 func (w *sharedWire) Dial(context.Context) (wire.Session, error) {
 	if w.dead.Load() {
 		return silent{}, nil
@@ -121,5 +123,28 @@ func TestNetworkBackAfterBlockRefreshesSharedConnections(t *testing.T) {
 	s.SetBlocked(false)
 	if !answered(t, addr) {
 		t.Fatal("the first flow after the network came back rode the quiet connection")
+	}
+}
+
+// What a wire learnt of its network beyond its connections (a bond: which
+// leg answers a UDP stream) goes with the network, and with the block; a
+// flow's late first byte, which refreshes the path too, is no such news.
+func TestNetworkChangeTellsTheWires(t *testing.T) {
+	s, addr, w := sharedBoard(t)
+	if !answered(t, addr) {
+		t.Fatal("setup: the live connection did not answer")
+	}
+	s.refresh(w.id, time.Now())
+	if n := w.changed.Load(); n != 0 {
+		t.Fatalf("a path's refresh told its wire of another network %d times", n)
+	}
+	s.SetNetwork("cell")
+	if n := w.changed.Load(); n != 1 {
+		t.Fatalf("told of the network change %d times, want 1", n)
+	}
+	s.SetBlocked(true)
+	s.SetBlocked(false)
+	if n := w.changed.Load(); n != 2 {
+		t.Fatalf("told %d times after the network was given back, want 2", n)
 	}
 }

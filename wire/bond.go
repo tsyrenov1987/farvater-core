@@ -333,6 +333,15 @@ func (w *bondWire) Refresh(t time.Time) {
 	}
 }
 
+// NetChanged drops what the legs did for UDP: it was learnt on the network
+// left behind, or before the device slept, and the clock the marks run out
+// by stood still meanwhile. Every leg is asked for its answer again.
+func (w *bondWire) NetChanged() {
+	for i := range w.udp {
+		w.udp[i].Store(0)
+	}
+}
+
 // bondDialStagger is how long Dial gives a leg to open before the next leg
 // starts beside it. One at a time under the caller's one deadline, a first leg
 // whose entry took the SYN and went silent used the whole deadline up: the bond
@@ -510,7 +519,7 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 		}
 		switch st := w.legUDP(i); {
 		case st == legHolds:
-			go w.watchUnanswered(i, a, take(s, false))
+			go w.watchUnanswered(i, a, take(s, false), w.udp[i].Load())
 			return s, nil
 		case st == legAnswers && i != untrusted:
 			return w.trusted(i, s, a, take(s, false)), nil
@@ -545,7 +554,7 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 	}
 	if kept != nil {
 		if ctx.Err() == nil {
-			go w.watchUnanswered(keptLeg, kept.(streamAnswer), -1)
+			go w.watchUnanswered(keptLeg, kept.(streamAnswer), -1, 0)
 			return kept, nil
 		}
 		kept.Close()
@@ -581,32 +590,41 @@ func (w *bondWire) setLegUDP(i int, v int32) {
 
 // legEpoch is what a mark's time counts from: the monotonic clock, which a
 // phone's wall clock set back does not stretch a mark's life by. It stands
-// still while the device sleeps, so a mark may outlive a sleep. The cost is
-// what the slow way pays on a connection that died meanwhile: one wait for
-// an answer, then the stream goes on another leg. Refresh is no place to
-// drop the marks: it is called for every flow whose first byte was late.
+// still while the device sleeps: NetChanged, called when the network changes
+// or is given back, drops the marks. Refresh is no place for that: it is
+// called for every flow whose first byte was late.
 var legEpoch = time.Now()
 
 func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | int64(v) }
 
-// watchUnanswered waits for the answer to a stream handed out without one,
-// on a leg whose edge holds requests or on the last one left: 200 marks the
-// leg legHolds, a refusal rests it and has its next stream wait again. It
-// ends with the stream: closing it settles the answer. silent is the leg
+// watchUnanswered waits for the answer to a stream handed out without one.
+// It ends with the stream: closing it settles the answer. silent is the leg
 // that gave no answer before this one was taken, or -1: it is marked once
 // this one has answered.
-func (w *bondWire) watchUnanswered(i int, a streamAnswer, silent int) {
+//
+// held is zero for the last leg left, which waited for its answer in vain:
+// 200 now marks it legHolds, its edge holds requests. Otherwise the stream
+// was handed out on that mark, and held is the mark: 200 leaves it as it is,
+// so that it runs out bondHoldsFor after the leg last proved it by an awaited
+// answer that did not come; a stream that ends unanswered takes the mark
+// away, and the leg's next stream waits for its answer beside the others.
+// A refusal rests the leg either way.
+func (w *bondWire) watchUnanswered(i int, a streamAnswer, silent int, held int64) {
 	err := a.answered(context.Background())
 	var se *H2StatusError
 	switch {
 	case err == nil:
-		w.setLegUDP(i, legHolds)
+		if held == 0 {
+			w.setLegUDP(i, legHolds)
+		}
 		if silent >= 0 {
 			w.setLegUDP(silent, legSilent)
 		}
 	case errors.As(err, &se):
 		w.setLegUDP(i, 0)
 		w.rested(i, false)
+	case held != 0:
+		w.udp[i].CompareAndSwap(held, 0)
 	}
 }
 
