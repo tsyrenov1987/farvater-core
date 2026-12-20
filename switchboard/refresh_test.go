@@ -28,7 +28,7 @@ func (w *sharedWire) Spec() wire.PathSpec  { return wire.PathSpec{ID: w.id} }
 func (w *sharedWire) NeedsHandshake() bool { return false }
 func (w *sharedWire) Close() error         { return nil }
 func (w *sharedWire) Refresh(time.Time)    { w.dead.Store(false) }
-func (w *sharedWire) NetChanged()          { w.changed.Add(1) }
+func (w *sharedWire) NetChanged(time.Time) { w.changed.Add(1) }
 func (w *sharedWire) Dial(context.Context) (wire.Session, error) {
 	if w.dead.Load() {
 		return silent{}, nil

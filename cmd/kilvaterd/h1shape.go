@@ -137,6 +137,170 @@ func (h *h1Shaper) frames(p []byte) []byte {
 	return out
 }
 
+// h1In follows the HTTP/1.1 requests a visitor sends, for the one header
+// net/http answers before any handler runs where nginx goes on: an Expect
+// that is not "100-continue" is a 417 to Go and nothing to nginx, which
+// serves the request (nginx 1.26.3 on ams1, 20.12.2026 UTC). Such a line is handed on
+// under a name Go does not know. A second Expect line is a 400 to nginx
+// whatever the two say: it is handed on broken, which is a 400 to Go.
+//
+// The lines of a request head are held until whole and then handed on; a
+// body passes by its Content-Length or by its chunks, and a head line too
+// long to hold passes to its end unread (nginx refuses one past its 8k
+// buffer with a 400 of its own; that is not followed here). A length or a
+// chunk size that is none ends the following: the rest of the connection
+// passes as it is, as HTTP/2 does from its preface on.
+type h1In struct {
+	off     bool   // all passes
+	long    bool   // a line too long is passing to its end
+	part    int    // h1InHead, or where in a chunked body
+	begun   bool   // the first line has been seen
+	mid     bool   // inside a head: its request line has been seen
+	v11     bool   // … and said HTTP/1.1
+	expect  bool   // the head being read has had an Expect line
+	chunked bool   // … and a Transfer-Encoding
+	length  int64  // … and this Content-Length
+	left    int64  // bytes of a body still to pass
+	line    []byte // the head line being gathered
+	out     []byte // read and not yet handed on
+	err     error  // what the connection said after out
+}
+
+// What the line being gathered is part of.
+const (
+	h1InHead    = iota // a request head
+	h1InSize           // a chunk's size line, or the CRLF after a chunk
+	h1InTrailer        // the trailers after the last chunk
+)
+
+// h1LineMax is past any header line worth following.
+const h1LineMax = 8 << 10
+
+// take follows the bytes p read off the connection and adds to out what is
+// handed on for them.
+func (h *h1In) take(p []byte) {
+	for len(p) > 0 {
+		if h.off {
+			h.out = append(h.out, p...)
+			return
+		}
+		if h.left > 0 {
+			n := int(min(h.left, int64(len(p))))
+			h.out, p = append(h.out, p[:n]...), p[n:]
+			h.left -= int64(n)
+			continue
+		}
+		i := bytes.IndexByte(p, '\n')
+		if h.long {
+			if i < 0 {
+				h.out = append(h.out, p...)
+				return
+			}
+			h.out, p, h.long = append(h.out, p[:i+1]...), p[i+1:], false
+			continue
+		}
+		if i < 0 {
+			if h.line = append(h.line, p...); len(h.line) > h1LineMax {
+				h.pass()
+			}
+			return
+		}
+		h.line = append(h.line, p[:i+1]...)
+		p = p[i+1:]
+		if len(h.line) > h1LineMax {
+			h.pass()
+			h.long = false // it ends here
+			continue
+		}
+		h.headLine(h.line)
+		h.out, h.line = append(h.out, h.line...), h.line[:0]
+	}
+}
+
+// flush hands on what is held and ends the following.
+func (h *h1In) flush() {
+	h.out, h.line, h.off = append(h.out, h.line...), nil, true
+}
+
+// pass hands on unread a line too long to hold. In a head the following
+// goes on after it; a chunk size that long is one not known.
+func (h *h1In) pass() {
+	h.out, h.line, h.long, h.begun = append(h.out, h.line...), h.line[:0], true, true
+	if h.part != h1InHead {
+		h.off = true
+	}
+	h.mid = true // a request line that long is one all the same
+}
+
+// headLine follows one line of a request head, changing it in place where
+// Go would not read it as nginx does.
+func (h *h1In) headLine(line []byte) {
+	if !h.begun {
+		h.begun = true
+		if bytes.HasPrefix(line, []byte("PRI * HTTP/2")) {
+			h.off = true
+			return
+		}
+	}
+	l := bytes.TrimRight(line, "\r\n")
+	switch h.part {
+	case h1InSize:
+		if len(l) == 0 { // the CRLF after a chunk
+			return
+		}
+		if i := bytes.IndexAny(l, "; \t"); i >= 0 {
+			l = l[:i]
+		}
+		switch n, err := strconv.ParseInt(string(l), 16, 62); {
+		case err != nil:
+			h.off = true
+		case n == 0:
+			h.part = h1InTrailer
+		default:
+			h.left = n
+		}
+		return
+	case h1InTrailer:
+		if len(l) == 0 {
+			h.part = h1InHead
+		}
+		return
+	}
+	if len(l) == 0 { // the head ends
+		if h.chunked {
+			h.part, h.length = h1InSize, 0
+		}
+		h.left, h.length, h.expect, h.chunked, h.mid = h.length, 0, false, false, false
+		return
+	}
+	if !h.mid {
+		h.mid, h.v11 = true, bytes.HasSuffix(l, []byte(" HTTP/1.1"))
+		return
+	}
+	colon := bytes.IndexByte(l, ':')
+	if colon < 0 {
+		return
+	}
+	switch name, value := l[:colon], bytes.TrimSpace(l[colon+1:]); {
+	case bytes.EqualFold(name, []byte("Expect")):
+		if h.expect {
+			line[colon] = ' ' // no header line: 400
+		} else if !bytes.EqualFold(value, []byte("100-continue")) {
+			line[0] = 'X'
+		}
+		h.expect = true
+	case bytes.EqualFold(name, []byte("Content-Length")):
+		n, err := strconv.ParseInt(string(value), 10, 63)
+		if err != nil {
+			h.off = true
+			return
+		}
+		h.length = n
+	case bytes.EqualFold(name, []byte("Transfer-Encoding")):
+		h.chunked = h.v11 // net/http reads none from HTTP/1.0
+	}
+}
+
 // nginx's reason phrases where they are not Go's.
 var nginxReason = map[int]string{
 	302: "Moved Temporarily",

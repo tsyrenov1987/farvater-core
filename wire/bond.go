@@ -97,6 +97,12 @@ type bondWire struct {
 	// net counts the networks the device has been on (NetChanged): what a
 	// stream opened on one says of its leg is not noted on the next.
 	net atomic.Int32
+	// netAt is when the device came onto that network, and seen the
+	// last network each leg was refreshed on (Refresh): until then a leg's
+	// streams may still ride a connection of the network left behind, and
+	// their silence is not held against the leg (legFresh).
+	netAt atomic.Pointer[time.Time]
+	seen  []atomic.Int32
 
 	// what the flows waited on chunks out of order, downstream (see kilvater.BondStats)
 	holes, holeMs, holeMax, oooMax, dup atomic.Int64
@@ -316,7 +322,7 @@ func newBond(s PathSpec) (Wire, error) {
 	}
 	return &bondWire{spec: s, legs: ws, stats: make([]legCount, len(ws)),
 		restTill: make([]atomic.Int64, len(ws)), restFor: make([]atomic.Int64, len(ws)),
-		udp: make([]atomic.Int64, len(ws))}, nil
+		udp: make([]atomic.Int64, len(ws)), seen: make([]atomic.Int32, len(ws))}, nil
 }
 
 func (w *bondWire) ID() string           { return w.spec.ID }
@@ -330,16 +336,45 @@ func (w *bondWire) Close() error {
 	return nil
 }
 
+// Refresh refreshes the legs side by side: one that waits on its connection
+// (a dial under way, a PING) does not keep the others on theirs meanwhile.
 func (w *bondWire) Refresh(t time.Time) {
-	for _, l := range w.legs {
-		l.Refresh(t)
+	// The network first, then its time: NetChanged stores them the other
+	// way round, so the time read is never older than the network's.
+	net := w.net.Load()
+	fresh := true
+	if at := w.netAt.Load(); at != nil {
+		fresh = !t.Before(*at) // by the monotonic clock, as the legs compare
 	}
+	var wg sync.WaitGroup
+	for i, l := range w.legs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l.Refresh(t)
+			for fresh && i < len(w.seen) {
+				if old := w.seen[i].Load(); old >= net || w.seen[i].CompareAndSwap(old, net) {
+					break
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// legFresh reports whether leg i has been refreshed on network net: whether a
+// stream opened on it now rides a connection of that network.
+func (w *bondWire) legFresh(net int32, i int) bool {
+	return i >= len(w.seen) || w.seen[i].Load() >= net
 }
 
 // NetChanged drops what the legs did for UDP: it was learnt on the network
 // left behind, or before the device slept, and the clock the marks run out
-// by stood still meanwhile. Every leg is asked for its answer again.
-func (w *bondWire) NetChanged() {
+// by stood still meanwhile. Every leg is asked for its answer again. at is
+// when the device came onto the network: a leg refreshed to that time or
+// later is on it.
+func (w *bondWire) NetChanged(at time.Time) {
+	w.netAt.Store(&at)
 	w.net.Add(1)
 	for i := range w.udp {
 		w.udp[i].Store(0)
@@ -486,15 +521,20 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 	})
 	var last error
 	var kept PacketSession // the first stream left unanswered
-	keptLeg := -1
+	keptLeg, keptFresh := -1, true
 	// take hands s out. A stream kept unanswered is closed, and its leg is
 	// marked silent once another leg has answered: now, or when the stream
 	// taken without its answer gets one (the leg to mark is then returned).
+	// Not a leg whose stream was opened before its refresh on this network:
+	// the connection it rode may be the last network's, dead in silence.
 	take := func(s PacketSession, answered bool) (silent int) {
 		if kept == nil || kept == s {
 			return -1
 		}
 		kept.Close()
+		if !keptFresh {
+			return -1
+		}
 		if !answered {
 			return keptLeg
 		}
@@ -506,6 +546,7 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 		if n < len(order)-1 {
 			tctx, cancel = context.WithTimeout(ctx, bondPacketTry)
 		}
+		fresh := w.legFresh(net, i) // before the stream takes its connection
 		s, err := w.legs[i].DialPacket(tctx)
 		cancel()
 		if err != nil {
@@ -513,7 +554,9 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 			if ctx.Err() != nil {
 				break // the flow gave up: no word on the leg
 			}
-			w.rested(i, false)
+			if fresh && w.net.Load() == net { // else it may be the last network's connection that failed
+				w.rested(i, false)
+			}
 			continue
 		}
 		a, ok := s.(streamAnswer)
@@ -547,7 +590,7 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 			last = err
 		case errors.Is(err, context.DeadlineExceeded):
 			if kept == nil {
-				kept, keptLeg = s, i
+				kept, keptLeg, keptFresh = s, i, fresh
 			} else {
 				s.Close()
 			}
@@ -556,7 +599,9 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 		default: // refused, or the stream broke
 			s.Close()
 			last = err
-			w.rested(i, false)
+			if fresh && w.net.Load() == net {
+				w.rested(i, false)
+			}
 			continue
 		}
 		break

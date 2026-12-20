@@ -112,6 +112,37 @@ type settingsShaper struct {
 	hdr  headerShaper
 	h1   *h1Shaper // set once the first write shows HTTP/1.1 (h1shape.go)
 	h1q  []h1Asked // requests announced before that
+	in   h1In      // what the visitor sends, followed while it is HTTP/1.1; Read's alone
+}
+
+// Read hands on what the visitor sent, an HTTP/1.1 request head as nginx
+// would read it (h1In).
+func (s *settingsShaper) Read(p []byte) (int, error) {
+	in := &s.in
+	if in.off && len(in.out) == 0 && in.err == nil && len(in.line) == 0 {
+		return s.Conn.Read(p)
+	}
+	for len(in.out) == 0 {
+		if err := in.err; err != nil {
+			in.err = nil
+			return 0, err
+		}
+		n, err := s.Conn.Read(p)
+		in.take(p[:n])
+		if err != nil {
+			// A deadline (net/http ends its background read with one) is
+			// not the end: the line held waits for the rest of it.
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+				in.flush()
+			}
+			in.err = err
+		}
+	}
+	n := copy(p, in.out)
+	if in.out = in.out[n:]; len(in.out) == 0 {
+		in.out = nil
+	}
+	return n, nil
 }
 
 // h1Request notes an HTTP/1.1 request the handler is about to answer.

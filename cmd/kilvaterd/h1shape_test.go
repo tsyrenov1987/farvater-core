@@ -269,3 +269,82 @@ func TestNginxRefusalPages(t *testing.T) {
 		}
 	}
 }
+
+// An Expect that is not "100-continue" is nothing to nginx, which serves the
+// request and keeps the connection; net/http answers 417 before any handler
+// runs. Two Expect lines are a 400 to nginx. Checked against nginx 1.26.3,
+// 20.12.2026.
+func TestH2CHTTP1ExpectLikeNginx(t *testing.T) {
+	c, br := h1Dial(t, h1Site(t))
+	const names = "Server Date Content-Type Content-Length Last-Modified Connection ETag Cache-Control Accept-Ranges"
+	for _, tc := range []struct{ name, req, status, conn, body string }{
+		{"an unknown expectation", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nExpect: foo\r\n\r\n", "HTTP/1.1 200 OK", "keep-alive", "body{margin:0}\n"},
+		{"one beside 100-continue", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nexpect:foo, 100-continue\r\n\r\n", "HTTP/1.1 200 OK", "keep-alive", "body{margin:0}\n"},
+		{"100-continue with no body", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nExpect: 100-Continue\r\n\r\n", "HTTP/1.1 200 OK", "keep-alive", "body{margin:0}\n"},
+		{"an unknown one with a body", "POST / HTTP/1.1\r\nHost: site.test\r\nExpect: foo\r\nContent-Length: 13\r\n\r\nExpect: foo\r\n", "HTTP/1.1 405 Not Allowed", "keep-alive", nginx405Body},
+		{"a chunked body", "POST / HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "HTTP/1.1 405 Not Allowed", "keep-alive", nginx405Body},
+		{"an unknown one after it", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nExpect: foo\r\n\r\n", "HTTP/1.1 200 OK", "keep-alive", "body{margin:0}\n"},
+		{"two of them", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nExpect: 100-continue\r\nExpect: foo\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+	} {
+		if _, err := io.WriteString(c, tc.req); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		a := h1Read(t, br, false)
+		if a.status != tc.status || a.value["Connection"] != tc.conn || a.body != tc.body {
+			t.Errorf("%s: %q, Connection %q, body %q; want %q, %q, %q", tc.name, a.status, a.value["Connection"], a.body, tc.status, tc.conn, tc.body)
+		}
+		if got := strings.Join(a.names, " "); tc.conn == "keep-alive" && strings.HasSuffix(tc.status, "200 OK") && got != names {
+			t.Errorf("%s: headers\n got %s\nwant %s", tc.name, got, names)
+		}
+	}
+}
+
+// h1In hands on every byte it is given, changed only in the Expect lines of
+// a request head, however the bytes are cut into reads.
+func TestH1InFollowsRequests(t *testing.T) {
+	long := strings.Repeat("a", h1LineMax)
+	req := "POST /a HTTP/1.1\r\nHost: x\r\nExpect: foo\r\nContent-Length: 15\r\n\r\nExpect: bar\r\n\r\n" +
+		"GET /b HTTP/1.1\r\nExpect: 100-continue\r\n\r\n" +
+		"GET /c HTTP/1.1\r\nEXPECT:  nope \r\nExpect: 100-continue\r\n\r\n" +
+		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\n\r\n" +
+		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nExpect: foo\r\n\r\n" + // after a chunked body and a line too long to hold
+		"POST /o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + // not chunked to Go: HTTP/1.0
+		"POST /f HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" +
+		"GET /g HTTP/1.1\r\nExpect: foo\r\n\r\n" // after a chunk size that is none: not followed
+	want := "POST /a HTTP/1.1\r\nHost: x\r\nXxpect: foo\r\nContent-Length: 15\r\n\r\nExpect: bar\r\n\r\n" +
+		"GET /b HTTP/1.1\r\nExpect: 100-continue\r\n\r\n" +
+		"GET /c HTTP/1.1\r\nXXPECT:  nope \r\nExpect  100-continue\r\n\r\n" +
+		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\n\r\n" +
+		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nXxpect: foo\r\n\r\n" +
+		"POST /o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + // not chunked to Go: HTTP/1.0
+		"POST /f HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" +
+		"GET /g HTTP/1.1\r\nExpect: foo\r\n\r\n"
+	for _, cut := range []int{1, 2, 7, 64, len(req)} {
+		var h h1In
+		for p := []byte(req); len(p) > 0; {
+			n := min(cut, len(p))
+			h.take(p[:n])
+			p = p[n:]
+		}
+		h.flush()
+		if got := string(h.out); got != want {
+			t.Errorf("cut %d:\n got %q\nwant %q", cut, got, want)
+		}
+	}
+	// HTTP/2 passes from its preface on, and so does a length that is none.
+	for _, in := range []string{"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nExpect: foo\r\n", "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\nGET / HTTP/1.1\r\nExpect: foo\r\n\r\n"} {
+		var h h1In
+		h.take([]byte(in))
+		h.flush()
+		if string(h.out) != in {
+			t.Errorf("changed what is not an HTTP/1.1 head of ours: %.40q…", in)
+		}
+	}
+	// What the connection reads comes out whole when it ends inside a line.
+	a, b := net.Pipe()
+	go func() { a.Write([]byte("GET / HTTP/1.1\r\nExpe")); a.Close() }()
+	got, _ := io.ReadAll(&settingsShaper{Conn: b})
+	if string(got) != "GET / HTTP/1.1\r\nExpe" {
+		t.Errorf("read to the end: %q", got)
+	}
+}

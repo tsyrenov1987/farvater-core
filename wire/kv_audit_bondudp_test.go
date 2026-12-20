@@ -553,7 +553,7 @@ func TestTrustPacketKeeps(t *testing.T) {
 		t.Fatalf("marks after Refresh: %d %d", w.legUDP(0), w.legUDP(1))
 	}
 	var _ NetChanger = w
-	w.NetChanged()
+	w.NetChanged(time.Now())
 	if w.legUDP(0) != 0 || w.legUDP(1) != 0 {
 		t.Fatalf("marks after NetChanged: %d %d, want none", w.legUDP(0), w.legUDP(1))
 	}
@@ -618,7 +618,7 @@ func TestTrustPacketOfTheNetworkLeftBehind(t *testing.T) {
 	w.setLegUDP(0, legAnswers)
 	tp := &trustPacket{w: w, net: w.net.Load(), leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
 		landed: make(chan struct{}), cur: &sinkPacket{}}
-	w.NetChanged()
+	w.NetChanged(time.Now())
 	w.setLegUDP(0, legAnswers) // a stream of the new network has answered there
 	tp.land(context.Background(), brokenAnswer{}, time.Second)
 	if w.legUDP(0) != legAnswers || w.resting(0) > 0 {
@@ -643,3 +643,88 @@ func (brokenAnswer) answered(context.Context) error { return io.ErrUnexpectedEOF
 type answeredNow struct{}
 
 func (answeredNow) answered(context.Context) error { return nil }
+
+// A leg whose stream stays unanswered right after the device changed network
+// may have opened it on a connection of the network left behind, dead in
+// silence: that is not the leg's doing, and it is not put behind the others
+// for it. Once the leg has been refreshed on the network, its silence counts.
+func TestBondLegNotYetRefreshedIsNotMarkedSilent(t *testing.T) {
+	defer func(d time.Duration) { bondAnswerWait = d }(bondAnswerWait)
+	bondAnswerWait = 100 * time.Millisecond
+
+	key, hexKey := kilTestKey(t)
+	spec := kilTestSpec(hexKey)
+	srv := kilServerFor(key)
+	mute := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/connect" {
+			<-r.Context().Done()
+			return
+		}
+		srv.ServeHTTP(w, r)
+	})
+	var ws []*kilWire
+	for _, h := range []http.Handler{mute, srv} {
+		kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
+			c, s := net.Pipe()
+			t.Cleanup(func() { c.Close(); s.Close() })
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, kw)
+	}
+	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, 2),
+		restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2),
+		udp: make([]atomic.Int64, 2), seen: make([]atomic.Int32, 2)}
+	t.Cleanup(func() { w.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dial := func() {
+		t.Helper()
+		ps, err := w.DialPacket(ctx)
+		if err != nil {
+			t.Fatalf("no leg taken: %v", err)
+		}
+		switch a := ps.(type) {
+		case *trustPacket:
+			<-a.landed
+		case streamAnswer:
+			if err := a.answered(ctx); err != nil {
+				t.Fatalf("the stream handed out has no answer: %v", err)
+			}
+		}
+		time.Sleep(20 * time.Millisecond) // what the answer marks
+		ps.Close()
+	}
+
+	// Another network, and no leg refreshed on it yet.
+	at := time.Now()
+	w.NetChanged(at)
+	dial()
+	if got := w.legUDP(0); got != 0 {
+		t.Fatalf("leg not yet refreshed on the network marked %d for its silence", got)
+	}
+	if w.resting(0) > 0 {
+		t.Fatalf("leg not yet refreshed rests %v", w.resting(0))
+	}
+	// A refresh to a time before the network came is none on it.
+	w.NetChanged(time.Now())
+	w.Refresh(at)
+	dial()
+	if got := w.legUDP(0); got != 0 {
+		t.Fatalf("leg refreshed only to the last network's time marked %d", got)
+	}
+	// Refreshed on this network, the leg answers for its silence as before.
+	w.Refresh(time.Now())
+	dial()
+	if got := w.legUDP(0); got != legSilent {
+		t.Fatalf("refreshed leg that stays silent marked %d, want legSilent", got)
+	}
+	// And the next network starts it clean again.
+	w.NetChanged(time.Now())
+	if got := w.legUDP(0); got != 0 || w.legFresh(w.net.Load(), 0) {
+		t.Fatalf("after another network: mark %d, fresh %v", got, w.legFresh(w.net.Load(), 0))
+	}
+}

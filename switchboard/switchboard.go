@@ -453,7 +453,7 @@ func (s *Switchboard) dialCtx(ctx context.Context) (dctx context.Context, cancel
 func (s *Switchboard) refreshAll(at time.Time) {
 	for _, id := range s.order {
 		if n, ok := s.wires[id].(wire.NetChanger); ok {
-			n.NetChanged() // a few stores: nothing to wait for
+			n.NetChanged(at) // a few stores: nothing to wait for
 		}
 		if r, ok := s.wires[id].(wire.Refresher); ok {
 			go r.Refresh(at)
