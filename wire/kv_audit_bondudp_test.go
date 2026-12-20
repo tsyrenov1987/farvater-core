@@ -375,6 +375,33 @@ func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 	pong("a trusted leg", ps, "two")
 	ps.Close()
 
+	// A leg asked before the trusted one and silent is marked so once the
+	// trusted one has answered, and is not asked first for each association.
+	w.setLegUDP(other, legAnswers)
+	w.restTill[other].Store(0)
+	held := kilTestHeld(t, spec, srv)
+	live := w.legs[first]
+	w.legs[first] = held
+	w.setLegUDP(first, 0)
+	bondAnswerWait = 100 * time.Millisecond
+	if w.packetOrder()[0] != first {
+		t.Fatalf("the leg asked first is %d, want %d", w.packetOrder()[0], first)
+	}
+	ps = dial("a trusted leg behind a silent one")
+	tp, trusted := ps.(*trustPacket)
+	if !trusted {
+		t.Fatalf("the trusted leg behind a silent one: %T", ps)
+	}
+	<-tp.landed
+	if w.legUDP(first) != legSilent || w.resting(first) > 0 {
+		t.Fatalf("the silent leg: mark %d, resting %v; want legSilent, not resting", w.legUDP(first), w.resting(first))
+	}
+	ps.Close()
+	held.Close()
+	w.legs[first] = live
+	w.setLegUDP(first, legAnswers)
+	w.setLegUDP(other, 0)
+
 	// Trusted, it starts to refuse: the datagram written goes on the other
 	// leg and its answer comes back; the refusing leg rests, untrusted.
 	mode[first].Store(2)
@@ -396,8 +423,7 @@ func TestBondDialPacketTrustsALegThatAnswered(t *testing.T) {
 	mode[other].Store(1)
 	bondAnswerWait = 100 * time.Millisecond
 	ps = dial("a trusted leg gone quiet")
-	tp, trusted := ps.(*trustPacket)
-	if !trusted {
+	if tp, trusted = ps.(*trustPacket); !trusted {
 		t.Fatalf("the leg that took over is not trusted: %T", ps)
 	}
 	<-tp.landed
@@ -483,6 +509,16 @@ func TestTrustPacketKeeps(t *testing.T) {
 		t.Fatalf("a stream's failure before its answer is land's to tell: %v", err)
 	}
 
+	// Refresh (the network is back, the device woke) drops the marks, but
+	// for a leg whose edge holds requests.
+	for st, want := range map[int32]int32{legAnswers: 0, legSilent: 0, legHolds: legHolds} {
+		w.setLegUDP(0, st)
+		w.Refresh(time.Now())
+		if got := w.legUDP(0); got != want {
+			t.Fatalf("mark %d after Refresh: %d, want %d", st, got, want)
+		}
+	}
+
 	w.setLegUDP(0, legSilent)
 	if v := w.udp[0].Load() >> 2; v > time.Since(legEpoch).Milliseconds() || v > 1<<40 {
 		t.Fatalf("mark time %d ms: not counted from legEpoch", v)
@@ -497,3 +533,30 @@ type sinkPacket struct {
 func (s *sinkPacket) WritePacket([]byte, Target) error    { s.n++; return s.err }
 func (s *sinkPacket) ReadPacket() ([]byte, Target, error) { return nil, Target{}, io.EOF }
 func (s *sinkPacket) Close() error                        { return nil }
+
+// kilTestHeld is a leg whose server never answers a /connect.
+func kilTestHeld(t *testing.T, spec PathSpec, srv http.Handler) *kilWire {
+	t.Helper()
+	gone := make(chan struct{})
+	t.Cleanup(func() { close(gone) })
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/connect" {
+			srv.ServeHTTP(w, r)
+			return
+		}
+		select {
+		case <-gone:
+		case <-r.Context().Done():
+		}
+	})
+	kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
+		c, s := net.Pipe()
+		t.Cleanup(func() { c.Close(); s.Close() })
+		go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+		return c, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kw
+}

@@ -331,6 +331,14 @@ func (w *bondWire) Refresh(t time.Time) {
 	for _, l := range w.legs {
 		l.Refresh(t)
 	}
+	// What a leg did for UDP a while ago says nothing of it now, and the
+	// clock the marks run out by stood still if the device slept: a leg is
+	// asked for its answer again. One whose edge holds requests stays known.
+	for i := range w.udp {
+		if v := w.udp[i].Load(); v&3 != legHolds {
+			w.udp[i].CompareAndSwap(v, 0)
+		}
+	}
 }
 
 // bondDialStagger is how long Dial gives a leg to open before the next leg
@@ -460,6 +468,12 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 // bondAnswerWait, ends the trust and is not the association's end: what was
 // written is sent again on a stream asked for the slow way.
 func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
+	return w.dialPacket(ctx, -1)
+}
+
+// dialPacket is DialPacket with the leg at untrusted, if any, asked the slow
+// way whatever its mark: the leg a trusted stream has just failed on.
+func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession, error) {
 	order := w.packetOrder()
 	sort.SliceStable(order, func(a, b int) bool {
 		return w.legUDP(order[a]) != legSilent && w.legUDP(order[b]) == legSilent
@@ -467,14 +481,19 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	var last error
 	var kept PacketSession // the first stream left unanswered
 	keptLeg := -1
-	take := func(s PacketSession, answered bool) (PacketSession, error) {
-		if kept != nil && kept != s {
-			kept.Close()
-			if answered {
-				w.setLegUDP(keptLeg, legSilent) // silent while another leg answered
-			}
+	// take hands s out. A stream kept unanswered is closed, and its leg is
+	// marked silent once another leg has answered: now, or when the stream
+	// taken without its answer gets one (the leg to mark is then returned).
+	take := func(s PacketSession, answered bool) (silent int) {
+		if kept == nil || kept == s {
+			return -1
 		}
-		return s, nil
+		kept.Close()
+		if !answered {
+			return keptLeg
+		}
+		w.setLegUDP(keptLeg, legSilent)
+		return -1
 	}
 	for n, i := range order {
 		tctx, cancel := ctx, context.CancelFunc(func() {})
@@ -494,14 +513,15 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 		a, ok := s.(streamAnswer)
 		if !ok {
 			w.rested(i, true)
-			return take(s, true)
+			take(s, true)
+			return s, nil
 		}
-		switch w.legUDP(i) {
-		case legHolds:
-			go w.watchUnanswered(i, a)
-			return take(s, false)
-		case legAnswers:
-			return take(w.trusted(i, s, a), false)
+		switch st := w.legUDP(i); {
+		case st == legHolds:
+			go w.watchUnanswered(i, a, take(s, false))
+			return s, nil
+		case st == legAnswers && i != untrusted:
+			return w.trusted(i, s, a, take(s, false)), nil
 		}
 		actx, acancel := context.WithTimeout(ctx, bondAnswerWait)
 		err = a.answered(actx)
@@ -510,7 +530,8 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 		case err == nil:
 			w.setLegUDP(i, legAnswers)
 			w.rested(i, true)
-			return take(s, true)
+			take(s, true)
+			return s, nil
 		case ctx.Err() != nil:
 			s.Close()
 			last = err
@@ -532,7 +553,7 @@ func (w *bondWire) DialPacket(ctx context.Context) (PacketSession, error) {
 	}
 	if kept != nil {
 		if ctx.Err() == nil {
-			go w.watchUnanswered(keptLeg, kept.(streamAnswer))
+			go w.watchUnanswered(keptLeg, kept.(streamAnswer), -1)
 			return kept, nil
 		}
 		kept.Close()
@@ -567,7 +588,9 @@ func (w *bondWire) setLegUDP(i int, v int32) {
 }
 
 // legEpoch is what a mark's time counts from: the monotonic clock, which a
-// phone's wall clock set back does not stretch a mark's life by.
+// phone's wall clock set back does not stretch a mark's life by. It stands
+// still while the device sleeps: Refresh, called when the network is back,
+// drops the marks.
 var legEpoch = time.Now()
 
 func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | int64(v) }
@@ -575,13 +598,18 @@ func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | in
 // watchUnanswered waits for the answer to a stream handed out without one,
 // on a leg whose edge holds requests or on the last one left: 200 marks the
 // leg legHolds, a refusal rests it and has its next stream wait again. It
-// ends with the stream: closing it settles the answer.
-func (w *bondWire) watchUnanswered(i int, a streamAnswer) {
+// ends with the stream: closing it settles the answer. silent is the leg
+// that gave no answer before this one was taken, or -1: it is marked once
+// this one has answered.
+func (w *bondWire) watchUnanswered(i int, a streamAnswer, silent int) {
 	err := a.answered(context.Background())
 	var se *H2StatusError
 	switch {
 	case err == nil:
 		w.setLegUDP(i, legHolds)
+		if silent >= 0 {
+			w.setLegUDP(silent, legSilent)
+		}
 	case errors.As(err, &se):
 		w.setLegUDP(i, 0)
 		w.rested(i, false)
@@ -602,6 +630,7 @@ var ErrBondLegsGone = errors.New("bond: the trusted leg did not answer and no ot
 type trustPacket struct {
 	w      *bondWire
 	leg    int
+	silent int   // the leg that gave no answer before this one was taken, or -1
 	mark   int64 // the leg's mark the stream was handed out on
 	stop   context.CancelFunc
 	landed chan struct{} // closed once cur is the stream to read, or err is set
@@ -627,9 +656,9 @@ type trustSent struct {
 // trustPacket keeps for another leg.
 const bondTrustKeep = 16 << 10
 
-func (w *bondWire) trusted(i int, s PacketSession, a streamAnswer) PacketSession {
+func (w *bondWire) trusted(i int, s PacketSession, a streamAnswer, silent int) PacketSession {
 	ctx, stop := context.WithCancel(context.Background())
-	t := &trustPacket{w: w, leg: i, mark: w.udp[i].Load(), stop: stop, landed: make(chan struct{}), cur: s}
+	t := &trustPacket{w: w, leg: i, silent: silent, mark: w.udp[i].Load(), stop: stop, landed: make(chan struct{}), cur: s}
 	go t.land(ctx, a, bondAnswerWait)
 	return t
 }
@@ -652,6 +681,10 @@ func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Durati
 		t.mu.Unlock()
 		// Renewed only if no other stream has changed the leg's mark since.
 		w.udp[t.leg].CompareAndSwap(t.mark, legMark(legAnswers))
+		w.rested(t.leg, true)
+		if t.silent >= 0 {
+			w.setLegUDP(t.silent, legSilent)
+		}
 		return
 	}
 	old := t.cur
@@ -665,8 +698,10 @@ func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Durati
 		w.rested(t.leg, false)
 	}
 	old.Close()
-	dctx, dcancel := context.WithTimeout(ctx, bondPacketTry)
-	next, derr := w.DialPacket(dctx)
+	// Time for a leg that does not open and for each one's answer; this leg
+	// is asked the slow way, whatever another stream has marked it since.
+	dctx, dcancel := context.WithTimeout(ctx, bondPacketTry+time.Duration(len(w.legs))*bondAnswerWait)
+	next, derr := w.dialPacket(dctx, t.leg)
 	dcancel()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
