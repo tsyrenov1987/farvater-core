@@ -524,22 +524,26 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 	keptLeg, keptFresh := -1, true
 	// take hands s out. A stream kept unanswered is closed, and its leg is
 	// marked silent once another leg has answered: now, or when the stream
-	// taken without its answer gets one (the leg to mark is then returned).
-	// Not a leg whose stream was opened before its refresh on this network:
-	// the connection it rode may be the last network's, dead in silence.
-	take := func(s PacketSession, answered bool) (silent int) {
+	// taken without its answer gets one (the marking is then returned). It
+	// is marked for this network, whichever the answering leg's stream is
+	// counted to. Not a leg whose stream was opened before its refresh on
+	// this network: the connection it rode may be the last network's, dead
+	// in silence.
+	take := func(s PacketSession, answered bool) (silent func()) {
 		if kept == nil || kept == s {
-			return -1
+			return nil
 		}
 		kept.Close()
 		if !keptFresh {
-			return -1
+			return nil
 		}
+		leg, cur := keptLeg, net // net is changed below for the kept stream
+		mark := func() { w.noteLeg(cur, leg, legSilent) }
 		if !answered {
-			return keptLeg
+			return mark
 		}
-		w.noteLeg(net, keptLeg, legSilent)
-		return -1
+		mark()
+		return nil
 	}
 	for n, i := range order {
 		tctx, cancel := ctx, context.CancelFunc(func() {})
@@ -618,7 +622,7 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 			if !keptFresh {
 				net--
 			}
-			go w.watchUnanswered(net, keptLeg, kept.(streamAnswer), -1, 0)
+			go w.watchUnanswered(net, keptLeg, kept.(streamAnswer), nil, 0)
 			return kept, nil
 		}
 		kept.Close()
@@ -682,9 +686,9 @@ var legEpoch = time.Now()
 func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | int64(v) }
 
 // watchUnanswered waits for the answer to a stream handed out without one.
-// It ends with the stream: closing it settles the answer. silent is the leg
-// that gave no answer before this one was taken, or -1: it is marked once
-// this one has answered.
+// It ends with the stream: closing it settles the answer. silent marks the
+// leg that gave no answer before this one was taken, or is nil: it is
+// called once this one has answered.
 //
 // held is zero for the last leg left, which waited for its answer in vain:
 // 200 now marks it legHolds, its edge holds requests. Otherwise the stream
@@ -695,7 +699,7 @@ func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | in
 // A refusal rests the leg either way, on the network it was given on: off
 // the mobile networks a door answers with its cover site, and that answer,
 // come late, says nothing of the leg on the network the device is on now.
-func (w *bondWire) watchUnanswered(net int32, i int, a streamAnswer, silent int, held int64) {
+func (w *bondWire) watchUnanswered(net int32, i int, a streamAnswer, silent func(), held int64) {
 	err := a.answered(context.Background())
 	var se *H2StatusError
 	switch {
@@ -703,8 +707,8 @@ func (w *bondWire) watchUnanswered(net int32, i int, a streamAnswer, silent int,
 		if held == 0 {
 			w.noteLeg(net, i, legHolds)
 		}
-		if silent >= 0 {
-			w.noteLeg(net, silent, legSilent)
+		if silent != nil {
+			silent()
 		}
 	case w.net.Load() != net:
 		// The stream was of the network left behind, and so is its end.
@@ -739,8 +743,8 @@ type trustPacket struct {
 	w      *bondWire
 	net    int32 // the network the stream was opened on (bondWire.net)
 	leg    int
-	silent int   // the leg that gave no answer before this one was taken, or -1
-	mark   int64 // the leg's mark the stream was handed out on
+	silent func() // marks the leg that gave no answer before this one was taken, or nil
+	mark   int64  // the leg's mark the stream was handed out on
 	stop   context.CancelFunc
 	landed chan struct{} // closed once cur is the stream to read, or err is set
 
@@ -765,7 +769,7 @@ type trustSent struct {
 // trustPacket keeps for another leg.
 const bondTrustKeep = 16 << 10
 
-func (w *bondWire) trusted(net int32, i int, mark int64, s PacketSession, a streamAnswer, silent int) PacketSession {
+func (w *bondWire) trusted(net int32, i int, mark int64, s PacketSession, a streamAnswer, silent func()) PacketSession {
 	ctx, stop := context.WithCancel(context.Background())
 	t := &trustPacket{w: w, net: net, leg: i, silent: silent, mark: mark, stop: stop, landed: make(chan struct{}), cur: s}
 	go t.land(ctx, a, bondAnswerWait)
@@ -791,8 +795,8 @@ func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Durati
 		// Renewed only if no other stream has changed the leg's mark since.
 		w.udp[t.leg].CompareAndSwap(t.mark, legMark(legAnswers))
 		w.rested(t.leg, true)
-		if t.silent >= 0 {
-			w.noteLeg(t.net, t.silent, legSilent)
+		if t.silent != nil {
+			t.silent()
 		}
 		return
 	}

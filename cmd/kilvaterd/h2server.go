@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -113,6 +115,77 @@ type settingsShaper struct {
 	h1   *h1Shaper // set once the first write shows HTTP/1.1 (h1shape.go)
 	h1q  []h1Asked // requests announced before that
 	in   h1In      // what the visitor sends, followed while it is HTTP/1.1; Read's alone
+
+	refused atomic.Bool // in has refused a head or broken a line: Close lingers
+	shut    atomic.Bool // CloseWrite has been called
+	closing sync.Once
+	closed  error
+}
+
+type closeWriter interface{ CloseWrite() error }
+
+// nginx's lingering_time and lingering_timeout, as on the nodes (the
+// defaults): after a refused head it reads what the visitor still sends
+// and drops it, so that the close is no reset taking its answer away.
+var (
+	nginxLingeringTime    = 30 * time.Second
+	nginxLingeringTimeout = 5 * time.Second
+)
+
+// lingering counts the connections being read to their close; past
+// lingerMax one is closed at once.
+var lingering atomic.Int32
+
+const lingerMax = 1024
+
+// CloseWrite ends the write side of the connection, which net/http does
+// before it closes one after an answer that says so: nginx's FIN goes out
+// with its answer too.
+func (s *settingsShaper) CloseWrite() error {
+	cw, ok := s.Conn.(closeWriter)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	err := cw.CloseWrite()
+	s.shut.Store(err == nil)
+	return err
+}
+
+// Close closes the connection; after a refused head as nginx does, with
+// its write side first and the rest read and dropped for a while.
+func (s *settingsShaper) Close() error {
+	s.closing.Do(func() { s.closed = s.close() })
+	return s.closed
+}
+
+func (s *settingsShaper) close() error {
+	if !s.refused.Load() || lingering.Add(1) > lingerMax {
+		if s.refused.Load() {
+			lingering.Add(-1)
+		}
+		return s.Conn.Close()
+	}
+	if !s.shut.Load() && s.CloseWrite() != nil {
+		lingering.Add(-1)
+		return s.Conn.Close()
+	}
+	go func() {
+		defer lingering.Add(-1)
+		defer s.Conn.Close()
+		end := time.Now().Add(nginxLingeringTime)
+		buf := make([]byte, 4<<10)
+		for {
+			next := time.Now().Add(nginxLingeringTimeout)
+			if next.After(end) {
+				next = end
+			}
+			s.Conn.SetReadDeadline(next)
+			if _, err := s.Conn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	return nil
 }
 
 // Read hands on what the visitor sent, an HTTP/1.1 request head as nginx
@@ -123,12 +196,20 @@ func (s *settingsShaper) Read(p []byte) (int, error) {
 		return s.Conn.Read(p)
 	}
 	for len(in.out) == 0 {
+		if in.dead {
+			// After a refused head nginx reads nothing and closes: what net/http
+			// would still read of its body is not waited for.
+			return 0, io.EOF
+		}
 		if err := in.err; err != nil {
 			in.err = nil
 			return 0, err
 		}
 		n, err := s.Conn.Read(p)
 		in.take(p[:n])
+		if in.dead || in.broke {
+			s.refused.Store(true) // an answer that closes the connection, as nginx's
+		}
 		if err != nil {
 			// A deadline (net/http ends its background read with one) is
 			// not the end: the line held waits for the rest of it.

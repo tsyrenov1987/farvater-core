@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -330,15 +331,109 @@ func TestH2CHTTP1LengthsLikeNginx(t *testing.T) {
 	}
 }
 
-// h1In hands on every byte it is given, changed only in the Expect lines of
-// a request head, however the bytes are cut into reads.
+// A request head has the room nginx gives it (nginx 1.26.3 on ams1,
+// 20.12.2026 UTC): a line of 8192 bytes is served and one of 8193 is a 414
+// as the request line and a 400 with its own page as a header; so is a head
+// past four large buffers. Empty lines before a request and trailers of any
+// length are read past.
+// splitHeads are the headers a split GET carries a piece of n bytes in, as
+// the client cuts it (kilvater.SplitHeader, 4096 characters a header).
+func splitHeads(n int) string {
+	b := strings.Repeat("A", (n*4+2)/3)
+	var out strings.Builder
+	for i := 0; len(b) > 0; i++ {
+		c := b[:min(len(b), 4096)]
+		b = b[len(c):]
+		fmt.Fprintf(&out, "%s%d: %s\r\n", kilvater.SplitHeader, i, c)
+	}
+	return out.String()
+}
+
+func TestH2CHTTP1HeadRoomLikeNginx(t *testing.T) {
+	addr := h1Site(t)
+	line := func(n int) string { return "X: " + strings.Repeat("a", n-len("X: \r\n")) + "\r\n" }
+	uri := func(n int) string {
+		return "GET /a.css?" + strings.Repeat("a", n-len("GET /a.css? HTTP/1.1\r\n")) + " HTTP/1.1\r\n"
+	}
+	const get = "GET /a.css HTTP/1.1\r\nHost: site.test\r\n"
+	// A request line and a Host line of 100 bytes each.
+	first := "GET /" + strings.Repeat("a", 100-len("GET / HTTP/1.1\r\n")) + " HTTP/1.1\r\n" + "Host: site.test" + strings.Repeat("x", 100-len("Host: site.test\r\n")) + "\r\n"
+	big := strings.ReplaceAll(nginx400Body, "<title>400 Bad Request</title>", "<title>400 Request Header Or Cookie Too Large</title>")
+	big = strings.ReplaceAll(big, "</h1></center>\r\n", "</h1></center>\r\n<center>Request Header Or Cookie Too Large</center>\r\n")
+	long := strings.ReplaceAll(nginx400Body, "400 Bad Request", "414 Request-URI Too Large")
+	ok := []string{"HTTP/1.1 200 OK", "keep-alive", "body{margin:0}\n"}
+	for _, tc := range []struct {
+		name, req string
+		want      [][]string // status, Connection, body of each answer
+	}{
+		{"a header line of 8192", get + line(8192) + "\r\n", [][]string{ok}},
+		{"a header line of 8193", get + line(8193) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"a request line of 8192", uri(8192) + "Host: site.test\r\n\r\n", [][]string{ok}},
+		{"a request line of 8193", uri(8193) + "Host: site.test\r\n\r\n", [][]string{{"HTTP/1.1 414 Request-URI Too Large", "close", long}}},
+		{"four lines of 8192", get + strings.Repeat(line(8192), 4) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"the fourth buffer full to the byte", get + strings.Repeat(line(8192), 3) + line(8184) + "Y: 1\r\n\r\n", [][]string{ok}},
+		{"… and two bytes past it", get + strings.Repeat(line(8192), 3) + line(8186) + "Y: 1\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"a small request, then one too large", get + "\r\n" + get + strings.Repeat(line(8192), 4) + "\r\n", [][]string{ok, {"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"empty lines before the request", "\r\n\n" + get + "\r\n", [][]string{ok}},
+		{"a trailer past 8k, then a request", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + line(9000) + "\r\n" + get + "\r\n", [][]string{{"HTTP/1.1 405 Not Allowed", "keep-alive", nginx405Body}, ok}},
+		{"a folded Content-Length", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length:\r\n 0\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		// nginx 1.26.3 on ams1, 19.12.2026: each of these is answered and closed.
+		{"a header too large in a head with a body", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length: 10\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… a chunked one", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"an HTTP/2 preface after an empty line", "\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"a method in small letters", "get /a.css HTTP/1.1\r\nHost: site.test\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"… on a line past 8k", "get /" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"control bytes past 8k", strings.Repeat("\x01", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"a request line past 8k, its end not come", "GET /" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 414 Request-URI Too Large", "close", long}}},
+		{"… one past 8k with a space in its target", "GET /a b" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"… with a target that is no path", "GET *" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"… with a NUL in its target", "GET /a\x00" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"OPTIONS * with a header too large", "OPTIONS * HTTP/1.1\r\nHost: site.test\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"a split piece of 40 KB in its headers", get + "Cookie: _sid=1\r\n" + splitHeads(40<<10) + "\r\n", [][]string{ok}},
+		{"… and a visitor's head as large", get + strings.Repeat(line(4107), 14) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"600 empty lines take no large buffer", strings.Repeat("\r\n", 600) + get + strings.Repeat(line(8190), 4) + "\r\n", [][]string{ok}},
+		{"900 bytes of empty lines fill the first buffer", strings.Repeat("\r\n", 450) + first + strings.Repeat(line(8192), 3) + line(8000) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"1100 bytes of them empty it", strings.Repeat("\r\n", 550) + first + strings.Repeat(line(8192), 3) + line(8000) + "\r\n", [][]string{{"HTTP/1.1 404 Not Found", "keep-alive", nginx404Body}}},
+		{"… and none", first + strings.Repeat(line(8192), 3) + line(8000) + "\r\n", [][]string{{"HTTP/1.1 404 Not Found", "keep-alive", nginx404Body}}},
+		{"the last buffer full, the line not ended", get + strings.Repeat(line(8192), 4), [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		// What nginx judges at the end of a head loses to a header too large;
+		// a second line or a folded one it refuses where it stands.
+		{"no length, then a header too large", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length: x\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"a length beside chunked, then …", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"an encoding not chunked, then …", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: gzip\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"chunked below HTTP/1.1, then …", "POST /a.css HTTP/1.0\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"a second length, then …", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nContent-Length: 0\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"a second encoding, then …", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+		{"a folded line, then …", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nX-A: 1\r\n 2\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
+	} {
+		c, br := h1Dial(t, addr)
+		go io.WriteString(c, tc.req) // the answer may come before it is all written
+		for i, w := range tc.want {
+			a := h1Read(t, br, false)
+			if a.status != w[0] || a.value["Connection"] != w[1] || a.body != w[2] {
+				t.Errorf("%s, answer %d: %q, Connection %q, body %q; want %q, %q, %q", tc.name, i, a.status, a.value["Connection"], a.body, w[0], w[1], w[2])
+			}
+		}
+		if tc.want[len(tc.want)-1][1] == "close" {
+			c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Errorf("%s: after the answer the connection is not closed: %v", tc.name, err)
+			}
+		}
+		c.Close()
+	}
+}
+
+// h1In hands on what it is given, changed only in the lines of a request
+// head Go and nginx read apart, however the bytes are cut into reads.
 func TestH1InFollowsRequests(t *testing.T) {
-	long := strings.Repeat("a", h1LineMax)
+	long := strings.Repeat("a", h1LineMax-len("X-Long: \r\n")) // the longest line nginx holds
 	req := "POST /a HTTP/1.1\r\nHost: x\r\nExpect: foo\r\nContent-Length: 15\r\n\r\nExpect: bar\r\n\r\n" +
-		"GET /b HTTP/1.1\r\nExpect: 100-continue\r\n\r\n" +
+		"\r\n\nGET /b HTTP/1.1\r\nExpect: 100-continue\r\n\r\n" + // empty lines before a request: not handed on
 		"GET /c HTTP/1.1\r\nEXPECT:  nope \r\nExpect: 100-continue\r\n\r\n" +
-		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\n\r\n" +
-		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nExpect: foo\r\n\r\n" + // after a chunked body and a line too long to hold
+		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\nX-T: " + long + long + "\r\n\r\n" + // trailers, one too long to hold: not handed on
+		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nExpect: foo\r\n\r\n" + // after a chunked body
+		"GET /r HTTP/1.1\r\nContent-Length: x\r\n\r\nGET /s HTTP/1.1\r\nContent-Length:\r\n 0\r\n\r\n" + // no length
 		"POST /o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + // nginx's 400: handed on broken
 		"GET /p HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" +
 		"POST /q HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n" +
@@ -347,8 +442,9 @@ func TestH1InFollowsRequests(t *testing.T) {
 	want := "POST /a HTTP/1.1\r\nHost: x\r\nXxpect: foo\r\nContent-Length: 15\r\n\r\nExpect: bar\r\n\r\n" +
 		"GET /b HTTP/1.1\r\nExpect: 100-continue\r\n\r\n" +
 		"GET /c HTTP/1.1\r\nXXPECT:  nope \r\nExpect  100-continue\r\n\r\n" +
-		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\n\r\n" +
+		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\n\r\n" +
 		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nXxpect: foo\r\n\r\n" +
+		"GET /r HTTP/1.1\r\nContent-Length  x\r\n\r\nGET /s HTTP/1.1\r\n(0\r\nContent-Length \r\n\r\n" + // judged at the end of the head: held to it
 		"POST /o HTTP/1.0\r\nTransfer-Encoding  chunked\r\n\r\n" +
 		"GET /p HTTP/1.1\r\nContent-Length: 0\r\nContent-Length  0\r\nTransfer-Encoding  chunked\r\n\r\n" +
 		"POST /q HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length  0\r\n\r\n0\r\n\r\n" +
@@ -366,8 +462,34 @@ func TestH1InFollowsRequests(t *testing.T) {
 			t.Errorf("cut %d:\n got %q\nwant %q", cut, got, want)
 		}
 	}
-	// HTTP/2 passes from its preface on, and so does a length that is none.
-	for _, in := range []string{"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nExpect: foo\r\n", "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\nGET / HTTP/1.1\r\nExpect: foo\r\n\r\n"} {
+	// A head with no room at nginx is ended where it stands, named for the
+	// refusal, and nothing after it is read.
+	line := func(n int) string { return "X: " + strings.Repeat("a", n-len("X: \r\n")) + "\r\n" }
+	named := func(code string) string { return h1RefuseHeader + ": " + code + "\r\n\r\n" }
+	for _, tc := range []struct{ name, in, want string }{
+		{"a header line past 8k", "GET / HTTP/1.1\r\nHost: x\r\n" + line(h1LineMax+1) + "\r\nGET /next HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\n" + named("400")},
+		{"… and no Host before it", "GET / HTTP/1.1\r\n" + line(h1LineMax+1) + "Host: x\r\n\r\n", "GET / HTTP/1.1\r\nHost: _\r\n" + named("400")},
+		{"a request line past 8k", "\r\nHEAD /" + strings.Repeat("a", h1LineMax) + " HTTP/1.1\r\nHost: x\r\n\r\n", "HEAD / HTTP/1.1\r\nHost: _\r\n" + named("414")},
+		{"no buffer left for the empty line", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat(line(h1LineMax), 4) + "\r\n", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat(line(h1LineMax), 4) + named("400")},
+		{"the fourth buffer two bytes short", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat(line(h1LineMax), 3) + line(h1LineMax-6) + "Y: 1\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat(line(h1LineMax), 3) + line(h1LineMax-6) + "Y: 1\r\n" + named("400")},
+		{"the fourth buffer full to the byte", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat(line(h1LineMax), 3) + line(h1LineMax-8) + "Y: 1\r\n\r\nGET /next HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat(line(h1LineMax), 3) + line(h1LineMax-8) + "Y: 1\r\n\r\nGET /next HTTP/1.1\r\n\r\n"},
+		{"each request has its own room", strings.Repeat("GET / HTTP/1.1\r\nHost: x\r\n"+strings.Repeat(line(7000), 4)+"\r\n", 2), strings.Repeat("GET / HTTP/1.1\r\nHost: x\r\n"+strings.Repeat(line(7000), 4)+"\r\n", 2)},
+	} {
+		for _, cut := range []int{1, 1000, len(tc.in)} {
+			var h h1In
+			for p := []byte(tc.in); len(p) > 0; {
+				n := min(cut, len(p))
+				h.take(p[:n])
+				p = p[n:]
+			}
+			h.flush()
+			if got := string(h.out); got != tc.want {
+				t.Errorf("%s, cut %d: got %d bytes ending %.60q, want %d ending %.60q", tc.name, cut, len(got), got[max(0, len(got)-60):], len(tc.want), tc.want[max(0, len(tc.want)-60):])
+			}
+		}
+	}
+	// HTTP/2 passes from its preface on.
+	for _, in := range []string{"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nExpect: foo\r\n"} {
 		var h h1In
 		h.take([]byte(in))
 		h.flush()

@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 	"net"
 	"net/http"
 	"strconv"
@@ -150,16 +153,29 @@ func (h *h1Shaper) frames(p []byte) []byte {
 // folded header line is a 400 to nginx too, and is handed on broken.
 //
 // The lines of a request head are held until whole and then handed on; a
-// body passes by its Content-Length or by its chunks, and a head line too
-// long to hold passes to its end unread (nginx refuses one past its 8k
-// buffer with a 400 of its own; that is not followed here). A length or a
-// chunk size that is none ends the following: the rest of the connection
-// passes as it is, as HTTP/2 does from its preface on.
+// body passes by its Content-Length or by its chunks. A head has nginx's
+// room and no more (room): a request line that does not fit is a 414 there
+// and a header line a 400 with a page of its own, the connection closed.
+// Such a head is ended where it stands with a header naming the refusal
+// (h1RefuseHeader), which serveH2CAs answers, and nothing after it is read.
+// Empty lines before a request line are nothing to nginx and are not handed
+// on, Go taking them for a request; nor are the trailers of a chunked body,
+// which nginx reads past whatever their length. A chunk size that is none
+// ends the following: the rest of the connection passes as it is, as HTTP/2
+// does from its preface on.
 type h1In struct {
 	off     bool   // all passes
+	dead    bool   // a head was refused: nothing more is read
+	broke   bool   // a line was handed on broken, or held for a refusal of Go's own
 	long    bool   // a line too long is passing to its end
+	drop    bool   // … and is not handed on
+	hosted  bool   // the head being read has had a Host line
+	split   bool   // … and a split piece's header (kilvater.SplitHeader)
+	used    int    // bytes of the head in nginx's buffer in use
+	large   int    // nginx's large header buffers taken for the head
 	part    int    // h1InHead, or where in a chunked body
-	begun   bool   // the first line has been seen
+	begun   bool   // the first line that is not empty has been seen
+	blank   bool   // … and empty lines came before it
 	mid     bool   // inside a head: its request line has been seen
 	v11     bool   // … and said HTTP/1.1
 	expect  bool   // the head being read has had an Expect line
@@ -169,6 +185,7 @@ type h1In struct {
 	length  int64  // … and this Content-Length
 	left    int64  // bytes of a body still to pass
 	line    []byte // the head line being gathered
+	late    []byte // lines of the head nginx judges only at its end, held to it
 	out     []byte // read and not yet handed on
 	err     error  // what the connection said after out
 }
@@ -180,13 +197,114 @@ const (
 	h1InTrailer        // the trailers after the last chunk
 )
 
-// h1LineMax is past any header line worth following.
-const h1LineMax = 8 << 10
+// nginx reads a request head into a buffer of client_header_buffer_size and,
+// that full, into large_client_header_buffers: four of 8k by default, as on
+// the nodes. A line lies whole in one buffer.
+const (
+	h1LineMax   = 8 << 10
+	h1HeadFirst = 1 << 10
+	h1HeadLarge = 4
+)
+
+// h1RefuseHeader names, in a head h1In has ended, the refusal nginx would
+// answer it with. No visitor knows the name.
+var h1RefuseHeader = func() string {
+	var b [12]byte
+	rand.Read(b[:])
+	return "Kv-" + hex.EncodeToString(b[:])
+}()
+
+// nginxRequestLine reports whether a request line is one nginx reads on,
+// as far as it goes (whole, without its CRLF, or the start of one): a
+// method of capital letters, '_' and '-', one space, a target that is a
+// path or an absolute URI with no space or control byte in it, and after
+// it only what can begin "HTTP/". Its version nginx reads further, and so
+// does Go.
+func nginxRequestLine(line []byte, whole bool) bool {
+	method, rest, spaced := bytes.Cut(line, []byte(" "))
+	if len(method) == 0 && (spaced || whole || len(line) > 0) {
+		return false
+	}
+	for _, c := range method {
+		if !(c >= 'A' && c <= 'Z' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	if !spaced {
+		return !whole
+	}
+	target, version, versioned := bytes.Cut(rest, []byte(" "))
+	if len(target) > 0 && !(target[0] == '/' || target[0]|0x20 >= 'a' && target[0]|0x20 <= 'z') {
+		return false
+	}
+	if len(target) == 0 && (versioned || whole) {
+		return false
+	}
+	for _, c := range target {
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	if !versioned || whole {
+		return true // the version is Go's to read as well
+	}
+	const v = "HTTP/"
+	if n := min(len(version), len(v)); string(version[:n]) != v[:n] {
+		return false
+	}
+	return len(version) < 16
+}
+
+// room takes nginx's buffer space for a head line of n bytes and reports
+// whether there was any: a line that does not fit in what is left of the
+// buffer in use goes to the next large one.
+func (h *h1In) room(n int) bool {
+	size := h1HeadFirst
+	if h.large > 0 {
+		size = h1LineMax
+	}
+	if h.used+n <= size {
+		h.used += n
+		return true
+	}
+	h.large++
+	h.used = n
+	return h.large <= h1HeadLarge && n <= h1LineMax
+}
+
+// refuse ends the head being read as one nginx refuses for its size.
+func (h *h1In) refuse() {
+	code := "400"
+	h.late = nil                                                                  // a head too large is refused before these are judged
+	if !h.mid && !nginxRequestLine(h.line[:min(len(h.line), h1LineMax)], false) { // what nginx's buffer holds of it
+		// nginx refuses a request line as it reads it, before it fills
+		// its buffer: the plain 400, which a broken line is to Go too.
+		h.out = append(h.out, "( / HTTP/1.1\r\n\r\n"...)
+		h.line, h.dead = nil, true
+		return
+	}
+	if !h.mid {
+		code = "414"
+		method := "GET"
+		if bytes.HasPrefix(h.line, []byte("HEAD ")) {
+			method = "HEAD"
+		}
+		h.out = append(h.out, method+" / HTTP/1.1\r\n"...)
+	}
+	if !h.hosted {
+		h.out = append(h.out, "Host: _\r\n"...)
+	}
+	h.out = append(h.out, h1RefuseHeader+": "+code+"\r\n\r\n"...)
+	h.line, h.dead = nil, true
+}
 
 // take follows the bytes p read off the connection and adds to out what is
 // handed on for them.
 func (h *h1In) take(p []byte) {
 	for len(p) > 0 {
+		if h.dead {
+			return
+		}
 		if h.off {
 			h.out = append(h.out, p...)
 			return
@@ -200,27 +318,63 @@ func (h *h1In) take(p []byte) {
 		i := bytes.IndexByte(p, '\n')
 		if h.long {
 			if i < 0 {
-				h.out = append(h.out, p...)
-				return
+				i = len(p) - 1
+			} else {
+				h.long = false
 			}
-			h.out, p, h.long = append(h.out, p[:i+1]...), p[i+1:], false
+			if !h.drop {
+				h.out = append(h.out, p[:i+1]...)
+			}
+			p = p[i+1:]
 			continue
 		}
+		head := h.part == h1InHead
 		if i < 0 {
-			if h.line = append(h.line, p...); len(h.line) > h1LineMax {
+			h.line = append(h.line, p...)
+			switch {
+			case head && len(h.line) >= h1LineMax: // and its end not here yet
+				h.refuse()
+			case head && h.mid && h.large >= h1HeadLarge && h.used+len(h.line) >= h1LineMax:
+				// The last large buffer is full and the line not ended:
+				// nginx refuses the head without waiting for the rest.
+				h.refuse()
+			case len(h.line) > h1LineMax:
 				h.pass()
 			}
 			return
 		}
 		h.line = append(h.line, p[:i+1]...)
 		p = p[i+1:]
+		switch {
+		case head && !h.mid && len(bytes.TrimRight(h.line, "\r\n")) == 0:
+			// Empty lines before a request line fill the first buffer, which
+			// nginx empties once they fill it to its end (ams1, 19.12.2026:
+			// 900 bytes of them take its room, 1100 do not).
+			if h.large == 0 {
+				h.used = (h.used + len(h.line)) % h1HeadFirst
+			}
+		case head && h.mid && (h.split || len(h.line) >= len(kilvater.SplitHeader) && bytes.EqualFold(h.line[:len(kilvater.SplitHeader)], []byte(kilvater.SplitHeader))):
+			// A split piece's headers, up to 54 KB of them through the
+			// CDN's HTTP/1.1, come as they are: nginx's room is no limit
+			// for them, nor for the rest of their head.
+			h.split = true
+		case head && !h.room(len(h.line)):
+			h.refuse()
+			return
+		}
 		if len(h.line) > h1LineMax {
 			h.pass()
 			h.long = false // it ends here
 			continue
 		}
-		h.headLine(h.line)
-		h.out, h.line = append(h.out, h.line...), h.line[:0]
+		if h.headLine(h.line) {
+			h.out = append(h.out, h.line...)
+		}
+		h.line = h.line[:0]
+		if head && h.mid && h.large >= h1HeadLarge && h.used >= h1LineMax {
+			h.refuse() // the head goes on and there is no byte of room left for it
+			return
+		}
 	}
 }
 
@@ -229,23 +383,30 @@ func (h *h1In) flush() {
 	h.out, h.line, h.off = append(h.out, h.line...), nil, true
 }
 
-// pass hands on unread a line too long to hold. In a head the following
-// goes on after it; a chunk size that long is one not known.
+// pass lets by a line too long to hold that is no head's: a trailer is not
+// handed on, and a chunk size that long is one not known.
 func (h *h1In) pass() {
-	h.out, h.line, h.long, h.begun = append(h.out, h.line...), h.line[:0], true, true
-	if h.part != h1InHead {
-		h.off = true
+	if h.long, h.drop = true, h.part == h1InTrailer; h.drop {
+		h.line = h.line[:0]
+		return
 	}
-	h.mid = true // a request line that long is one all the same
+	h.out, h.line, h.off = append(h.out, h.line...), h.line[:0], true
 }
 
 // headLine follows one line of a request head, changing it in place where
-// Go would not read it as nginx does.
-func (h *h1In) headLine(line []byte) {
-	if !h.begun {
+// Go would not read it as nginx does, and reports whether it is handed on.
+func (h *h1In) headLine(line []byte) (keep bool) {
+	keep = true
+	if !h.begun && len(line) > 0 && line[0] != '\r' && line[0] != '\n' {
 		h.begun = true
 		if bytes.HasPrefix(line, []byte("PRI * HTTP/2")) {
-			h.off = true
+			if !h.blank {
+				h.off = true
+				return
+			}
+			// After empty lines it is no preface, and to nginx a bad
+			// request; Go would take it for one.
+			line[0], h.broke = '(', true
 			return
 		}
 	}
@@ -270,17 +431,30 @@ func (h *h1In) headLine(line []byte) {
 	case h1InTrailer:
 		if len(l) == 0 {
 			h.part = h1InHead
+			return
 		}
-		return
+		return false
+	}
+	if !h.mid && len(l) == 0 {
+		h.blank = !h.begun
+		return false
 	}
 	if len(l) == 0 { // the head ends
+		h.out, h.late = append(h.out, h.late...), nil
 		if h.chunked {
 			h.part, h.length = h1InSize, 0
 		}
 		h.left, h.length, h.expect, h.coded, h.chunked, h.sized, h.mid = h.length, 0, false, false, false, false, false
+		h.hosted, h.split, h.used, h.large = false, false, 0, 0
 		return
 	}
 	if !h.mid {
+		if !nginxRequestLine(l, true) {
+			// A request line nginx does not read (a method in small
+			// letters, a target that is no path, a control byte) is its
+			// plain 400, where Go serves any token and "*".
+			line[0], h.broke = '(', true
+		}
 		n := len(l) // HTTP/1.1 and the minors after it
 		h.mid, h.v11 = true, n > 9 && string(l[n-9:n-1]) == " HTTP/1." && l[n-1] >= '1' && l[n-1] <= '9'
 		return
@@ -288,7 +462,7 @@ func (h *h1In) headLine(line []byte) {
 	if l[0] == ' ' || l[0] == '\t' {
 		// A folded line: 400 to nginx, where net/http joins it to the
 		// line before. No header name begins so, which is a 400 to Go.
-		line[0] = '('
+		line[0], h.broke = '(', true
 		return
 	}
 	colon := bytes.IndexByte(l, ':')
@@ -298,31 +472,48 @@ func (h *h1In) headLine(line []byte) {
 	switch name, value := l[:colon], bytes.TrimSpace(l[colon+1:]); {
 	case bytes.EqualFold(name, []byte("Expect")):
 		if h.expect {
-			line[colon] = ' ' // no header line: 400
+			line[colon], h.broke = ' ', true // no header line: 400
 		} else if !bytes.EqualFold(value, []byte("100-continue")) {
 			line[0] = 'X'
 		}
 		h.expect = true
 	case bytes.EqualFold(name, []byte("Content-Length")):
-		if h.sized || h.chunked {
-			line[colon] = ' '
+		if h.sized { // a second one: nginx's 400 on the line
+			line[colon], h.broke = ' ', true
 			return
 		}
 		h.sized = true
 		n, err := strconv.ParseInt(string(value), 10, 63)
-		if err != nil {
-			h.off = true
-			return
+		if h.chunked || err != nil || len(value) == 0 || value[0] == '+' || value[0] == '-' {
+			line[colon], h.broke = ' ', true // beside "chunked", or no length: 400 to nginx at the end
+			return h.hold(line)
 		}
 		h.length = n
+	case bytes.EqualFold(name, []byte("Host")):
+		h.hosted = true
 	case bytes.EqualFold(name, []byte("Transfer-Encoding")):
 		chunked := bytes.EqualFold(value, []byte("chunked"))
-		if !h.v11 || h.coded || chunked && h.sized {
-			line[colon] = ' '
+		if h.coded { // a second one: nginx's 400 on the line
+			line[colon], h.broke = ' ', true
 			return
 		}
-		h.coded, h.chunked = true, chunked
+		h.coded = true
+		if !h.v11 || chunked && h.sized {
+			line[colon], h.broke = ' ', true // 400 to nginx at the end
+			return h.hold(line)
+		}
+		if h.chunked = chunked; !chunked {
+			return h.hold(line) // 501 to both, at the end
+		}
 	}
+	return
+}
+
+// hold keeps a line of the head nginx judges only at its end, which a
+// head too large for its buffers is refused before.
+func (h *h1In) hold(line []byte) (keep bool) {
+	h.late, h.broke = append(h.late, line...), true
+	return false
 }
 
 // nginx's reason phrases where they are not Go's.
@@ -443,6 +634,19 @@ func (h *h1Shaper) rewrite(out, head []byte) []byte {
 // the status line, its five headers and its page, the connection closed.
 // Headers too large are a 400 there, with a page of their own.
 func appendNginxRefusal(out []byte, code int, now time.Time) []byte {
+	code, body := nginxRefusalPage(code)
+	heading := strconv.Itoa(code) + " " + http.StatusText(code)
+	if r, ok := nginxReason[code]; ok {
+		heading = strconv.Itoa(code) + " " + r
+	}
+	out = append(out, "HTTP/1.1 "+heading+"\r\nServer: nginx\r\nDate: "+now.UTC().Format(http.TimeFormat)+
+		"\r\nContent-Type: text/html\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\nConnection: close\r\n\r\n"...)
+	return append(out, body...)
+}
+
+// nginxRefusalPage is the status nginx answers with where net/http refuses
+// with code, and its page.
+func nginxRefusalPage(code int) (int, string) {
 	title, heading, note := "", "", ""
 	switch code {
 	case http.StatusRequestHeaderFieldsTooLarge:
@@ -460,9 +664,7 @@ func appendNginxRefusal(out []byte, code int, now time.Time) []byte {
 	}
 	body := "<html>\r\n<head><title>" + title + "</title></head>\r\n<body>\r\n<center><h1>" + heading + "</h1></center>\r\n" +
 		note + "<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n" // nginx400Body when it is the plain 400
-	out = append(out, "HTTP/1.1 "+heading+"\r\nServer: nginx\r\nDate: "+now.UTC().Format(http.TimeFormat)+
-		"\r\nContent-Type: text/html\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\nConnection: close\r\n\r\n"...)
-	return append(out, body...)
+	return code, body
 }
 
 type shaperKey struct{}
@@ -489,6 +691,19 @@ func serveH2CAs(httpSrv *http.Server, h http.Handler, h2s *http2.Server) {
 			r.Header.Del("Http2-Settings")
 			a := h1Asked{head: r.Method == http.MethodHead,
 				close: !r.ProtoAtLeast(1, 1)} // kept, Go says "keep-alive" itself
+			if code := r.Header.Get(h1RefuseHeader); code != "" { // h1In: the head had no room
+				a.close = true
+				s.h1Request(a)
+				status := http.StatusRequestHeaderFieldsTooLarge
+				if code == "414" {
+					status = http.StatusRequestURITooLong
+				}
+				status, body := nginxRefusalPage(status)
+				w.Header().Set("Server", "nginx")
+				w.Header().Set("Connection", "close")
+				writeNginxError(w, status, body, a.head)
+				return
+			}
 			if r.RequestURI == "*" { // nginx: 400, and the connection closed
 				a.close = true
 				s.h1Request(a)

@@ -560,11 +560,11 @@ func TestTrustPacketKeeps(t *testing.T) {
 	// Nor does a stream opened before it say anything of the leg after it.
 	was := w.net.Load() - 1
 	w.noteLeg(was, 0, legSilent)
-	w.watchUnanswered(was, 1, answeredNow{}, 0, 0)
+	w.watchUnanswered(was, 1, answeredNow{}, func() { w.noteLeg(was, 0, legSilent) }, 0)
 	if w.legUDP(0) != 0 || w.legUDP(1) != 0 {
 		t.Fatalf("marks by streams of the network left behind: %d %d, want none", w.legUDP(0), w.legUDP(1))
 	}
-	w.watchUnanswered(w.net.Load(), 1, answeredNow{}, 0, 0)
+	w.watchUnanswered(w.net.Load(), 1, answeredNow{}, func() { w.noteLeg(w.net.Load(), 0, legSilent) }, 0)
 	if w.legUDP(0) != legSilent || w.legUDP(1) != legHolds {
 		t.Fatalf("marks by a stream of this network: %d %d, want legSilent and legHolds", w.legUDP(0), w.legUDP(1))
 	}
@@ -616,7 +616,7 @@ func kilTestHeld(t *testing.T, spec PathSpec, srv http.Handler) *kilWire {
 func TestTrustPacketOfTheNetworkLeftBehind(t *testing.T) {
 	w := &bondWire{udp: make([]atomic.Int64, 2), restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2)}
 	w.setLegUDP(0, legAnswers)
-	tp := &trustPacket{w: w, net: w.net.Load(), leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
+	tp := &trustPacket{w: w, net: w.net.Load(), leg: 0, mark: w.udp[0].Load(), stop: func() {},
 		landed: make(chan struct{}), cur: &sinkPacket{}}
 	w.NetChanged(time.Now())
 	w.setLegUDP(0, legAnswers) // a stream of the new network has answered there
@@ -629,24 +629,24 @@ func TestTrustPacketOfTheNetworkLeftBehind(t *testing.T) {
 	old := w.net.Load() - 1
 	for name, a := range map[string]streamAnswer{"trusted": nil, "awaited": refusedAnswer{}} {
 		if a == nil {
-			tp = &trustPacket{w: w, net: old, leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
+			tp = &trustPacket{w: w, net: old, leg: 0, mark: w.udp[0].Load(), stop: func() {},
 				landed: make(chan struct{}), cur: &sinkPacket{}}
 			tp.land(context.Background(), refusedAnswer{}, time.Second)
 		} else {
-			w.watchUnanswered(old, 0, a, -1, 0)
+			w.watchUnanswered(old, 0, a, nil, 0)
 		}
 		if w.legUDP(0) != legAnswers || w.resting(0) > 0 {
 			t.Fatalf("leg 0 after a %s stream of the network left behind was refused: mark %d, resting %v", name, w.legUDP(0), w.resting(0))
 		}
 	}
 	// On its own network a refusal rests the leg and takes its mark.
-	w.watchUnanswered(w.net.Load(), 1, refusedAnswer{}, -1, 0)
+	w.watchUnanswered(w.net.Load(), 1, refusedAnswer{}, nil, 0)
 	if w.legUDP(1) != 0 || w.resting(1) <= 0 {
 		t.Fatalf("leg 1 refused on its network: mark %d, resting %v; want no mark, resting", w.legUDP(1), w.resting(1))
 	}
 	// On its own network the same end rests the leg.
 	w.setLegUDP(0, legAnswers)
-	tp = &trustPacket{w: w, net: w.net.Load(), leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
+	tp = &trustPacket{w: w, net: w.net.Load(), leg: 0, mark: w.udp[0].Load(), stop: func() {},
 		landed: make(chan struct{}), cur: &sinkPacket{}}
 	tp.land(context.Background(), brokenAnswer{}, time.Second)
 	if w.legUDP(0) != 0 || w.resting(0) <= 0 {
@@ -748,6 +748,17 @@ func TestBondLegNotYetRefreshedIsNotMarkedSilent(t *testing.T) {
 	dial()
 	if got := w.legUDP(0); got != legSilent {
 		t.Fatalf("refreshed leg that stays silent marked %d, want legSilent", got)
+	}
+	// So it does when the leg taken in its stead is one not yet refreshed,
+	// handed out on its mark before its answer.
+	for _, mark := range []int32{legHolds, legAnswers} {
+		w.NetChanged(time.Now())
+		w.seen[0].Store(w.net.Load())
+		w.setLegUDP(1, mark)
+		dial()
+		if got := w.legUDP(0); got != legSilent {
+			t.Fatalf("refreshed leg silent beside one not yet refreshed (mark %d) marked %d, want legSilent", mark, got)
+		}
 	}
 	// And the next network starts it clean again.
 	w.NetChanged(time.Now())
