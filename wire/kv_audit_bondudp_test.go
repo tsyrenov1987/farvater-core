@@ -557,6 +557,17 @@ func TestTrustPacketKeeps(t *testing.T) {
 	if w.legUDP(0) != 0 || w.legUDP(1) != 0 {
 		t.Fatalf("marks after NetChanged: %d %d, want none", w.legUDP(0), w.legUDP(1))
 	}
+	// Nor does a stream opened before it say anything of the leg after it.
+	was := w.net.Load() - 1
+	w.noteLeg(was, 0, legSilent)
+	w.watchUnanswered(was, 1, answeredNow{}, 0, 0)
+	if w.legUDP(0) != 0 || w.legUDP(1) != 0 {
+		t.Fatalf("marks by streams of the network left behind: %d %d, want none", w.legUDP(0), w.legUDP(1))
+	}
+	w.watchUnanswered(w.net.Load(), 1, answeredNow{}, 0, 0)
+	if w.legUDP(0) != legSilent || w.legUDP(1) != legHolds {
+		t.Fatalf("marks by a stream of this network: %d %d, want legSilent and legHolds", w.legUDP(0), w.legUDP(1))
+	}
 
 	w.setLegUDP(0, legSilent)
 	if v := w.udp[0].Load() >> 2; v > time.Since(legEpoch).Milliseconds() || v > 1<<40 {
@@ -599,3 +610,8 @@ func kilTestHeld(t *testing.T, spec PathSpec, srv http.Handler) *kilWire {
 	}
 	return kw
 }
+
+// answeredNow is a stream the server has taken.
+type answeredNow struct{}
+
+func (answeredNow) answered(context.Context) error { return nil }
