@@ -331,14 +331,6 @@ func (w *bondWire) Refresh(t time.Time) {
 	for _, l := range w.legs {
 		l.Refresh(t)
 	}
-	// What a leg did for UDP a while ago says nothing of it now, and the
-	// clock the marks run out by stood still if the device slept: a leg is
-	// asked for its answer again. One whose edge holds requests stays known.
-	for i := range w.udp {
-		if v := w.udp[i].Load(); v&3 != legHolds {
-			w.udp[i].CompareAndSwap(v, 0)
-		}
-	}
 }
 
 // bondDialStagger is how long Dial gives a leg to open before the next leg
@@ -575,7 +567,7 @@ func (w *bondWire) legUDP(i int) int32 {
 	}
 	v := w.udp[i].Load()
 	st, age := int32(v&3), time.Since(legEpoch)-time.Duration(v>>2)*time.Millisecond
-	if st == legSilent && age > bondSilentFor || st == legAnswers && age > bondAnswerTrust {
+	if st == legSilent && age > bondSilentFor || st == legAnswers && age > bondAnswerTrust || st == legHolds && age > bondHoldsFor {
 		return 0
 	}
 	return st
@@ -589,8 +581,10 @@ func (w *bondWire) setLegUDP(i int, v int32) {
 
 // legEpoch is what a mark's time counts from: the monotonic clock, which a
 // phone's wall clock set back does not stretch a mark's life by. It stands
-// still while the device sleeps: Refresh, called when the network is back,
-// drops the marks.
+// still while the device sleeps, so a mark may outlive a sleep. The cost is
+// what the slow way pays on a connection that died meanwhile: one wait for
+// an answer, then the stream goes on another leg. Refresh is no place to
+// drop the marks: it is called for every flow whose first byte was late.
 var legEpoch = time.Now()
 
 func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | int64(v) }
@@ -627,6 +621,14 @@ var ErrBondLegsGone = errors.New("bond: the trusted leg did not answer and no ot
 // unanswered, the leg loses its trust, the stream is closed and another is
 // asked for the slow way, on whichever leg answers; what was kept goes there
 // first. The flow above sees none of it but the delay.
+//
+// A stream that was only slow to answer may have carried those datagrams
+// already: they then reach their target twice, the second time from another
+// port, as UDP is free to do. And if no leg takes the stream, what was
+// written is lost with the association (ErrBondLegsGone), where the slow way
+// would have failed on opening and left the datagram for the next path: the
+// price of the round trip saved, paid only inside the trust of a leg that has
+// just answered.
 type trustPacket struct {
 	w      *bondWire
 	leg    int
@@ -790,6 +792,10 @@ var bondAnswerWait = time.Second
 var (
 	bondAnswerTrust = 30 * time.Second
 	bondSilentFor   = 2 * time.Minute
+	// bondHoldsFor is how long a leg whose answer came only after the first
+	// datagram is taken for one whose edge holds requests; each such answer
+	// renews it. A leg that was only slow once is asked the slow way again.
+	bondHoldsFor = 10 * time.Minute
 )
 
 func (w *bondWire) packetOrder() []int {

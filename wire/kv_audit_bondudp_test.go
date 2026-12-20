@@ -509,14 +509,16 @@ func TestTrustPacketKeeps(t *testing.T) {
 		t.Fatalf("a stream's failure before its answer is land's to tell: %v", err)
 	}
 
-	// Refresh (the network is back, the device woke) drops the marks, but
-	// for a leg whose edge holds requests.
-	for st, want := range map[int32]int32{legAnswers: 0, legSilent: 0, legHolds: legHolds} {
-		w.setLegUDP(0, st)
-		w.Refresh(time.Now())
-		if got := w.legUDP(0); got != want {
-			t.Fatalf("mark %d after Refresh: %d, want %d", st, got, want)
-		}
+	// A leg taken for one whose edge holds requests is not so for good.
+	defer func(d time.Duration) { bondHoldsFor = d }(bondHoldsFor)
+	w.setLegUDP(0, legHolds)
+	if w.legUDP(0) != legHolds {
+		t.Fatalf("mark %d, want legHolds", w.legUDP(0))
+	}
+	bondHoldsFor = time.Millisecond
+	time.Sleep(5 * time.Millisecond)
+	if w.legUDP(0) != 0 {
+		t.Fatalf("legHolds past its time: %d", w.legUDP(0))
 	}
 
 	w.setLegUDP(0, legSilent)
