@@ -389,7 +389,22 @@ func TestH2CHTTP1HeadRoomLikeNginx(t *testing.T) {
 		{"… with a target that is no path", "GET *" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
 		{"… with a NUL in its target", "GET /a\x00" + strings.Repeat("a", 9000), [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
 		{"OPTIONS * with a header too large", "OPTIONS * HTTP/1.1\r\nHost: site.test\r\n" + line(8200) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", nginx400Body}}},
-		{"a split piece of 40 KB in its headers", get + "Cookie: _sid=1\r\n" + splitHeads(40<<10) + "\r\n", [][]string{ok}},
+		// OA-04: without a valid key the split header opens no larger room:
+		// the decoy answers as nginx would (TestH1SplitRoomOnlyForTheTunnel).
+		{"a split piece of 40 KB in its headers, no key", get + "Cookie: _sid=1\r\n" + splitHeads(40<<10) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… one within nginx's room", get + "Cookie: _sid=1\r\n" + splitHeads(2<<10) + "\r\n", [][]string{ok}},
+		// What follows the room nginx has is not judged: it refused the head already (review 20.12).
+		{"… no Host", "GET /a.css HTTP/1.1\r\n" + splitHeads(40<<10) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… a folded line after it", get + splitHeads(40<<10) + " folded\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… a coding Go does not know after it", get + splitHeads(40<<10) + "Transfer-Encoding: gzip\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… two lengths after it", get + splitHeads(40<<10) + "Content-Length: 1\r\nContent-Length: 2\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… no colon after it", get + splitHeads(40<<10) + "no colon\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… a chunked head with a Trailer after it", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n" + splitHeads(40<<10) + "Trailer: Content-Length\r\n\r\n0\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… a held line before it", "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: gzip\r\n" + splitHeads(40<<10) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… past any piece the client sends", get + splitHeads(100<<10) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… and refused before its end", get + splitHeads(100<<10), [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… a line of the split header past 8k", get + "X-Sd-0: " + strings.Repeat("A", 10000) + "\r\n\r\n" + get + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
+		{"… as any line that long", get + "X-Aa-0: " + strings.Repeat("A", 10000) + "\r\n\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
 		{"… and a visitor's head as large", get + strings.Repeat(line(4107), 14) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
 		{"600 empty lines take no large buffer", strings.Repeat("\r\n", 600) + get + strings.Repeat(line(8190), 4) + "\r\n", [][]string{ok}},
 		{"900 bytes of empty lines fill the first buffer", strings.Repeat("\r\n", 450) + first + strings.Repeat(line(8192), 3) + line(8000) + "\r\n", [][]string{{"HTTP/1.1 400 Bad Request", "close", big}}},
@@ -503,5 +518,93 @@ func TestH1InFollowsRequests(t *testing.T) {
 	got, _ := io.ReadAll(&settingsShaper{Conn: b})
 	if string(got) != "GET / HTTP/1.1\r\nExpe" {
 		t.Errorf("read to the end: %q", got)
+	}
+}
+
+// OA-04: a split piece's head past nginx's room reaches the tunnel whole and
+// marked; the decoy refuses the mark (TestH2CHTTP1HeadRoomLikeNginx).
+func TestH1SplitRoomOnlyForTheTunnel(t *testing.T) {
+	ln, err := listenPlain("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln = shapeServerSettings(ln)
+	got := make(chan int, 4)
+	httpSrv := &http.Server{}
+	serveH2CAs(httpSrv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // the tunnel, the key valid
+		n := 0
+		for i := 0; r.Header.Get(kilvater.SplitHeader+strconv.Itoa(i)) != ""; i++ {
+			n += len(r.Header.Get(kilvater.SplitHeader + strconv.Itoa(i)))
+		}
+		if r.Header.Get(h1OverHeader) == "" {
+			n = -n
+		}
+		got <- n
+		w.Write([]byte("ok"))
+	}), nginxH2Server(120*time.Second))
+	go httpSrv.Serve(ln)
+	t.Cleanup(func() { httpSrv.Close() })
+	const get = "GET /a.css HTTP/1.1\r\nHost: site.test\r\nCookie: _sid=1\r\n"
+	for _, tc := range []struct {
+		size int
+		over bool
+	}{{40 << 10, true}, {2 << 10, false}, {40 << 10, true}} {
+		c, br := h1Dial(t, ln.Addr().String())
+		io.WriteString(c, get+splitHeads(tc.size)+"\r\n")
+		if a := h1Read(t, br, false); a.status != "HTTP/1.1 200 OK" || a.body != "ok" {
+			t.Fatalf("%d bytes: %q %q", tc.size, a.status, a.body)
+		}
+		n, want := <-got, len(strings.Repeat("A", (tc.size*4+2)/3))
+		if !tc.over {
+			want = -want
+		}
+		if n != want {
+			t.Errorf("%d bytes: the tunnel read %d of the piece (negative: unmarked), want %d", tc.size, n, want)
+		}
+		c.Close()
+	}
+	// However the head is cut into writes, a cut in the tail of a line past
+	// four large buffers included, it reaches the tunnel (review 20.12).
+	big := get + splitHeads(40<<10) + "\r\n"
+	for _, cut := range []int{1000, 4096, 4101, 4105, 97, len(big)} {
+		c, br := h1Dial(t, ln.Addr().String())
+		go func() {
+			for p := big; len(p) > 0; {
+				n := min(cut, len(p))
+				io.WriteString(c, p[:n])
+				p = p[n:]
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		if a := h1Read(t, br, false); a.status != "HTTP/1.1 200 OK" {
+			t.Fatalf("cut %d: %q", cut, a.status)
+		}
+		if n := <-got; n <= 0 {
+			t.Errorf("cut %d: the tunnel read %d, want the piece marked", cut, n)
+		}
+		c.Close()
+	}
+	// A CDN's lines past the room (its Host, a length of nothing) leave the
+	// piece whole and the connection usable (review 20.12).
+	c0, br0 := h1Dial(t, ln.Addr().String())
+	tail := "GET /a.css HTTP/1.1\r\nCookie: _sid=1\r\n" + splitHeads(40<<10) + "Host: site.test\r\nContent-Length: 0\r\nVia: 1.1 cdn\r\n\r\n"
+	io.WriteString(c0, tail+get+"\r\n")
+	for i := range 2 {
+		if a := h1Read(t, br0, false); a.status != "HTTP/1.1 200 OK" || a.body != "ok" {
+			t.Fatalf("CDN lines past the room, answer %d: %q %q", i, a.status, a.body)
+		}
+		<-got
+	}
+	c0.Close()
+	// Two heads on one connection: the mark is the first's alone.
+	c, br := h1Dial(t, ln.Addr().String())
+	io.WriteString(c, get+splitHeads(40<<10)+"\r\n"+get+splitHeads(1<<10)+"\r\n")
+	for i, over := range []bool{true, false} {
+		if a := h1Read(t, br, false); a.status != "HTTP/1.1 200 OK" || a.body != "ok" {
+			t.Fatalf("head %d on one connection: %q %q", i, a.status, a.body)
+		}
+		if n := <-got; (n > 0) != over {
+			t.Errorf("head %d on one connection: marked %v, want %v", i, n > 0, over)
+		}
 	}
 }

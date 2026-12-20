@@ -159,10 +159,13 @@ func (s *settingsShaper) Close() error {
 }
 
 func (s *settingsShaper) close() error {
-	if !s.refused.Load() || lingering.Add(1) > lingerMax {
-		if s.refused.Load() {
-			lingering.Add(-1)
-		}
+	// refused is read once: a Read beside this Close may set it between two
+	// reads, and the count would be taken back without having been added.
+	if !s.refused.Load() {
+		return s.Conn.Close()
+	}
+	if lingering.Add(1) > lingerMax {
+		lingering.Add(-1)
 		return s.Conn.Close()
 	}
 	if !s.shut.Load() && s.CloseWrite() != nil {

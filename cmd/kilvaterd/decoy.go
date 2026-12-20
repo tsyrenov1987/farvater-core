@@ -56,6 +56,17 @@ type nginxDecoy struct{ files http.Handler }
 
 func (d *nginxDecoy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "nginx")
+	if r.Header.Get(h1OverHeader) != "" {
+		// A split piece's head past nginx's room with no valid key: nginx
+		// would have refused it as too large, and closed (h1OverHeader).
+		if s, _ := r.Context().Value(shaperKey{}).(*settingsShaper); s != nil {
+			s.refused.Store(true) // Close lingers, as after any refused head
+		}
+		status, body := nginxRefusalPage(http.StatusRequestHeaderFieldsTooLarge)
+		w.Header().Set("Connection", "close")
+		writeNginxError(w, status, body, r.Method == http.MethodHead)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		if decoyAssets[strings.ToLower(path.Ext(r.URL.Path))] {

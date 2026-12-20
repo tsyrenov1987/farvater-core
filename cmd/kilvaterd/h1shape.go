@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"github.com/tsyrenov1987/farvater-core/kilvater"
+	"golang.org/x/net/http/httpguts"
 	"net"
 	"net/http"
 	"strconv"
@@ -171,6 +172,8 @@ type h1In struct {
 	drop    bool   // … and is not handed on
 	hosted  bool   // the head being read has had a Host line
 	split   bool   // … and a split piece's header (kilvater.SplitHeader)
+	over    bool   // … and more than nginx's room, which only a key excuses (h1OverHeader)
+	size    int    // bytes of the head's lines after its request line
 	used    int    // bytes of the head in nginx's buffer in use
 	large   int    // nginx's large header buffers taken for the head
 	part    int    // h1InHead, or where in a chunked body
@@ -204,11 +207,28 @@ const (
 	h1LineMax   = 8 << 10
 	h1HeadFirst = 1 << 10
 	h1HeadLarge = 4
+	// A split piece's head is let past that room only so far: the client's
+	// largest piece is 54 KB of base64 in its headers (splitGetPiece), and
+	// the CDNs in front add a few lines of their own. Past this it is no
+	// tunnel's and is refused at once, as nginx would have long before.
+	h1SplitHead = 80 << 10
 )
 
 // h1RefuseHeader names, in a head h1In has ended, the refusal nginx would
 // answer it with. No visitor knows the name.
 var h1RefuseHeader = func() string {
+	var b [12]byte
+	rand.Read(b[:])
+	return "Kv-" + hex.EncodeToString(b[:])
+}()
+
+// h1OverHeader marks a split piece's head that took more than nginx's room.
+// The tunnel reads it, up to h1SplitHead; the decoy, which a head without a
+// valid key reaches, answers it nginx's 400 for a header too large, so that
+// the name of the split header opens no larger room to a visitor without a
+// key (audit OA-04, 20.12.2026; what is left: docs/AUDIT.md, Known limits).
+// No visitor knows the name.
+var h1OverHeader = func() string {
 	var b [12]byte
 	rand.Read(b[:])
 	return "Kv-" + hex.EncodeToString(b[:])
@@ -334,9 +354,12 @@ func (h *h1In) take(p []byte) {
 			switch {
 			case head && len(h.line) >= h1LineMax: // and its end not here yet
 				h.refuse()
-			case head && h.mid && h.large >= h1HeadLarge && h.used+len(h.line) >= h1LineMax:
+			case head && h.mid && !h.split && h.large >= h1HeadLarge && h.used+len(h.line) >= h1LineMax:
 				// The last large buffer is full and the line not ended:
-				// nginx refuses the head without waiting for the rest.
+				// nginx refuses the head without waiting for the rest. A
+				// split piece's head goes on past it (h1OverHeader).
+				h.refuse()
+			case head && h.split && h.size+len(h.line) > h1SplitHead:
 				h.refuse()
 			case len(h.line) > h1LineMax:
 				h.pass()
@@ -345,6 +368,9 @@ func (h *h1In) take(p []byte) {
 		}
 		h.line = append(h.line, p[:i+1]...)
 		p = p[i+1:]
+		if head && h.mid {
+			h.size += len(h.line)
+		}
 		switch {
 		case head && !h.mid && len(bytes.TrimRight(h.line, "\r\n")) == 0:
 			// Empty lines before a request line fill the first buffer, which
@@ -353,11 +379,22 @@ func (h *h1In) take(p []byte) {
 			if h.large == 0 {
 				h.used = (h.used + len(h.line)) % h1HeadFirst
 			}
-		case head && h.mid && (h.split || len(h.line) >= len(kilvater.SplitHeader) && bytes.EqualFold(h.line[:len(kilvater.SplitHeader)], []byte(kilvater.SplitHeader))):
+		case head && h.mid && len(h.line) <= h1LineMax && (h.split || len(h.line) >= len(kilvater.SplitHeader) && bytes.EqualFold(h.line[:len(kilvater.SplitHeader)], []byte(kilvater.SplitHeader))):
 			// A split piece's headers, up to 54 KB of them through the
 			// CDN's HTTP/1.1, come as they are: nginx's room is no limit
-			// for them, nor for the rest of their head.
+			// for them, nor for the rest of their head: what it would have
+			// refused is marked for the decoy (h1OverHeader). A line past
+			// nginx's longest is none of theirs (the client cuts them at
+			// 4096 characters, splitHeaderChars) and is refused below, as a
+			// line that long is wherever it is read.
 			h.split = true
+			if h.size > h1SplitHead { // past any piece the client sends: no tunnel's
+				h.refuse()
+				return
+			}
+			if !h.room(len(h.line)) {
+				h.over = true
+			}
 		case head && !h.room(len(h.line)):
 			h.refuse()
 			return
@@ -371,7 +408,7 @@ func (h *h1In) take(p []byte) {
 			h.out = append(h.out, h.line...)
 		}
 		h.line = h.line[:0]
-		if head && h.mid && h.large >= h1HeadLarge && h.used >= h1LineMax {
+		if head && h.mid && !h.split && h.large >= h1HeadLarge && h.used >= h1LineMax {
 			h.refuse() // the head goes on and there is no byte of room left for it
 			return
 		}
@@ -440,12 +477,18 @@ func (h *h1In) headLine(line []byte) (keep bool) {
 		return false
 	}
 	if len(l) == 0 { // the head ends
+		if h.over { // refused for its size before what is held is judged
+			if h.late = nil; !h.hosted {
+				h.out = append(h.out, "Host: _\r\n"...)
+			}
+			h.out = append(h.out, h1OverHeader+": 400\r\n"...)
+		}
 		h.out, h.late = append(h.out, h.late...), nil
 		if h.chunked {
 			h.part, h.length = h1InSize, 0
 		}
 		h.left, h.length, h.expect, h.coded, h.chunked, h.sized, h.mid = h.length, 0, false, false, false, false, false
-		h.hosted, h.split, h.used, h.large = false, false, 0, 0
+		h.hosted, h.split, h.over, h.size, h.used, h.large = false, false, false, 0, 0, 0
 		return
 	}
 	if !h.mid {
@@ -457,6 +500,26 @@ func (h *h1In) headLine(line []byte) (keep bool) {
 		}
 		n := len(l) // HTTP/1.1 and the minors after it
 		h.mid, h.v11 = true, n > 9 && string(l[n-9:n-1]) == " HTTP/1." && l[n-1] >= '1' && l[n-1] <= '9'
+		return
+	}
+	if h.over {
+		// nginx has refused this head for its size already: it judges
+		// nothing after that, so no line of the rest may have Go answer in
+		// the decoy's place (the head goes on only for the key in it). A
+		// line Go would refuse, or one that names the body or the host, is
+		// not handed on; the host is put in at the end if it was not there.
+		colon := bytes.IndexByte(l, ':')
+		if colon <= 0 || !httpguts.ValidHeaderFieldName(string(l[:colon])) || !httpguts.ValidHeaderFieldValue(string(l[colon+1:])) {
+			return false
+		}
+		// A length or a coding is not handed on either: a head without a key
+		// would have Go wait for its body before the decoy's close, where
+		// nginx closes at once. A tunnel's pieces in headers have no body.
+		for _, n := range [...]string{"Host", "Content-Length", "Transfer-Encoding", "Expect", "Trailer"} {
+			if bytes.EqualFold(l[:colon], []byte(n)) {
+				return false
+			}
+		}
 		return
 	}
 	if l[0] == ' ' || l[0] == '\t' {

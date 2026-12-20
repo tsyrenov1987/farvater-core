@@ -88,6 +88,15 @@ Already documented in [KILVATER.md §8](KILVATER.md#8-limits): traffic analysis 
 volume and cross-direction timing are not hidden), the Go TLS/HTTP-2 server fingerprint when no proxy is in
 front, and the decoy being only as convincing as the files behind it.
 
+A plain-HTTP/1.1 origin behind a CDN (`kilvaterd -h2c`) mimics nginx's header buffers (1k, then four of 8k).
+A split piece carries up to 54 KB in `X-Sd-<n>` headers, so a head that has such a header gets more room. If it
+goes past nginx's room without a valid key, the decoy answers with nginx's 400 "Request Header Or Cookie Too
+Large" and closes (`h1OverHeader`, 20.12.2026). The key is only checked once the head is complete, so two
+differences from nginx remain. A head with `X-Sd-` headers that runs past nginx's room and never ends gets no
+answer until `ReadHeaderTimeout`, where nginx answers at once. A head that grows past 80 KB
+(`h1SplitHead`) is refused at once, where nginx would refuse it at about 33 KB. Only a client that already
+knows the header name can see either difference.
+
 ## Publication
 
 We publish the audit report together with our fixes.
