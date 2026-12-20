@@ -97,6 +97,16 @@ answer until `ReadHeaderTimeout`, where nginx answers at once. A head that grows
 (`h1SplitHead`) is refused at once, where nginx would refuse it at about 33 KB. Only a client that already
 knows the header name can see either difference.
 
+Neither difference can be closed on the server alone without refusing real pieces (checked 20.12.2026).
+Deciding at the overflow would need the key before the `X-Sd-` lines. The Chrome profile writes the cookie
+first (`wire/h2fp.go`, unlisted headers follow the listed ones), but every other fingerprint, safari16 among
+them, keeps Go's map order (`x/net/internal/httpcommon`, `range req.Header`), and the CDNs' order is not
+measured. The piece's path does not settle it either: an uplink piece may reach the server before its
+downlink and before any earlier piece (the client's `sendLoop` does not wait for the downlink's answer), so
+an unknown session id at the overflow is not proof of a visitor. Closing it takes two steps: clients that
+always put the cookie before the `X-Sd-` lines, then, once the older builds are gone, a server that grants
+the extra room only to a head whose tag has already verified.
+
 ## Publication
 
 We publish the audit report together with our fixes.
