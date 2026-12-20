@@ -611,6 +611,34 @@ func kilTestHeld(t *testing.T, spec PathSpec, srv http.Handler) *kilWire {
 	return kw
 }
 
+// A trusted stream that breaks after the device has left its network neither
+// rests its leg nor marks it.
+func TestTrustPacketOfTheNetworkLeftBehind(t *testing.T) {
+	w := &bondWire{udp: make([]atomic.Int64, 2), restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2)}
+	w.setLegUDP(0, legAnswers)
+	tp := &trustPacket{w: w, net: w.net.Load(), leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
+		landed: make(chan struct{}), cur: &sinkPacket{}}
+	w.NetChanged()
+	w.setLegUDP(0, legAnswers) // a stream of the new network has answered there
+	tp.land(context.Background(), brokenAnswer{}, time.Second)
+	if w.legUDP(0) != legAnswers || w.resting(0) > 0 {
+		t.Fatalf("leg 0 after a stream of the network left behind broke: mark %d, resting %v", w.legUDP(0), w.resting(0))
+	}
+	// On its own network the same end rests the leg.
+	w.setLegUDP(0, legAnswers)
+	tp = &trustPacket{w: w, net: w.net.Load(), leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
+		landed: make(chan struct{}), cur: &sinkPacket{}}
+	tp.land(context.Background(), brokenAnswer{}, time.Second)
+	if w.legUDP(0) != 0 || w.resting(0) <= 0 {
+		t.Fatalf("leg 0 after its stream broke: mark %d, resting %v; want no mark, resting", w.legUDP(0), w.resting(0))
+	}
+}
+
+// brokenAnswer is a stream that broke before the server answered it.
+type brokenAnswer struct{}
+
+func (brokenAnswer) answered(context.Context) error { return io.ErrUnexpectedEOF }
+
 // answeredNow is a stream the server has taken.
 type answeredNow struct{}
 

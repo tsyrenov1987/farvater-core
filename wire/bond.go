@@ -598,8 +598,13 @@ func legState(v int64) int32 {
 // noteLeg is setLegUDP for what a stream opened on network net has shown:
 // nothing, if the device has left that network since.
 func (w *bondWire) noteLeg(net int32, i int, v int32) {
-	if w.net.Load() == net {
-		w.setLegUDP(i, v)
+	if i >= len(w.udp) || w.net.Load() != net {
+		return
+	}
+	m := legMark(v)
+	w.udp[i].Store(m)
+	if w.net.Load() != net {
+		w.udp[i].CompareAndSwap(m, 0) // NetChanged ran beside the store
 	}
 }
 
@@ -734,12 +739,17 @@ func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Durati
 	}
 	old := t.cur
 	t.mu.Unlock()
-	if errors.Is(err, context.DeadlineExceeded) {
+	var se *H2StatusError
+	switch {
+	case w.net.Load() != t.net && !errors.As(err, &se):
+		// The device left the network the stream was opened on: its silence
+		// or its end is that network's, and says nothing of the leg here.
+	case errors.Is(err, context.DeadlineExceeded):
 		// Quiet when its answer was due; not if it has answered another
 		// stream since.
 		w.udp[t.leg].CompareAndSwap(t.mark, legMark(legSilent))
-	} else { // refused, or the stream broke
-		w.setLegUDP(t.leg, 0)
+	default: // refused, or the stream broke
+		w.udp[t.leg].CompareAndSwap(t.mark, 0)
 		w.rested(t.leg, false)
 	}
 	old.Close()
