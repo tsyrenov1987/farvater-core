@@ -299,6 +299,37 @@ func TestH2CHTTP1ExpectLikeNginx(t *testing.T) {
 	}
 }
 
+// The lengths net/http reads past and nginx refuses with 400, closing
+// (nginx 1.26.3 on ams1, 20.12.2026 UTC): each on a connection of its own.
+func TestH2CHTTP1LengthsLikeNginx(t *testing.T) {
+	addr := h1Site(t)
+	nginx501Body := strings.ReplaceAll(nginx400Body, "400 Bad Request", "501 Not Implemented")
+	for _, tc := range []struct{ name, req, status, conn, body string }{
+		{"Transfer-Encoding in HTTP/1.0", "POST / HTTP/1.0\r\nHost: site.test\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"Content-Length, then Transfer-Encoding", "POST / HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"Transfer-Encoding, then Content-Length", "POST / HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\ncontent-length: 0\r\n\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"Content-Length twice", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"Transfer-Encoding twice", "POST / HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"Transfer-Encoding twice, neither chunked", "POST / HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: gzip\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"Content-Length, then an encoding not chunked", "POST / HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nTransfer-Encoding: gzip\r\n\r\n", "HTTP/1.1 501 Not Implemented", "close", nginx501Body},
+		{"an encoding not chunked, then Content-Length", "POST / HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: identity\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 501 Not Implemented", "close", nginx501Body},
+		{"chunked in HTTP/1.2", "POST / HTTP/1.2\r\nHost: site.test\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 405 Not Allowed", "keep-alive", nginx405Body},
+		{"a folded Transfer-Encoding", "POST / HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding:\r\n chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"a folded header with a colon", "GET / HTTP/1.1\r\nHost: site.test\r\nX-A: a\r\n\tb: c\r\n\r\n", "HTTP/1.1 400 Bad Request", "close", nginx400Body},
+		{"one Content-Length", "GET /a.css HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK", "keep-alive", "body{margin:0}\n"},
+	} {
+		c, br := h1Dial(t, addr)
+		if _, err := io.WriteString(c, tc.req); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		a := h1Read(t, br, false)
+		if a.status != tc.status || a.value["Connection"] != tc.conn || a.body != tc.body {
+			t.Errorf("%s: %q, Connection %q, body %q; want %q, %q, %q", tc.name, a.status, a.value["Connection"], a.body, tc.status, tc.conn, tc.body)
+		}
+		c.Close()
+	}
+}
+
 // h1In hands on every byte it is given, changed only in the Expect lines of
 // a request head, however the bytes are cut into reads.
 func TestH1InFollowsRequests(t *testing.T) {
@@ -308,7 +339,9 @@ func TestH1InFollowsRequests(t *testing.T) {
 		"GET /c HTTP/1.1\r\nEXPECT:  nope \r\nExpect: 100-continue\r\n\r\n" +
 		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\n\r\n" +
 		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nExpect: foo\r\n\r\n" + // after a chunked body and a line too long to hold
-		"POST /o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + // not chunked to Go: HTTP/1.0
+		"POST /o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + // nginx's 400: handed on broken
+		"GET /p HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"POST /q HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n" +
 		"POST /f HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" +
 		"GET /g HTTP/1.1\r\nExpect: foo\r\n\r\n" // after a chunk size that is none: not followed
 	want := "POST /a HTTP/1.1\r\nHost: x\r\nXxpect: foo\r\nContent-Length: 15\r\n\r\nExpect: bar\r\n\r\n" +
@@ -316,7 +349,9 @@ func TestH1InFollowsRequests(t *testing.T) {
 		"GET /c HTTP/1.1\r\nXXPECT:  nope \r\nExpect  100-continue\r\n\r\n" +
 		"POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nd;x=1\r\nExpect: foo\r\n\r\n1\r\n\n\r\n0\r\nExpect: tr\r\n\r\n" +
 		"GET /e HTTP/1.1\r\nX-Long: " + long + "\r\nXxpect: foo\r\n\r\n" +
-		"POST /o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + // not chunked to Go: HTTP/1.0
+		"POST /o HTTP/1.0\r\nTransfer-Encoding  chunked\r\n\r\n" +
+		"GET /p HTTP/1.1\r\nContent-Length: 0\r\nContent-Length  0\r\nTransfer-Encoding  chunked\r\n\r\n" +
+		"POST /q HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length  0\r\n\r\n0\r\n\r\n" +
 		"POST /f HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" +
 		"GET /g HTTP/1.1\r\nExpect: foo\r\n\r\n"
 	for _, cut := range []int{1, 2, 7, 64, len(req)} {

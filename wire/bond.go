@@ -547,6 +547,13 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 			tctx, cancel = context.WithTimeout(ctx, bondPacketTry)
 		}
 		fresh := w.legFresh(net, i) // before the stream takes its connection
+		// A stream of a leg not yet refreshed may ride a connection of the
+		// network left behind: it is counted as that network's, so that
+		// neither its answer nor its refusal or end marks or rests the leg.
+		snet := net
+		if !fresh {
+			snet--
+		}
 		s, err := w.legs[i].DialPacket(tctx)
 		cancel()
 		if err != nil {
@@ -571,17 +578,17 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 		}
 		switch st := legState(mark); {
 		case st == legHolds:
-			go w.watchUnanswered(net, i, a, take(s, false), mark)
+			go w.watchUnanswered(snet, i, a, take(s, false), mark)
 			return s, nil
 		case st == legAnswers && i != untrusted:
-			return w.trusted(net, i, mark, s, a, take(s, false)), nil
+			return w.trusted(snet, i, mark, s, a, take(s, false)), nil
 		}
 		actx, acancel := context.WithTimeout(ctx, bondAnswerWait)
 		err = a.answered(actx)
 		acancel()
 		switch {
 		case err == nil:
-			w.noteLeg(net, i, legAnswers)
+			w.noteLeg(snet, i, legAnswers)
 			w.rested(i, true)
 			take(s, true)
 			return s, nil
@@ -608,6 +615,9 @@ func (w *bondWire) dialPacket(ctx context.Context, untrusted int) (PacketSession
 	}
 	if kept != nil {
 		if ctx.Err() == nil {
+			if !keptFresh {
+				net--
+			}
 			go w.watchUnanswered(net, keptLeg, kept.(streamAnswer), -1, 0)
 			return kept, nil
 		}
@@ -682,7 +692,9 @@ func legMark(v int32) int64 { return time.Since(legEpoch).Milliseconds()<<2 | in
 // so that it runs out bondHoldsFor after the leg last proved it by an awaited
 // answer that did not come; a stream that ends unanswered takes the mark
 // away, and the leg's next stream waits for its answer beside the others.
-// A refusal rests the leg either way.
+// A refusal rests the leg either way, on the network it was given on: off
+// the mobile networks a door answers with its cover site, and that answer,
+// come late, says nothing of the leg on the network the device is on now.
 func (w *bondWire) watchUnanswered(net int32, i int, a streamAnswer, silent int, held int64) {
 	err := a.answered(context.Background())
 	var se *H2StatusError
@@ -694,6 +706,8 @@ func (w *bondWire) watchUnanswered(net int32, i int, a streamAnswer, silent int,
 		if silent >= 0 {
 			w.noteLeg(net, silent, legSilent)
 		}
+	case w.net.Load() != net:
+		// The stream was of the network left behind, and so is its end.
 	case errors.As(err, &se):
 		w.setLegUDP(i, 0)
 		w.rested(i, false)
@@ -784,11 +798,11 @@ func (t *trustPacket) land(ctx context.Context, a streamAnswer, wait time.Durati
 	}
 	old := t.cur
 	t.mu.Unlock()
-	var se *H2StatusError
 	switch {
-	case w.net.Load() != t.net && !errors.As(err, &se):
-		// The device left the network the stream was opened on: its silence
-		// or its end is that network's, and says nothing of the leg here.
+	case w.net.Load() != t.net:
+		// The device left the network the stream was opened on: its silence,
+		// its end or its refusal is that network's, and says nothing of the
+		// leg here.
 	case errors.Is(err, context.DeadlineExceeded):
 		// Quiet when its answer was due; not if it has answered another
 		// stream since.

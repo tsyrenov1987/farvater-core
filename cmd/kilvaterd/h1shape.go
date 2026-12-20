@@ -137,12 +137,17 @@ func (h *h1Shaper) frames(p []byte) []byte {
 	return out
 }
 
-// h1In follows the HTTP/1.1 requests a visitor sends, for the one header
-// net/http answers before any handler runs where nginx goes on: an Expect
+// h1In follows the HTTP/1.1 requests a visitor sends, for the headers
+// net/http and nginx read apart before any handler runs. An Expect
 // that is not "100-continue" is a 417 to Go and nothing to nginx, which
 // serves the request (nginx 1.26.3 on ams1, 20.12.2026 UTC). Such a line is handed on
 // under a name Go does not know. A second Expect line is a 400 to nginx
-// whatever the two say: it is handed on broken, which is a 400 to Go.
+// whatever the two say: it is handed on broken, which is a 400 to Go. So are
+// a second Content-Length or Transfer-Encoding, a Content-Length beside
+// "chunked" and a Transfer-Encoding below HTTP/1.1: nginx refuses them with
+// 400, where net/http serves the request or answers 501. An encoding that
+// is not "chunked" is a 501 to both, with a Content-Length or without. A
+// folded header line is a 400 to nginx too, and is handed on broken.
 //
 // The lines of a request head are held until whole and then handed on; a
 // body passes by its Content-Length or by its chunks, and a head line too
@@ -158,7 +163,9 @@ type h1In struct {
 	mid     bool   // inside a head: its request line has been seen
 	v11     bool   // … and said HTTP/1.1
 	expect  bool   // the head being read has had an Expect line
-	chunked bool   // … and a Transfer-Encoding
+	coded   bool   // … and a Transfer-Encoding
+	chunked bool   // … that said chunked
+	sized   bool   // … and a Content-Length
 	length  int64  // … and this Content-Length
 	left    int64  // bytes of a body still to pass
 	line    []byte // the head line being gathered
@@ -270,11 +277,18 @@ func (h *h1In) headLine(line []byte) {
 		if h.chunked {
 			h.part, h.length = h1InSize, 0
 		}
-		h.left, h.length, h.expect, h.chunked, h.mid = h.length, 0, false, false, false
+		h.left, h.length, h.expect, h.coded, h.chunked, h.sized, h.mid = h.length, 0, false, false, false, false, false
 		return
 	}
 	if !h.mid {
-		h.mid, h.v11 = true, bytes.HasSuffix(l, []byte(" HTTP/1.1"))
+		n := len(l) // HTTP/1.1 and the minors after it
+		h.mid, h.v11 = true, n > 9 && string(l[n-9:n-1]) == " HTTP/1." && l[n-1] >= '1' && l[n-1] <= '9'
+		return
+	}
+	if l[0] == ' ' || l[0] == '\t' {
+		// A folded line: 400 to nginx, where net/http joins it to the
+		// line before. No header name begins so, which is a 400 to Go.
+		line[0] = '('
 		return
 	}
 	colon := bytes.IndexByte(l, ':')
@@ -290,6 +304,11 @@ func (h *h1In) headLine(line []byte) {
 		}
 		h.expect = true
 	case bytes.EqualFold(name, []byte("Content-Length")):
+		if h.sized || h.chunked {
+			line[colon] = ' '
+			return
+		}
+		h.sized = true
 		n, err := strconv.ParseInt(string(value), 10, 63)
 		if err != nil {
 			h.off = true
@@ -297,7 +316,12 @@ func (h *h1In) headLine(line []byte) {
 		}
 		h.length = n
 	case bytes.EqualFold(name, []byte("Transfer-Encoding")):
-		h.chunked = h.v11 // net/http reads none from HTTP/1.0
+		chunked := bytes.EqualFold(value, []byte("chunked"))
+		if !h.v11 || h.coded || chunked && h.sized {
+			line[colon] = ' '
+			return
+		}
+		h.coded, h.chunked = true, chunked
 	}
 }
 

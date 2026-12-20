@@ -624,6 +624,26 @@ func TestTrustPacketOfTheNetworkLeftBehind(t *testing.T) {
 	if w.legUDP(0) != legAnswers || w.resting(0) > 0 {
 		t.Fatalf("leg 0 after a stream of the network left behind broke: mark %d, resting %v", w.legUDP(0), w.resting(0))
 	}
+	// Nor does a refusal come late from there: a cover site's answer on the
+	// Wi-Fi left is none of the leg's on the mobile network (KV-N2).
+	old := w.net.Load() - 1
+	for name, a := range map[string]streamAnswer{"trusted": nil, "awaited": refusedAnswer{}} {
+		if a == nil {
+			tp = &trustPacket{w: w, net: old, leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
+				landed: make(chan struct{}), cur: &sinkPacket{}}
+			tp.land(context.Background(), refusedAnswer{}, time.Second)
+		} else {
+			w.watchUnanswered(old, 0, a, -1, 0)
+		}
+		if w.legUDP(0) != legAnswers || w.resting(0) > 0 {
+			t.Fatalf("leg 0 after a %s stream of the network left behind was refused: mark %d, resting %v", name, w.legUDP(0), w.resting(0))
+		}
+	}
+	// On its own network a refusal rests the leg and takes its mark.
+	w.watchUnanswered(w.net.Load(), 1, refusedAnswer{}, -1, 0)
+	if w.legUDP(1) != 0 || w.resting(1) <= 0 {
+		t.Fatalf("leg 1 refused on its network: mark %d, resting %v; want no mark, resting", w.legUDP(1), w.resting(1))
+	}
 	// On its own network the same end rests the leg.
 	w.setLegUDP(0, legAnswers)
 	tp = &trustPacket{w: w, net: w.net.Load(), leg: 0, silent: -1, mark: w.udp[0].Load(), stop: func() {},
@@ -638,6 +658,13 @@ func TestTrustPacketOfTheNetworkLeftBehind(t *testing.T) {
 type brokenAnswer struct{}
 
 func (brokenAnswer) answered(context.Context) error { return io.ErrUnexpectedEOF }
+
+// refusedAnswer is a stream the door answered with its cover site.
+type refusedAnswer struct{}
+
+func (refusedAnswer) answered(context.Context) error {
+	return &H2StatusError{Code: 403, Status: "403 Forbidden"}
+}
 
 // answeredNow is a stream the server has taken.
 type answeredNow struct{}
@@ -726,5 +753,76 @@ func TestBondLegNotYetRefreshedIsNotMarkedSilent(t *testing.T) {
 	w.NetChanged(time.Now())
 	if got := w.legUDP(0); got != 0 || w.legFresh(w.net.Load(), 0) {
 		t.Fatalf("after another network: mark %d, fresh %v", got, w.legFresh(w.net.Load(), 0))
+	}
+}
+
+// A leg not yet refreshed on the network may still ride a connection of the
+// one left behind, where its door answers with the cover site: a stream
+// handed out on the leg's mark and refused there neither rests the leg nor
+// takes the mark (KV-N2).
+func TestBondLegNotYetRefreshedIsNotRestedForARefusal(t *testing.T) {
+	key, hexKey := kilTestKey(t)
+	spec := kilTestSpec(hexKey)
+	srv := kilServerFor(key)
+	cover := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/connect" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	})
+	var ws []*kilWire
+	for _, h := range []http.Handler{cover, srv} {
+		kw, err := newKilWire(spec, func(ctx context.Context) (net.Conn, error) {
+			c, s := net.Pipe()
+			t.Cleanup(func() { c.Close(); s.Close() })
+			go (&http2.Server{}).ServeConn(s, &http2.ServeConnOpts{Handler: h})
+			return c, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, kw)
+	}
+	w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, 2),
+		restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2),
+		udp: make([]atomic.Int64, 2), seen: make([]atomic.Int32, 2)}
+	t.Cleanup(func() { w.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, mark := range []int32{legAnswers, legHolds} {
+		w.NetChanged(time.Now()) // and no leg refreshed on it yet
+		w.setLegUDP(0, mark)
+		ps, err := w.DialPacket(ctx)
+		if err != nil {
+			t.Fatalf("mark %d: no leg taken: %v", mark, err)
+		}
+		if tp, ok := ps.(*trustPacket); ok {
+			<-tp.landed
+		}
+		if _, _, err := ps.ReadPacket(); err == nil { // the refusal has come
+			t.Fatalf("mark %d: the cover site's stream was read", mark)
+		}
+		time.Sleep(50 * time.Millisecond) // and its watcher has seen it
+		ps.Close()
+		if w.legUDP(0) != mark || w.resting(0) > 0 {
+			t.Fatalf("mark %d: leg not yet refreshed, refused: mark %d, resting %v", mark, w.legUDP(0), w.resting(0))
+		}
+	}
+	// Refreshed on the network, the same refusal rests it.
+	w.NetChanged(time.Now())
+	w.Refresh(time.Now())
+	w.setLegUDP(0, legHolds)
+	ps, err := w.DialPacket(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); w.resting(0) <= 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	ps.Close()
+	if w.legUDP(0) != 0 || w.resting(0) <= 0 {
+		t.Fatalf("refreshed leg, refused: mark %d, resting %v; want no mark, resting", w.legUDP(0), w.resting(0))
 	}
 }
