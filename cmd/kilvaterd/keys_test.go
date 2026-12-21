@@ -176,3 +176,11 @@ func TestAllowListFileVanishing(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeDir(t *testing.T) {
+	for env, want := range map[string]string{"": "", "/run/a": "/run/a", "/run/a:/run/b": "/run/a"} {
+		if got := runtimeDir(env); got != want {
+			t.Errorf("%q: %q, want %q", env, got, want)
+		}
+	}
+}

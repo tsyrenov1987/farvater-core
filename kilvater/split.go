@@ -321,14 +321,6 @@ func (s *splitSess) put(seq uint64, data []byte, fin bool) error {
 // serveSplit handles an admitted split request (ServeHTTP has verified its
 // tag and parsed its path).
 func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity, kind splitKind, sid string, seq uint64) {
-	// Verified, but a downlink of this session was already served on this host,
-	// by a sister process or before a restart: the request is a replay (salt.go).
-	if kind == splitDown && !s.SplitSeen.first(id, sid, time.Now()) {
-		s.Verifier.replays.Add(1)
-		s.Metrics.authFailKey(id, FailReplay)
-		s.Decoy.ServeHTTP(w, r)
-		return
-	}
 	// A key over its byte limit opens no new session; a running one goes on.
 	fresh := !(id.V2 && s.Metrics != nil && s.MaxBytesPerKey > 0 &&
 		s.Metrics.stat(id.Label()).windowBytes(time.Now(), s.MaxBytesWindow) >= s.MaxBytesPerKey)
@@ -379,6 +371,15 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		// read of the session's pipe, and the stream would stay, with its
 		// place in the key's limit, for the life of the process.
 		defer context.AfterFunc(r.Context(), func() { s.split.drop(sid, ss, io.ErrClosedPipe) })()
+		// Verified, but this downlink was already served on this host, by a
+		// sister process or before a restart: a replay (salt.go). After the
+		// key's limits, so that a key at its limit leaves no files.
+		if !s.SplitSeen.first(id, sid, time.Now()) {
+			s.Verifier.replays.Add(1)
+			s.Metrics.authFailKey(id, FailReplay)
+			s.Decoy.ServeHTTP(w, r)
+			return
+		}
 		fl, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)

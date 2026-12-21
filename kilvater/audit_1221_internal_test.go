@@ -181,6 +181,9 @@ func TestSeenDirPrunes(t *testing.T) {
 	if !d.first(at(later), "b", later) {
 		t.Fatal("a new session was refused")
 	}
+	if d.Check() != nil || (&SeenDir{Path: d.Path + "/none"}).Check() == nil {
+		t.Fatal("Check took a good directory for a bad one, or the reverse")
+	}
 	if ds, _ := os.ReadDir(d.Path); len(ds) != 1 {
 		t.Fatalf("%d directories left, want the current one", len(ds))
 	}

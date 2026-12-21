@@ -147,6 +147,16 @@ func (d *SeenDir) first(id Identity, sid string, now time.Time) bool {
 	return true
 }
 
+// Check reports whether the directory can be written to.
+func (d *SeenDir) Check() error {
+	f, err := os.CreateTemp(d.Path, "check-")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	return os.Remove(f.Name())
+}
+
 // prune removes, about once a minute, the directories no valid tag can fall in.
 func (d *SeenDir) prune(now time.Time) {
 	d.mu.Lock()

@@ -64,7 +64,7 @@ func main() {
 	resumeMaxBytesPerKey := flag.Int64("resume-max-bytes-per-key", 0, "cap the target bytes held unconfirmed for one key over all its resumable flows; past it they wait for the client's confirmations; 0 is no limit")
 	resumeMaxKeptPerKey := flag.Int64("resume-max-kept-per-key", 0, "cap one key's flows waiting for their client after losing a stream; 0 is no limit")
 	splitKeepalive := flag.String("split-keepalive", "", "the quiet after which a split downlink sends a PAD: a duration for every host, host=duration for one, comma-separated (e.g. \"st11.example.ru=6s\"); empty is 15s. Keep it under the limit of a CDN that drops a response its origin leaves quiet")
-	splitSeenDir := flag.String("split-seen-dir", os.Getenv("RUNTIME_DIRECTORY"), "remember served split sessions in this directory, shared by the kilvaterd processes of a host and kept over a restart, so a CDN cannot replay one to a sister process; empty keeps them in memory only. The default is systemd's RuntimeDirectory=")
+	splitSeenDir := flag.String("split-seen-dir", runtimeDir(os.Getenv("RUNTIME_DIRECTORY")), "remember served split sessions in this directory, shared by the kilvaterd processes of a host and kept over a restart, so a CDN cannot replay one to a sister process; empty keeps them in memory only. The default is systemd's RuntimeDirectory=")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
@@ -152,7 +152,11 @@ func main() {
 	}
 	if *splitSeenDir != "" {
 		srv.SplitSeen = &kilvater.SeenDir{Path: *splitSeenDir, Log: log.Default()}
-		log.Printf("split sessions remembered in %s", *splitSeenDir)
+		if err := srv.SplitSeen.Check(); err != nil {
+			log.Printf("-split-seen-dir: %v (split sessions are remembered in memory only while this lasts)", err)
+		} else {
+			log.Printf("split sessions remembered in %s", *splitSeenDir)
+		}
 	}
 	if srv.DenyDst, err = denyPrefixes(*denyDst); err != nil {
 		log.Fatalf("-deny-dst: %v", err)
@@ -599,4 +603,11 @@ func parseSplitKeepalive(v string) (map[string]time.Duration, error) {
 		out[host] = d
 	}
 	return out, nil
+}
+
+// runtimeDir is the first of the directories systemd lists, colon-separated,
+// in RUNTIME_DIRECTORY.
+func runtimeDir(env string) string {
+	dir, _, _ := strings.Cut(env, ":")
+	return dir
 }
