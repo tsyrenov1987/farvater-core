@@ -188,3 +188,60 @@ func TestSeenDirPrunes(t *testing.T) {
 		t.Fatalf("%d directories left, want the current one", len(ds))
 	}
 }
+
+// A key at its limit leaves no file behind, and a refused replay leaves no
+// stream or session.
+func TestSplitSeenAfterLimits(t *testing.T) {
+	var master Key
+	master[0] = 5
+	id := KeyIDFor(master, []byte("someone"))
+	k := DeriveKey(master, id)
+	const path = "/connect/" + testSplitSID + "/d"
+	dir := t.TempDir()
+	server := func() *Server {
+		return &Server{Verifier: NewVerifierConfig(VerifierConfig{Master: &master}), Metrics: NewMetrics(nil),
+			SplitSeen: &SeenDir{Path: dir}, MaxStreamsPerKey: 1, Decoy: http.NotFoundHandler()}
+	}
+	get := func(s *Server, tag string) int {
+		r := httptest.NewRequest("GET", path, nil)
+		ctx, cancel := context.WithTimeout(r.Context(), 50*time.Millisecond)
+		defer cancel()
+		r = r.WithContext(ctx)
+		r.AddCookie(&http.Cookie{Name: CookieName, Value: tag})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	files := func() int {
+		fs, _ := filepath.Glob(filepath.Join(dir, "split-*", "*"))
+		return len(fs)
+	}
+	s := server()
+	who := Identity{V2: true, KeyID: id, key: k}
+	ks, ok := s.admit(who, time.Now())
+	if !ok {
+		t.Fatal("the first stream was refused")
+	}
+	if c := get(s, NewTagV2(id, k, path, time.Now())); c != 404 || files() != 0 {
+		t.Fatalf("a key at its limit: status %d, %d files", c, files())
+	}
+	s.Metrics.closeStream(ks)
+	tag := NewTagV2(id, k, path, time.Now())
+	if c := get(s, tag); c != 200 || files() != 1 {
+		t.Fatalf("a key within its limit: status %d, %d files", c, files())
+	}
+	s = server()
+	if c := get(s, tag); c != 404 {
+		t.Fatalf("a replay got %d", c)
+	}
+	if ks, ok := s.admit(who, time.Now()); !ok {
+		t.Fatal("a refused replay kept its stream")
+	} else {
+		s.Metrics.closeStream(ks)
+	}
+	s.split.mu.Lock()
+	defer s.split.mu.Unlock()
+	if len(s.split.m) != 0 {
+		t.Fatal("a refused replay left its session")
+	}
+}
