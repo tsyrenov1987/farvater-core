@@ -3,7 +3,6 @@ package kilvater
 import (
 	"crypto/hkdf"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -109,12 +108,16 @@ func macV2(k Key, id KeyID, ts, nonce []byte, path string) []byte {
 // for a cookie value. It carries the scheme version and the key id, so the
 // server verifies by id in O(1) rather than trying every key.
 func NewTagV2(id KeyID, k Key, path string, now time.Time) string {
+	return newTagV2(id, k, path, now, tagNonce())
+}
+
+func newTagV2(id KeyID, k Key, path string, now time.Time, nonce [8]byte) string {
 	b := make([]byte, tagV2Size)
 	b[0] = tagVersion2
 	copy(b[1:1+KeyIDSize], id[:])
 	off := 1 + KeyIDSize
 	binary.BigEndian.PutUint64(b[off:off+8], uint64(now.Unix()))
-	rand.Read(b[off+8 : off+16])
+	copy(b[off+8:off+16], nonce[:])
 	copy(b[off+16:], macV2(k, id, b[off:off+8], b[off+8:off+16], path))
 	return base64.RawURLEncoding.EncodeToString(b)
 }

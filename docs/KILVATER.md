@@ -180,8 +180,8 @@ goes silent does not end the app's connection. It is optional on both sides and 
 - A server that keeps sessions answers with FLOWACK `0` before it dials, and with a FLOWACK on every stream of
   the flow. No FLOWACK before the first DATA or CLOSE means the server does not keep sessions; the client
   then treats the flow as an ordinary one.
-- Each side counts the DATA bytes it has taken and sends a FLOWACK every 256 KiB (builds before 14.11.2026:
-  every 64 KiB; the step is the receiver's choice and either side accepts any). Each side keeps what it
+- Each side counts the DATA bytes it has taken and sends a FLOWACK every 256 KiB, the client every
+  512 KiB of what the server sends it (builds before 14.11.2026: every 64 KiB; the step is the receiver's choice and either side accepts any). Each side keeps what it
   sent until it is confirmed, and stops reading its own source while 1 MiB is unconfirmed.
 - When the stream is lost, the client opens a new one — on the same connection, a new connection, or
   another entry of the same server process — with OPEN `[3][session id][8 bytes: DATA bytes taken]`.
@@ -204,9 +204,9 @@ stream back in order by offset.
 
 | Type | Name | Body |
 |---|---|---|
-| 6 | JOIN | `[session id:16][flags:1][network:1][len:1]["host:port"]`; flag `1` = create the bond (the first stream), otherwise attach to it |
+| 6 | JOIN | `[session id:16][flags:1][network:1][len:1]["host:port"]`; flag `1` = create the bond (the first stream), otherwise attach to it; flag `2` = a route to spare: this stream carries bulk only when the others cannot |
 | 7 | SEQ | `[offset:8]` then payload: bytes `offset…offset+n` of the flow |
-| 8 | ACK | `[received in order:8][read by the app:8]`: frees the sender's copies and opens its window (1 MiB) |
+| 8 | ACK | `[received in order:8][read by the app:8]`, optionally `[leg:8]`: frees the sender's copies and opens its window (1 MiB). `leg` is how many payload bytes of SEQ the receiver has read off the stream the ACK travels on |
 | 9 | FIN | `[final offset:8]`: the sender's direction ends there |
 
 A chunk a stream lost when it died is sent again on another; a chunk stuck on a
@@ -219,6 +219,22 @@ JOIN with an ACK once the target is up; a bond with no streams for 30 s is
 dropped. An older server skips JOIN as an unknown type and drops the stream when
 no OPEN arrives within 15 s, so the client's legs fail and the path is seen as
 dead. Only TCP bonds: UDP takes the first leg's plain stream.
+
+**Split flows.** For a CDN that holds back a request body until it ends, one tunnel stream is several requests:
+`GET <path>/<sid>/d` is the downlink, and each piece of the uplink is a request of its own to `<path>/<sid>/u/<seq>`.
+Every request carries its own tag. The frames inside are sealed a second time (ChaCha20-Poly1305), because the CDN
+ends TLS. The key is `HKDF-SHA256(key, sid, "kilvater split seal " + direction)`, the nonce a record counter from 0.
+
+- *Downlink salt.* The key and sid are the client's, so a server that answers a repeated request would seal two
+  different streams alike. A client that reads a salt marks its downlink tag: the nonce is 3 random bytes, then the
+  first 5 of `HMAC-SHA256(key, "kilvater split salt" ‖ 0 ‖ path)`. The server then sends a first record sealed for the
+  direction `down salt`: 16 random bytes, then 1–256 bytes to skip. What follows is sealed under
+  `HKDF(key, sid ‖ salt, … "down")`, its counter from 0 again. An older server sees an ordinary nonce and sends the
+  plain stream; the client reads either. An older client never marks its tag and gets the plain stream.
+- *Repeated downlinks.* The replay cache (§3) is one process's. `kilvaterd -split-seen-dir` also keeps served
+  downlinks in a directory shared by the processes of a host and kept over a restart; a repeat gets the decoy.
+  It does not reach other hosts: there only the salt helps.
+- The server keeps at most 256 uplink pieces that came ahead of their turn, empty ones included.
 
 ## 5. Server behaviour
 

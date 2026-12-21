@@ -64,6 +64,7 @@ func main() {
 	resumeMaxBytesPerKey := flag.Int64("resume-max-bytes-per-key", 0, "cap the target bytes held unconfirmed for one key over all its resumable flows; past it they wait for the client's confirmations; 0 is no limit")
 	resumeMaxKeptPerKey := flag.Int64("resume-max-kept-per-key", 0, "cap one key's flows waiting for their client after losing a stream; 0 is no limit")
 	splitKeepalive := flag.String("split-keepalive", "", "the quiet after which a split downlink sends a PAD: a duration for every host, host=duration for one, comma-separated (e.g. \"st11.example.ru=6s\"); empty is 15s. Keep it under the limit of a CDN that drops a response its origin leaves quiet")
+	splitSeenDir := flag.String("split-seen-dir", os.Getenv("RUNTIME_DIRECTORY"), "remember served split sessions in this directory, shared by the kilvaterd processes of a host and kept over a restart, so a CDN cannot replay one to a sister process; empty keeps them in memory only. The default is systemd's RuntimeDirectory=")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
@@ -148,6 +149,10 @@ func main() {
 	metrics.Resume = srv.ResumeStats
 	if srv.SplitKeepalive, err = parseSplitKeepalive(*splitKeepalive); err != nil {
 		log.Fatalf("-split-keepalive: %v", err)
+	}
+	if *splitSeenDir != "" {
+		srv.SplitSeen = &kilvater.SeenDir{Path: *splitSeenDir, Log: log.Default()}
+		log.Printf("split sessions remembered in %s", *splitSeenDir)
 	}
 	if srv.DenyDst, err = denyPrefixes(*denyDst); err != nil {
 		log.Fatalf("-deny-dst: %v", err)
@@ -295,7 +300,7 @@ func loadVerifierConfig(keysFile, masterFile, revokedFile, allowedFile string) (
 		cfg.Masters = ms[1:]
 	}
 	if revokedFile != "" {
-		rev, err := readRevoked(revokedFile)
+		rev, _, err := readKeyIDs(revokedFile)
 		if err != nil {
 			return cfg, fmt.Errorf("revoked: %w", err)
 		}
@@ -305,15 +310,13 @@ func loadVerifierConfig(keysFile, masterFile, revokedFile, allowedFile string) (
 		// The list is a file another program keeps (the node agent, from the
 		// roster). Until it has written one there is no list, not an empty one:
 		// an empty list would lock every subscriber out.
-		if _, err := os.Stat(allowedFile); err == nil {
-			ids, err := readRevoked(allowedFile)
-			if err != nil {
-				return cfg, fmt.Errorf("allowed: %w", err)
-			}
-			cfg.Allowed, cfg.AllowList = ids, true
-		} else if !errors.Is(err, os.ErrNotExist) {
+		// One read decides both: a file that went away between a look and a read
+		// would come out as the empty list (audit K-7).
+		ids, exists, err := readKeyIDs(allowedFile)
+		if err != nil {
 			return cfg, fmt.Errorf("allowed: %w", err)
 		}
+		cfg.Allowed, cfg.AllowList = ids, exists
 	}
 	if len(cfg.Keys) == 0 && cfg.Master == nil {
 		return cfg, fmt.Errorf("no keys in %s and no master: nothing can authenticate", keysFile)
@@ -386,14 +389,15 @@ func allowNote(cfg kilvater.VerifierConfig) string {
 	return fmt.Sprintf("%d allowed", len(cfg.Allowed))
 }
 
-// readRevoked reads revoked key ids, one 16-hex line each, '#' comments.
-func readRevoked(path string) ([]kilvater.KeyID, error) {
+// readKeyIDs reads key ids, one 16-hex line each, '#' comments, and says
+// whether the file exists; a missing one is not an error.
+func readKeyIDs(path string) (_ []kilvater.KeyID, exists bool, _ error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var ids []kilvater.KeyID
 	for _, line := range strings.Split(string(data), "\n") {
@@ -403,11 +407,11 @@ func readRevoked(path string) ([]kilvater.KeyID, error) {
 		}
 		id, err := kilvater.ParseKeyID(line)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, true, nil
 }
 
 // startMetrics serves the Prometheus metrics endpoint on addr in the

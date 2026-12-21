@@ -43,6 +43,10 @@ const (
 	// The most uplink bytes a session holds out of order (a piece ahead of one
 	// that has not arrived yet). Past it the session is broken.
 	splitMaxPending = 4 << 20
+	// The most pieces it holds so, whatever they weigh: an empty piece costs
+	// memory too, and no bytes. A client has at most splitInFlight (12) on
+	// their way at once.
+	splitMaxAhead = 256
 	// The downlink sends a PAD after this much quiet, so a CDN or proxy that
 	// drops idle responses does not cut the stream. Yandex Cloud CDN kept a
 	// response through 40 s of quiet and cut it at 70 s (measured 18.11).
@@ -282,7 +286,7 @@ func (s *splitSess) put(seq uint64, data []byte, fin bool) error {
 			s.finAt = int64(seq)
 		}
 	}
-	if s.pending > splitMaxPending {
+	if s.pending > splitMaxPending || len(s.pend) > splitMaxAhead {
 		s.mu.Unlock()
 		return errSplitPending
 	}
@@ -317,6 +321,14 @@ func (s *splitSess) put(seq uint64, data []byte, fin bool) error {
 // serveSplit handles an admitted split request (ServeHTTP has verified its
 // tag and parsed its path).
 func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity, kind splitKind, sid string, seq uint64) {
+	// Verified, but a downlink of this session was already served on this host,
+	// by a sister process or before a restart: the request is a replay (salt.go).
+	if kind == splitDown && !s.SplitSeen.first(id, sid, time.Now()) {
+		s.Verifier.replays.Add(1)
+		s.Metrics.authFailKey(id, FailReplay)
+		s.Decoy.ServeHTTP(w, r)
+		return
+	}
 	// A key over its byte limit opens no new session; a running one goes on.
 	fresh := !(id.V2 && s.Metrics != nil && s.MaxBytesPerKey > 0 &&
 		s.Metrics.stat(id.Label()).windowBytes(time.Now(), s.MaxBytesWindow) >= s.MaxBytesPerKey)
@@ -378,7 +390,15 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		h.Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 		fl.Flush()
-		ka := newKeepalive(NewSealWriter(&tailFlushed{w: w, f: fl}, ss.key, ss.sid, SealDown), s.splitKeepaliveFor(r.Host))
+		out := &tailFlushed{w: w, f: fl}
+		sealed := NewSealWriter(out, ss.key, ss.sid, SealDown)
+		if id.wantsSalt(r.URL.Path) {
+			var err error
+			if sealed, err = NewSaltedWriter(out, ss.key, ss.sid); err != nil {
+				return
+			}
+		}
+		ka := newKeepalive(sealed, s.splitKeepaliveFor(r.Host))
 		defer ka.stop()
 		up := io.NopCloser(NewSealReader(ss.pr, ss.key, ss.sid, SealUp))
 		s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, ka, ks)

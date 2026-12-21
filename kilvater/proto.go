@@ -169,9 +169,18 @@ func mac(k Key, ts, nonce []byte, path string) []byte {
 // NewTag makes the request tag for path (the URL path the request goes to),
 // base64url without padding, ready for a cookie value.
 func NewTag(k Key, path string, now time.Time) string {
+	return newTag(k, path, now, tagNonce())
+}
+
+func tagNonce() (n [8]byte) {
+	rand.Read(n[:])
+	return n
+}
+
+func newTag(k Key, path string, now time.Time, nonce [8]byte) string {
 	b := make([]byte, TagSize)
 	binary.BigEndian.PutUint64(b[:8], uint64(now.Unix()))
-	rand.Read(b[8:16])
+	copy(b[8:16], nonce[:])
 	copy(b[16:], mac(k, b[:8], b[8:16], path))
 	return base64.RawURLEncoding.EncodeToString(b)
 }
@@ -272,6 +281,9 @@ type Identity struct {
 	Index int   // the v1 key index when !V2
 
 	key Key // the key the tag verified under; set only on accept
+
+	ts    int64 // the tag's time and nonce, set only on accept (salt.go)
+	nonce [8]byte
 }
 
 // Key is the tunnel key the tag verified under: the subscriber key derived
@@ -373,7 +385,7 @@ func (v *Verifier) verifyV1(set *keySet, b []byte, path string, now time.Time) (
 	if !v.firstSeen(b[:16], int64(binary.BigEndian.Uint64(b[:8])), now) {
 		return -1, Identity{}
 	}
-	return idx, Identity{Index: idx, key: set.keys[idx]}
+	return idx, Identity{Index: idx, key: set.keys[idx], ts: int64(binary.BigEndian.Uint64(b[:8])), nonce: [8]byte(b[8:16])}
 }
 
 func (v *Verifier) verifyV2(set *keySet, b []byte, path string, now time.Time) (int, Identity, string) {
@@ -422,7 +434,7 @@ func (v *Verifier) verifyV2(set *keySet, b []byte, path string, now time.Time) (
 	if hit < maxMasterHits {
 		v.masterHits[hit].Add(1)
 	}
-	claimed.key = key
+	claimed.key, claimed.ts, claimed.nonce = key, ts, [8]byte(b[off+8:off+16])
 	return verifiedV2, claimed, ""
 }
 

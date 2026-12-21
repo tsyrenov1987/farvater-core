@@ -17,8 +17,8 @@ integrity. Its own security rests on a small amount of code (below).
 In priority order:
 
 1. **The Kilvater protocol and server.** Packages [`kilvater`](../kilvater), [`cmd/kilvaterd`](../cmd/kilvaterd)
-   and [`wire/kilvater.go`](../wire/kilvater.go). This is the highest-value target and is small (~800 lines
-   excluding tests).
+   and [`wire/kilvater.go`](../wire/kilvater.go). This is the highest-value target and is about 9,000 lines
+   excluding tests, bonds and split flows included.
 2. **Client transports** in [`wire`](../wire): clean-room VLESS/REALITY/Trojan/VMess/XHTTP/gRPC/WebSocket over
    uTLS. Focus on TLS/REALITY handling, parsing of peer data, and fingerprint fidelity.
 3. **Local switchboard and mobile bindings** ([`switchboard`](../switchboard), [`mobile`](../mobile)): the

@@ -470,6 +470,13 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 				last, failed[r.n] = r.err, true
 				if ctx.Err() != nil {
 					cancel()
+					go func(left int) { // nor one that opened as the dial was given up
+						for ; left > 0; left-- {
+							if l := <-out; l.err == nil {
+								l.st.Close()
+							}
+						}
+					}(pending)
 					return nil, last
 				}
 				if next < len(order) {
@@ -1119,11 +1126,13 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 				}
 				t.Stop()
 			}
+			tookFirst := false
 			for ctx.Err() == nil && !b.Done() {
 				var st net.Conn
 				var err error
 				var on int32
-				if i == s.firstLeg && create {
+				if i == s.firstLeg && create && !tookFirst {
+					tookFirst = true
 					st, on = s.first, s.firstNet
 				} else {
 					on = s.w.streamNet(i)

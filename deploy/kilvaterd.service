@@ -23,6 +23,10 @@ NoNewPrivileges=true
 # autocert cache lives in /var/lib/kilvaterd
 StateDirectory=kilvaterd
 StateDirectoryMode=0700
+# served split downlinks (-split-seen-dir): shared by this host's units, kept over a restart
+RuntimeDirectory=kilvaterd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

@@ -141,3 +141,38 @@ func TestLoadVerifierConfigAllowList(t *testing.T) {
 		t.Fatal("a broken list was accepted")
 	}
 }
+
+// K-7: a list that goes away while the server runs is no list, never an empty
+// one that locks everyone out. The file flickers as the loads run.
+func TestAllowListFileVanishing(t *testing.T) {
+	dir := t.TempDir()
+	var master kilvater.Key
+	rand.Read(master[:])
+	masterPath := filepath.Join(dir, "master.txt")
+	writeFile(t, masterPath, hex.EncodeToString(master[:])+"\n")
+	allowed, spare := filepath.Join(dir, "allowed.txt"), filepath.Join(dir, "spare.txt")
+	writeFile(t, allowed, kilvater.KeyIDFor(master, []byte("someone")).String()+"\n")
+	stop, gone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				os.Rename(allowed, spare)
+				os.Rename(spare, allowed)
+			}
+		}
+	}()
+	defer func() { close(stop); <-gone }()
+	for range 5000 {
+		cfg, err := loadVerifierConfig("", masterPath, "", allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.AllowList && len(cfg.Allowed) == 0 {
+			t.Fatal("a missing file was read as an empty list")
+		}
+	}
+}

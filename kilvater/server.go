@@ -46,6 +46,10 @@ type Server struct {
 	// 10 s without a byte from the origin (measured 11.12).
 	SplitKeepalive map[string]time.Duration
 
+	// SplitSeen, if set, remembers served split sessions for every kilvaterd
+	// of the host and across restarts (salt.go).
+	SplitSeen *SeenDir
+
 	// MaxBytesPerKey caps the total (up+down) payload bytes one key may carry
 	// before its new streams are refused; MaxStreamsPerKey caps a key's
 	// concurrent streams. Both are off at zero, both need Metrics set, and both

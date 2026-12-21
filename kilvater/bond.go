@@ -590,7 +590,13 @@ func (b *Bond) Drain(timeout time.Duration) bool {
 	deadline := b.now().Add(timeout)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	seen := b.peerRcv
 	for !(b.finSet && b.peerRcv >= b.finOff) {
+		if b.peerRcv > seen { // it is still taking the tail: the wait is for quiet
+			seen = b.peerRcv
+			deadline = b.now().Add(timeout)
+			t.Reset(timeout)
+		}
 		if b.closed || !b.now().Before(deadline) {
 			return false
 		}

@@ -75,14 +75,16 @@ func (w *kilWire) openSplit(ctx context.Context) (net.Conn, error) {
 	c.sw = kilvater.NewSealWriter(splitBuf{c}, w.key, c.sid, kilvater.SealUp)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	down, err := w.mux.openStreamFunc(ctx, http.MethodGet, w.splitURL(base+"/d"+c.ext), func() http.Header {
-		return w.splitHeader(base + "/d" + c.ext)
+		path := base + "/d" + c.ext
+		// The downlink's tag also says this client reads a salted stream.
+		return w.splitHeader(kilvater.NewSaltTag(w.keyID, w.key, path, w.serverNow()))
 	})
 	if err != nil {
 		c.cancel()
 		return nil, err
 	}
 	c.down = down
-	c.rd = kilvater.NewSealReader(down, w.key, c.sid, kilvater.SealDown)
+	c.rd = kilvater.NewSaltedReader(down, w.key, c.sid)
 	go c.sendLoop()
 	return c, nil
 }
@@ -98,12 +100,12 @@ func (w *kilWire) splitURL(path string) string {
 	return (&url.URL{Scheme: "https", Host: w.authority(), Path: path}).String()
 }
 
-// splitHeader is a split request's headers: the tag over its own path, and
+// splitHeader is a split request's headers: its tag (over its own path), and
 // what a page's fetch would send.
-func (w *kilWire) splitHeader(path string) http.Header {
+func (w *kilWire) splitHeader(tag string) http.Header {
 	origin := "https://" + w.authority()
 	h := http.Header{}
-	h.Set("Cookie", kilvater.CookieName+"="+w.tag(path))
+	h.Set("Cookie", kilvater.CookieName+"="+tag)
 	h.Set("Origin", origin)
 	h.Set("Referer", origin+"/")
 	h.Set("Accept-Encoding", chromeAcceptEncoding)
@@ -311,7 +313,7 @@ func (c *splitConn) sendOnce(ctx context.Context, seq uint64, piece []byte, last
 	if err != nil {
 		return err
 	}
-	h := c.w.splitHeader(path)
+	h := c.w.splitHeader(c.w.tag(path))
 	if last {
 		h.Set(kilvater.SplitFinHeader, "1")
 	}

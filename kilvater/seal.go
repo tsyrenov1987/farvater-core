@@ -25,7 +25,9 @@ import (
 //	ct   []byte  ChaCha20-Poly1305 of up to sealMaxPlain bytes
 //
 // The nonce is the record's number, counted from 0 in each direction; the
-// two directions have their own keys, so a nonce never repeats under a key.
+// two directions have their own keys, so a nonce does not repeat under a key
+// as long as a session id is used once. The client draws a new one for every
+// session; what keeps the server from answering an old one again is in salt.go.
 
 const (
 	sealMaxPlain = 16 << 10
@@ -42,6 +44,8 @@ const (
 // way, or not sealed with this session's key.
 var ErrSealOpen = errors.New("kilvater: sealed record does not authenticate")
 
+// sealAEAD is the cipher of one direction of a session. sid is the session id,
+// with the server's salt after it in a salted downlink (salt.go).
 func sealAEAD(k Key, sid []byte, dir string) cipher.AEAD {
 	out, err := hkdf.Key(sha256.New, k[:], sid, "kilvater split seal "+dir, chacha20poly1305.KeySize)
 	if err != nil {
@@ -96,7 +100,15 @@ type SealReader struct {
 	n    uint64
 	buf  []byte
 	left []byte // opened, not yet read
+
+	// Set until the first record is read, on a reader that takes a salted
+	// stream as well as a plain one (NewSaltedReader).
+	salted func(ct []byte) cipher.AEAD
+	isSalt bool
 }
+
+// Salted reports whether the stream read so far came salted (salt.go).
+func (s *SealReader) Salted() bool { return s.isSalt }
 
 func NewSealReader(r io.Reader, k Key, sid []byte, dir string) *SealReader {
 	return &SealReader{r: r, a: sealAEAD(k, sid, dir), buf: make([]byte, sealMaxPlain+sealOverhead)}
@@ -117,6 +129,13 @@ func (s *SealReader) Read(p []byte) (int, error) {
 				err = io.ErrUnexpectedEOF
 			}
 			return 0, err
+		}
+		if salted := s.salted; salted != nil {
+			s.salted = nil
+			if a := salted(s.buf[:n]); a != nil {
+				s.a, s.isSalt = a, true // the stream proper starts after this record, from 0
+				continue
+			}
 		}
 		var nonce [chacha20poly1305.NonceSize]byte
 		binary.BigEndian.PutUint64(nonce[4:], s.n)
