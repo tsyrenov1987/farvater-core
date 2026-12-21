@@ -15,6 +15,10 @@ import (
 	"time"
 )
 
+// A fixed generation in the same scrape as the counters lets a collector
+// detect a restart even if the next sample already exceeds the previous one.
+var processStartMillis = time.Now().UnixMilli()
+
 // Metrics counts traffic and health for a Server, exported in Prometheus text
 // form. Per-key counters are labelled by a key's identity (the v2 key id, or
 // "v1" for the shared flat key) — never the key bytes, and never a target
@@ -391,6 +395,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		name, typ, help string
 		val             int64
 	}{
+		{"kilvater_process_start_time_milliseconds", "gauge", "process start in Unix milliseconds", processStartMillis},
 		{"kilvater_connections_total", "counter", "TCP connections accepted", m.connsTotal.Load()},
 		{"kilvater_connections_open", "gauge", "TCP connections open now", m.connsOpen.Load()},
 		{"kilvater_handshake_failures_total", "counter", "TLS handshakes that did not complete", m.handshakeFail.Load()},

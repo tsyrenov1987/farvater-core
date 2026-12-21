@@ -244,3 +244,27 @@ func TestMetricsCountsAuthFailuresByKeyID(t *testing.T) {
 		t.Errorf("labels add up to %d refusals, want %d: a label given up lost its count", total, 2+600)
 	}
 }
+
+func TestMetricsProcessGeneration(t *testing.T) {
+	const prefix = "kilvater_process_start_time_milliseconds "
+	read := func() int64 {
+		var buf bytes.Buffer
+		new(kilvater.Metrics).WritePrometheus(&buf)
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if v, ok := strings.CutPrefix(line, prefix); ok {
+				n, err := strconv.ParseInt(v, 10, 64)
+				if err != nil || n <= 0 {
+					t.Fatal(line)
+				}
+				return n
+			}
+		}
+		t.Fatal("missing generation")
+		return 0
+	}
+	first := read()
+	time.Sleep(3 * time.Millisecond)
+	if read() != first {
+		t.Fatal("changed within one process")
+	}
+}
