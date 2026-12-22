@@ -457,6 +457,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			buf = body[:0]
 			switch typ {
 			case FrameData:
+				ks.noteTorrent(body)
 				if _, err := remote.Write(body); err != nil {
 					cancel()
 					return

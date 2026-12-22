@@ -304,6 +304,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 				case upMoved <- struct{}{}:
 				default:
 				}
+				ks.noteTorrent(p[:n])
 				if _, werr := remote.Write(p[:n]); werr != nil {
 					b.Abort(1, werr)
 					return

@@ -714,6 +714,7 @@ loop:
 		buf = body[:0]
 		switch typ {
 		case FrameData:
+			ks.noteTorrent(body)
 			if _, err := se.writeUp(gen, body); err != nil {
 				if !errors.Is(err, errSessionGone) {
 					ended = true // the target is gone: nothing to come back to

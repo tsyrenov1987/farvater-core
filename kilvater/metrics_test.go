@@ -101,6 +101,22 @@ func TestMetricsCountsBytesAndStreamsByKeyID(t *testing.T) {
 	}
 }
 
+// A BitTorrent peer handshake is counted under its key; look-alikes are not.
+func TestMetricsCountsTorrentHandshakes(t *testing.T) {
+	srv, m, id, k := v2Server(t, "sub-bt")
+	echo, path := tcpEcho(t), "/connect"
+	for _, p := range []string{
+		"\x13BitTorrent protocol" + strings.Repeat("\x00", 48),
+		"\x13BitTorrent protoco",                       // cut short
+		"GET /?q=\x13BitTorrent protocol HTTP/1.1\r\n", // the words, not at the start
+	} {
+		echoFlow(t, srv, kilvater.NewTagV2(id, k, path, time.Now()), path, echo, []byte(p))
+	}
+	if out, want := promText(m), `kilvater_key_bt_total{key="`+id.String()+`"} 1`+"\n"; !strings.Contains(out, want) {
+		t.Errorf("metrics missing %q\n---\n%s", want, out)
+	}
+}
+
 // The export names the key id but never the key bytes, the master, or a target
 // address.
 func TestMetricsHidesKeyMaterialAndAddresses(t *testing.T) {

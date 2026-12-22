@@ -72,6 +72,7 @@ type keyStat struct {
 	up, down    atomic.Int64
 	streams     atomic.Int64 // opened over the process's life
 	streamsOpen atomic.Int64 // active now
+	torrents    atomic.Int64 // BitTorrent handshakes sent to targets
 
 	winMu    sync.Mutex
 	winStart time.Time // when the current volume window began
@@ -96,6 +97,18 @@ func (ks *keyStat) windowBytes(now time.Time, win time.Duration) int64 {
 		ks.winStart, ks.winBase = now, total
 	}
 	return total - ks.winBase
+}
+
+// btHandshake is what every plain BitTorrent peer connection opens with.
+const btHandshake = "\x13BitTorrent protocol"
+
+// noteTorrent counts a piece of client data that opens a BitTorrent peer
+// connection. Only the count is kept, never the peer: an exit node holds no
+// record of where users go.
+func (ks *keyStat) noteTorrent(p []byte) {
+	if ks != nil && len(p) >= len(btHandshake) && p[0] == btHandshake[0] && string(p[:len(btHandshake)]) == btHandshake {
+		ks.torrents.Add(1)
+	}
 }
 
 func (ks *keyStat) addUp(ctx context.Context, n int) {
@@ -477,13 +490,13 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	}
 	sort.Strings(labels)
 	type row struct {
-		label                        string
-		up, down, streams, streamsUp int64
+		label                                  string
+		up, down, streams, streamsUp, torrents int64
 	}
 	rows := make([]row, 0, len(labels))
 	for _, l := range labels {
 		ks := m.keys[l]
-		rows = append(rows, row{l, ks.up.Load(), ks.down.Load(), ks.streams.Load(), ks.streamsOpen.Load()})
+		rows = append(rows, row{l, ks.up.Load(), ks.down.Load(), ks.streams.Load(), ks.streamsOpen.Load(), ks.torrents.Load()})
 	}
 	m.mu.Unlock()
 
@@ -495,6 +508,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_key_down_bytes_total", "counter", "payload bytes from targets to a key's clients", func(r row) int64 { return r.down }},
 		{"kilvater_key_streams_total", "counter", "tunnel streams opened by a key", func(r row) int64 { return r.streams }},
 		{"kilvater_key_streams_open", "gauge", "a key's tunnel streams open now", func(r row) int64 { return r.streamsUp }},
+		{"kilvater_key_bt_total", "counter", "BitTorrent handshakes a key's clients sent to TCP targets", func(r row) int64 { return r.torrents }},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", s.name, s.help, s.name, s.typ)
 		for _, r := range rows {
