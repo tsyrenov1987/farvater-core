@@ -1046,6 +1046,13 @@ const (
 	bondLegRejoinsAlone = 2
 )
 
+// bondRestJoin is how long a resting leg leaves a flow to the others while the
+// server has not answered it. The first leg can take what is sent and let
+// nothing back (a frozen route): with the other legs resting for up to
+// bondLegRestMax the flow then waited until its first-byte deadline, on a bond
+// that had a way through.
+const bondRestJoin = time.Second
+
 // bondCarryFresh: a leg the far end was heard on this recently is taken to
 // carry a new flow beside its first leg (othersCarry).
 const bondCarryFresh = 30 * time.Second
@@ -1099,9 +1106,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 	// without bonds, a refused key) is let go after bondLegTries.
 	var legsWG sync.WaitGroup
 	alive := make(chan struct{}, len(s.w.legs)) // a leg ended
-	everUp := make(chan struct{})
-	var everOnce sync.Once
-	firstDown := make(chan struct{}) // the first leg's first try is over: a spared leg waits no more
+	firstDown := make(chan struct{})            // the first leg's first try is over: a spared leg waits no more
 	var firstOnce sync.Once
 	for i := range s.w.legs {
 		i := i
@@ -1117,12 +1122,32 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			}
 			if d > 0 && i != s.firstLeg { // the leg failed the flows before this one, or is spared: it joins after the wait
 				t := time.NewTimer(d)
-				select {
-				case <-ctx.Done():
-					t.Stop()
-					return
-				case <-wake:
-				case <-t.C:
+				var mute <-chan time.Time
+				first := firstDown
+				if wake == nil && d > bondRestJoin { // resting: only a flow the server answers can do without it
+					mt := time.NewTimer(bondRestJoin)
+					defer mt.Stop()
+					mute = mt.C
+				}
+			wait:
+				for {
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return
+					case <-mute:
+						mute = nil
+						if !b.Answered() {
+							break wait
+						}
+					case <-first:
+						first = nil
+						if wake != nil || !b.Answered() {
+							break wait
+						}
+					case <-t.C:
+						break wait
+					}
 				}
 				t.Stop()
 			}
@@ -1170,7 +1195,6 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					firstOnce.Do(func() { close(firstDown) })
 				}
 				if accepted {
-					everOnce.Do(func() { close(everUp) })
 					if lc != nil {
 						if !create {
 							lc.backs.Add(1)
@@ -1244,12 +1268,10 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 	downErr := make(chan error, 1)
 	go func() {
 		err := pumpDown(b, down, m, it)
-		if err != nil {
-			select {
-			case <-everUp:
-			default:
-				err = ErrWireDead // no leg ever got through: the path is dead, not the flow
-			}
+		// An app that dropped the flow says nothing of the path, whatever the
+		// legs did (settle has it end as the app's close).
+		if _, gone := err.(appGone); err != nil && !gone && !b.Answered() {
+			err = ErrWireDead // no leg ever got through: the path is dead, not the flow
 		}
 		downErr <- err
 	}()
