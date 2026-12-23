@@ -1253,7 +1253,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		}
 		downErr <- err
 	}()
-	return settle(ctx, upErr, downErr, cancel, func() {
+	out, err := settle(ctx, upErr, downErr, cancel, func() {
 		// The far end is told the app is done sending, and the answer gets
 		// the time a single stream's does (runStream, KV-05): a peer may need
 		// more than a moment after the end of a request (KV-R1).
@@ -1263,4 +1263,8 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		}
 		it.setTimeout(halfCloseWait)
 	})
+	if out == OutcomeError && b.TargetFailed() {
+		err = ErrTargetUnreachable // the node answered: the path is not to blame
+	}
+	return out, err
 }

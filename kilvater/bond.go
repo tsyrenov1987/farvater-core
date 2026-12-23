@@ -270,8 +270,9 @@ type Bond struct {
 
 	// Pad is how the records of a leg run without a mode of its own are sized
 	// (RunLegPad has the rule). Set before the first leg runs.
-	Pad      PadMode
-	answered bool // the far end has answered on some leg (Answered)
+	Pad          PadMode
+	answered     bool // the far end has answered on some leg (Answered)
+	targetFailed bool // the far end could not reach the target (TargetFailed)
 
 	// sending
 	pending  []*bondChunkT // never sent
@@ -640,6 +641,15 @@ func (b *Bond) Answered() bool {
 	return b.answered
 }
 
+// TargetFailed reports whether the far end ended the bond with CloseDialFail
+// before it answered on any leg: it has the key and the bond, and could not
+// reach the target.
+func (b *Bond) TargetFailed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.targetFailed
+}
+
 // Legs is the number of live legs.
 func (b *Bond) Legs() int {
 	b.mu.Lock()
@@ -925,6 +935,9 @@ func (b *Bond) reader(l *bondLeg) {
 			}
 			b.mu.Lock()
 			l.endLocked("close" + string(rune('0'+code%10)))
+			if code == CloseDialFail && !b.answered && !b.closed {
+				b.targetFailed = true
+			}
 			b.mu.Unlock()
 			if code == 0 {
 				b.shut(0, nil)
