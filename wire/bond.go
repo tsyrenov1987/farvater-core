@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"sort"
@@ -106,6 +107,54 @@ type bondWire struct {
 
 	// what the flows waited on chunks out of order, downstream (see kilvater.BondStats)
 	holes, holeMs, holeMax, oooMax, dup atomic.Int64
+
+	whole legCount // only its why: how flows failed before their first byte (lost)
+}
+
+// Why a flow over the bond failed before its first byte, counted for the bond
+// as a whole (the entry "*" of BondStats). The legs' own counts do not say it:
+// a leg fails and the flow lives on the others.
+const (
+	lostNoOpen = "flow:noopen" // no leg opened; also what a phone with no network at all gives
+	lostEnded  = "flow:ended"  // legs opened and all ended, the node's answer on none
+	lostCut    = "flow:cut"    // the node had answered, then every leg ended
+	// Nothing from the node by the first-byte deadline: the path, or a target
+	// that takes long to connect to. The node answers a join only once it has
+	// the target, so from here the two look alike.
+	lostMute   = "flow:mute"
+	lostNoByte = "flow:nobyte" // the node had the target by then; the target sent nothing
+)
+
+// lost names why a flow that brought no byte failed; "" when it did not fail,
+// or was given up for a reason that says nothing of the bond (the app left, a
+// sweep was over). late: it was given up at the first-byte deadline.
+func lost(out Outcome, answered, targetFailed, late bool) string {
+	switch {
+	case targetFailed:
+	case out == OutcomeError && !answered:
+		return lostEnded
+	case out == OutcomeError:
+		return lostCut
+	case out == OutcomeCanceled && late && !answered:
+		return lostMute
+	case out == OutcomeCanceled && late:
+		return lostNoByte
+	}
+	return ""
+}
+
+// firstRead notes that something was read from r.
+type firstRead struct {
+	r   io.Reader
+	got *atomic.Bool
+}
+
+func (f firstRead) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if n > 0 {
+		f.got.Store(true)
+	}
+	return n, err
 }
 
 // legCount is what one leg did over all the bond's flows this session.
@@ -134,6 +183,13 @@ func (c *legCount) cause(k string, n int64) {
 	}
 	c.why[k] += n
 	c.mu.Unlock()
+}
+
+// causes is a copy of why; nil when there are none.
+func (c *legCount) causes() map[string]int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.why)
 }
 
 // ended takes in what one leg did in a flow (kilvater.LegStats).
@@ -171,7 +227,7 @@ type BondLegStat struct {
 	RTT    int64            `json:"rtt,omitempty"`  // ms, smoothed: a chunk out to the far end having it
 	MinRTT int64            `json:"mrtt,omitempty"` // ms, the least seen
 	Ms     int64            `json:"ms,omitempty"`   // how long its legs ran
-	Why    map[string]int64 `json:"why,omitempty"`  // causes of its fails and drops
+	Why    map[string]int64 `json:"why,omitempty"`  // causes of its fails and drops; on "*", of flows lost before a byte (lostNoOpen...)
 
 	// On the entry named "*" only, for the bond as a whole (downstream):
 	Holes   int64 `json:"ho,omitempty"`  // times the order waited for a missing chunk
@@ -195,19 +251,12 @@ func (w *bondWire) BondStats() []BondLegStat {
 			out[i].Drops, out[i].Backs, out[i].Fails = c.drops.Load(), c.backs.Load(), c.fails.Load()
 			out[i].Rests, out[i].Hedges, out[i].Retx = c.rests.Load(), c.hedges.Load(), c.retx.Load()
 			out[i].RTT, out[i].MinRTT, out[i].Ms = c.rtt.Load(), c.minRTT.Load(), c.durMs.Load()
-			c.mu.Lock()
-			if len(c.why) > 0 {
-				out[i].Why = make(map[string]int64, len(c.why))
-				for k, v := range c.why {
-					out[i].Why[k] = v
-				}
-			}
-			c.mu.Unlock()
+			out[i].Why = c.causes()
 		}
 	}
-	if w.holes.Load() > 0 || w.dup.Load() > 0 {
+	if why := w.whole.causes(); w.holes.Load() > 0 || w.dup.Load() > 0 || len(why) > 0 {
 		out = append(out, BondLegStat{Leg: "*", Holes: w.holes.Load(), HoleMs: w.holeMs.Load(),
-			HoleMax: w.holeMax.Load(), OOOMax: w.oooMax.Load(), Dup: w.dup.Load()})
+			HoleMax: w.holeMax.Load(), OOOMax: w.oooMax.Load(), Dup: w.dup.Load(), Why: why})
 	}
 	return out
 }
@@ -470,6 +519,9 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 				last, failed[r.n] = r.err, true
 				if ctx.Err() != nil {
 					cancel()
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						w.whole.cause(lostNoOpen, 1)
+					}
 					go func(left int) { // nor one that opened as the dial was given up
 						for ; left > 0; left-- {
 							if l := <-out; l.err == nil {
@@ -515,6 +567,9 @@ func (w *bondWire) Dial(ctx context.Context) (Session, error) {
 		}
 	}
 	cancel()
+	if !errors.Is(ctx.Err(), context.Canceled) { // else the flow went by another path
+		w.whole.cause(lostNoOpen, 1)
+	}
 	return nil, last
 }
 
@@ -1096,6 +1151,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		}
 	}
 	defer func() { s.w.flowEnded(b.Stats()) }()
+	var got atomic.Bool // a byte came down
 	tn := s.w.tuning()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1267,7 +1323,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 	go func() { upErr <- pumpUp(ctx, up, b, m, it) }()
 	downErr := make(chan error, 1)
 	go func() {
-		err := pumpDown(b, down, m, it)
+		err := pumpDown(firstRead{b, &got}, down, m, it)
 		// An app that dropped the flow says nothing of the path, whatever the
 		// legs did (settle has it end as the app's close).
 		if _, gone := err.(appGone); err != nil && !gone && !b.Answered() {
@@ -1285,6 +1341,11 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		}
 		it.setTimeout(halfCloseWait)
 	})
+	if !got.Load() {
+		if why := lost(out, b.Answered(), b.TargetFailed(), errors.Is(context.Cause(ctx), ErrFirstByteLate)); why != "" {
+			s.w.whole.cause(why, 1)
+		}
+	}
 	if out == OutcomeError && b.TargetFailed() {
 		err = ErrTargetUnreachable // the node answered: the path is not to blame
 	}

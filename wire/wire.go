@@ -54,6 +54,11 @@ func (o Outcome) String() string {
 // wire turned out to be dead (the caller should count it as a wire failure).
 var ErrWireDead = errors.New("wire: transport session is dead")
 
+// ErrFirstByteLate is the cause (context.Cause) the caller cancels Run's
+// context with when no first byte came in time, to tell it from a flow the app
+// or a sweep gave up.
+var ErrFirstByteLate = errors.New("wire: no first byte in time")
+
 // Session is one established outer transport, ready to carry exactly one flow.
 type Session interface {
 	// Run sends the proxy request for target, forwards prelude, then pumps

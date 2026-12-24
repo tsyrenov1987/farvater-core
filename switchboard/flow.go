@@ -394,7 +394,8 @@ func (f *flow) run(ctx context.Context, sess wire.Session, a *attempt, prelude [
 		// path carries it all the same.
 		a.m.c.up.Add(int64(len(prelude)))
 	}
-	rctx, cancel := context.WithCancel(ctx)
+	rctx, cancelWhy := context.WithCancelCause(ctx)
+	cancel := func() { cancelWhy(nil) }
 	defer cancel()
 	type res struct {
 		out wire.Outcome
@@ -443,7 +444,7 @@ func (f *flow) run(ctx context.Context, sess wire.Session, a *attempt, prelude [
 				}
 				if askedAt > 0 && now > askedAt+fbMs && !fbTimeout {
 					fbTimeout = true
-					cancel()
+					cancelWhy(wire.ErrFirstByteLate)
 				}
 				continue
 			}
