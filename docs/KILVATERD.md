@@ -113,6 +113,7 @@ Open the port in your firewall, for example `sudo ufw allow 443/tcp`.
 | `-resume-max-bytes` | `134217728` | while this many bytes are buffered for clients, a flow that loses its stream is closed instead of kept |
 | `-resume-max-kept` | `4096` | while this many flows already wait for their client, a flow that loses its stream is closed instead of kept |
 | `-split-seen-dir` | `$RUNTIME_DIRECTORY` | remember served split downlinks in this directory, so a CDN cannot replay one to a sister process of the host or after a restart (KILVATER.md §4). Give every `kilvaterd` unit of a host the same `RuntimeDirectory=kilvaterd`, with `RuntimeDirectoryPreserve=yes` and `RuntimeDirectoryMode=0750` (every unit's start sets the mode; the group needs it for a socket there, §9). Of several runtime directories the first is taken. If the directory fails, clients are still served, and the log says so once an hour. Empty keeps them in memory only |
+| `-white-hosts-file` | `/etc/kilvaterd/white-hosts.txt` | hosts of the CDN entrances paid by the gigabyte, one per line, `#` comments; `host bond` for a host that is one only as a leg of a bond; reloaded on `SIGHUP`. Their bytes are also counted apart (§11). A missing file counts none; a broken one is refused whole and logged, and the hosts in force stay. Empty disables |
 | `-genkey` | — | print a new random v1 client key and exit |
 | `-genmaster` | — | print a new random master key and exit |
 | `-issue <id>` | — | with `-master`: print the key id and derived key for a subscriber id, and exit (§10) |
@@ -290,6 +291,11 @@ actually connect (a rejected tag makes no series). Health, unlabelled: `kilvater
 `kilvater_limit_rejects_total`, `kilvater_up_bytes_total` / `_down_bytes_total`. Resumable flows: `kilvater_resumed_total`,
 `kilvater_resume_gone_total`, `kilvater_resume_lost_total`, `kilvater_resume_kept`, `kilvater_resume_held_bytes`. Counters are over the
 process's life and reset on restart.
+
+`kilvater_key_white_up_bytes_total` and `kilvater_key_white_down_bytes_total` are the part of a key's traffic that
+came through the hosts of `-white-hosts-file`. They count frames (headers and padding too), so they run a little
+above the payload counters, and below the CDN's bill: a split uplink's HTTP requests and keepalive PADs are not in
+them. `kilvater_white_hosts` is the number of hosts loaded: `0` means the white counters stand still.
 
 **Per-key limits** are off by default. `-max-bytes-per-key N` refuses a key's *new* streams once it has carried
 `N` payload bytes up+down; `-max-streams-per-key N` caps its concurrent streams. With `-max-bytes-window D` the byte count is per window of length `D`, starting at the key's first stream; the counts live in memory, so a restart starts every window anew. The stream cap is checked and counted in one step, so streams arriving together cannot exceed it. A refused request gets the

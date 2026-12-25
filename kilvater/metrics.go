@@ -61,6 +61,7 @@ type Metrics struct {
 	dialForbidden atomic.Int64
 	upBytes       atomic.Int64
 	downBytes     atomic.Int64
+	whiteHosts    atomic.Int64
 
 	verifier *Verifier
 }
@@ -426,6 +427,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_dial_forbidden_total", "counter", "targets the server refused to dial (private, denied address or port)", m.dialForbidden.Load()},
 		{"kilvater_up_bytes_total", "counter", "payload bytes from clients to targets", m.upBytes.Load()},
 		{"kilvater_down_bytes_total", "counter", "payload bytes from targets to clients", m.downBytes.Load()},
+		{"kilvater_white_hosts", "gauge", "metered CDN entrances loaded; 0 means kilvater_key_white_* counts nothing", m.whiteHosts.Load()},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", s.name, s.help, s.name, s.typ, s.name, s.val)
 	}

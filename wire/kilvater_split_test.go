@@ -106,6 +106,38 @@ func TestKilvaterSplitV2Flow(t *testing.T) {
 	flowEchoOver(t, w)
 }
 
+// The bytes of a split flow through a metered host are counted apart: the
+// downlink as sent, the uplink without the edge's per-piece request overhead.
+func TestKilvaterSplitWhiteMeter(t *testing.T) {
+	for _, host := range []string{"kv.test", "other.test"} {
+		var master kilvater.Key
+		rand.Read(master[:])
+		id := kilvater.KeyIDFor(master, []byte("split"))
+		k := kilvater.DeriveKey(master, id)
+		spec := kilTestSpec(hex.EncodeToString(k[:]))
+		spec.KeyID = id.String()
+		spec.Mode = "split"
+		v := kilvater.NewVerifierConfig(kilvater.VerifierConfig{Master: &master})
+		m := kilvater.NewMetrics(v)
+		srv := &kilvater.Server{Verifier: v, Metrics: m, Decoy: http.HandlerFunc(kilDecoy), AllowPrivate: true}
+		srv.SetWhiteHosts(kilvater.WhiteHosts{host: kilvater.WhiteAlways})
+		w, err := newKilWire(spec, splitDial(t, &splitOnly{h: srv}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		flowEchoOver(t, w)()
+		w.Close()
+		var b strings.Builder
+		m.WritePrometheus(&b)
+		for _, dir := range []string{"up", "down"} {
+			zero := strings.Contains(b.String(), `kilvater_key_white_`+dir+`_bytes_total{key="`+id.String()+`"} 0`+"\n")
+			if zero != (host != "kv.test") {
+				t.Errorf("%s: white %s zero=%v", host, dir, zero)
+			}
+		}
+	}
+}
+
 func TestKilvaterSplitModeParsed(t *testing.T) {
 	_, hexKey := kilTestKey(t)
 	s, err := ParseURI("kilvater://" + hexKey + "@kv.test:443/connect?mode=split#x")

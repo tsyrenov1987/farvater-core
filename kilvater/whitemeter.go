@@ -22,7 +22,20 @@ const (
 
 // SetWhiteHosts replaces the metered entrances. It is safe to call while
 // serving; streams already open keep the choice they started with.
-func (s *Server) SetWhiteHosts(h WhiteHosts) { s.white.Store(&h) }
+func (s *Server) SetWhiteHosts(h WhiteHosts) {
+	s.white.Store(&h)
+	if s.Metrics != nil {
+		s.Metrics.whiteHosts.Store(int64(len(h)))
+	}
+}
+
+// WhiteHostCount is the number of metered entrances now.
+func (s *Server) WhiteHostCount() int {
+	if h := s.white.Load(); h != nil {
+		return len(*h)
+	}
+	return 0
+}
 
 func (s *Server) whiteHost(host string, bond bool) bool {
 	hosts := s.white.Load()
