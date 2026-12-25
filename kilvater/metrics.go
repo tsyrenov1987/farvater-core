@@ -74,6 +74,10 @@ type keyStat struct {
 	streamsOpen atomic.Int64 // active now
 	torrents    atomic.Int64 // BitTorrent handshakes sent to targets
 
+	// Of the traffic, what came through a metered entrance (whitemeter.go):
+	// frame bytes on the stream, so a bond's repeated chunks count each time.
+	whiteUp, whiteDown atomic.Int64
+
 	winMu    sync.Mutex
 	winStart time.Time // when the current volume window began
 	winBase  int64     // up+down at that moment
@@ -492,11 +496,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	type row struct {
 		label                                  string
 		up, down, streams, streamsUp, torrents int64
+		whiteUp, whiteDown                     int64
 	}
 	rows := make([]row, 0, len(labels))
 	for _, l := range labels {
 		ks := m.keys[l]
-		rows = append(rows, row{l, ks.up.Load(), ks.down.Load(), ks.streams.Load(), ks.streamsOpen.Load(), ks.torrents.Load()})
+		rows = append(rows, row{l, ks.up.Load(), ks.down.Load(), ks.streams.Load(), ks.streamsOpen.Load(), ks.torrents.Load(), ks.whiteUp.Load(), ks.whiteDown.Load()})
 	}
 	m.mu.Unlock()
 
@@ -509,6 +514,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_key_streams_total", "counter", "tunnel streams opened by a key", func(r row) int64 { return r.streams }},
 		{"kilvater_key_streams_open", "gauge", "a key's tunnel streams open now", func(r row) int64 { return r.streamsUp }},
 		{"kilvater_key_bt_total", "counter", "BitTorrent handshakes a key's clients sent to TCP targets", func(r row) int64 { return r.torrents }},
+		{"kilvater_key_white_up_bytes_total", "counter", "frame bytes from a key's clients through the metered CDN entrances", func(r row) int64 { return r.whiteUp }},
+		{"kilvater_key_white_down_bytes_total", "counter", "frame bytes to a key's clients through the metered CDN entrances", func(r row) int64 { return r.whiteDown }},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", s.name, s.help, s.name, s.typ)
 		for _, r := range rows {

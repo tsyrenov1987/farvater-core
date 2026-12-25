@@ -43,6 +43,8 @@ type Server struct {
 
 	split splitTable // live split sessions by sid (split.go)
 
+	white atomic.Pointer[WhiteHosts] // the metered entrances (whitemeter.go)
+
 	// SplitKeepalive is the quiet after which a split downlink sends a PAD,
 	// by the request's Host; the entry "" is for every other host, and with
 	// none it is 15 s. A CDN that drops a response its origin has left
@@ -323,6 +325,7 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 	case <-ctx.Done():
 		return
 	}
+	up, down = s.meterWhite(host, f.err == nil && f.typ == FrameJoin, up, down, ks)
 	if f.err == nil && f.typ == FrameJoin {
 		s.join(label, host, f.body, up, down, ks) // one leg of a bond (bond.go)
 		return
