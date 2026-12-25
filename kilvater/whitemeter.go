@@ -3,7 +3,6 @@ package kilvater
 import (
 	"io"
 	"net"
-	"net/http"
 	"strings"
 	"sync/atomic"
 )
@@ -76,20 +75,6 @@ func (s *Server) whiteRefused(host string, bond bool, ks *keyStat) bool {
 	}
 	s.Metrics.whiteRefused.Add(1)
 	return true
-}
-
-// refuseWhiteEarly aborts the request of a key that may not use this entrance
-// before it is answered: a client takes a 200 for the entrance's word that it
-// serves, and a bond then keeps its datagrams on that leg. What the stream is
-// for is not known yet, so a key with a flow that may come back here is let on
-// to frames.
-func (s *Server) refuseWhiteEarly(host, label string, ks *keyStat) {
-	if ks == nil || !ks.whiteOff.Load() || s.sess.anyWhite(label) || bonds.anyWhite(label) {
-		return
-	}
-	if s.whiteRefused(host, false, ks) {
-		panic(http.ErrAbortHandler)
-	}
 }
 
 // carriedWhite tells whether the stream's first frame continues a flow that a

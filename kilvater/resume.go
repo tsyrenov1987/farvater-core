@@ -429,21 +429,6 @@ func (t *sessions) isWhite(key sessKey) bool {
 	return se != nil && se.white
 }
 
-// anyWhite tells whether any session of label is such.
-func (t *sessions) anyWhite(label string) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.keys[label] == nil {
-		return false
-	}
-	for k, se := range t.m {
-		if k.label == label && se.white {
-			return true
-		}
-	}
-	return false
-}
-
 // readRemote moves the target's bytes into the buffer for as long as the
 // session lives, attached or not, and stops while the buffer is full: the
 // target is then held back by TCP, as it would be by a slow client.

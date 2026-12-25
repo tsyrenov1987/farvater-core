@@ -43,7 +43,7 @@ func TestWhiteMeterBondLeg(t *testing.T) {
 		upR, upW := io.Pipe()
 		downR, downW := io.Pipe()
 		go func() {
-			s.frames(context.Background(), "k1.test", "l", upR, downW, ks)
+			s.frames(context.Background(), "k1.test", "l", upR, func() io.Writer { return downW }, ks)
 			downW.Close()
 		}()
 		joined := make(chan struct{})
@@ -124,7 +124,7 @@ func TestWhiteBlockRefusesOnlyItsLeg(t *testing.T) {
 		upR, upW := io.Pipe()
 		downR, downW := io.Pipe()
 		go func() {
-			res <- s.frames(context.Background(), host, "leg", upR, downW, ks)
+			res <- s.frames(context.Background(), host, "leg", upR, func() io.Writer { return downW }, ks)
 			upR.Close()
 			downW.Close()
 		}()
@@ -174,7 +174,7 @@ func TestWhiteBlockedReturn(t *testing.T) {
 				upR, upW := io.Pipe()
 				downR, downW := io.Pipe()
 				res := make(chan bool, 1)
-				go func() { res <- s.frames(context.Background(), host, label, upR, downW, ks) }()
+				go func() { res <- s.frames(context.Background(), host, label, upR, func() io.Writer { return downW }, ks) }()
 				go io.Copy(io.Discard, downR)
 				go WriteFrame(upW, typ, body)
 				select {
@@ -202,9 +202,6 @@ func TestWhiteBlockedReturn(t *testing.T) {
 			}
 			s.Metrics.SetWhiteBlocked(map[string]bool{label: true})
 			paid := from == "st7.test"
-			if any := s.sess.anyWhite(label) || bonds.anyWhite(label); any != paid {
-				t.Errorf("bond=%v %s: a flow that may return: %v", bond, from, any)
-			}
 			if got := stream("st7.test", back, again); got != paid {
 				t.Errorf("bond=%v %s: return to the metered entrance served=%v", bond, from, got)
 			}

@@ -213,16 +213,17 @@ func TestKilvaterWhiteBlockedResume(t *testing.T) {
 }
 
 // UDP over a bond whose first leg is at an entrance refused to the key goes by
-// the next leg: the refusal comes before the 200 a client takes for a yes.
+// the next leg: no 200, which a client takes for a yes, comes before the server
+// knows what the stream is for.
 func TestBondPacketWhiteBlocked(t *testing.T) {
-	for _, mode := range []string{"", "split"} {
+	for i := range 4 {
+		mode, liveLeg := []string{"", "split"}[i%2], i/2
 		lab, spec := newKilLab(t, 5*time.Second)
 		spec.Mode = mode
 		relay := spec
 		relay.Host, relay.SNI = "relay.test", "relay.test"
 		lab.srv.Metrics = kilvater.NewMetrics(lab.srv.Verifier)
 		lab.srv.SetWhiteHosts(kilvater.WhiteHosts{"kv.test": kilvater.WhiteAlways})
-		lab.srv.Metrics.SetWhiteBlocked(map[string]bool{spec.KeyID: true})
 		var legs []*kilWire
 		for _, sp := range []PathSpec{spec, relay} {
 			kw, err := newKilWire(sp, lab.dial)
@@ -231,24 +232,27 @@ func TestBondPacketWhiteBlocked(t *testing.T) {
 			}
 			legs = append(legs, kw)
 		}
-		live := startKilFlow(t, legs[1]) // a flow of the key on the relay changes nothing
+		// a flow of the key from before the block, on either leg, changes nothing
+		live := startKilFlow(t, legs[liveLeg])
 		live.expect(t, "hello ")
+		lab.srv.Metrics.SetWhiteBlocked(map[string]bool{spec.KeyID: true})
 		w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: legs, stats: make([]legCount, 2),
-			restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2)}
+			restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2), udp: make([]atomic.Int64, 2)}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		ps, err := w.DialPacket(ctx)
 		if err != nil {
-			t.Fatalf("mode %q: %v", mode, err)
+			t.Fatalf("mode %q live on %d: %v", mode, liveLeg, err)
 		}
 		echo := udpEcho(t)
 		if err := ps.WritePacket([]byte("ping"), Target{Host: "127.0.0.1", Port: echo.Port}); err != nil {
 			t.Fatal(err)
 		}
 		if p, _, err := ps.ReadPacket(); err != nil || !strings.HasSuffix(string(p), ":ping") {
-			t.Errorf("mode %q: answer %q (%v)", mode, p, err)
+			t.Errorf("mode %q live on %d: answer %q (%v)", mode, liveLeg, p, err)
 		}
-		if w.resting(0) <= 0 || w.resting(1) > 0 {
-			t.Errorf("mode %q: resting %v %v, want the refused leg only", mode, w.resting(0), w.resting(1))
+		// the refused leg is known for silent: the next association does not wait on it
+		if w.legUDP(0) != legSilent || w.legUDP(1) == legSilent {
+			t.Errorf("mode %q live on %d: legs %v %v, want only the refused one silent", mode, liveLeg, w.legUDP(0), w.legUDP(1))
 		}
 		ps.Close()
 		cancel()

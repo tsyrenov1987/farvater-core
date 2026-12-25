@@ -108,21 +108,6 @@ func (t *bondTable) isWhite(key string) bool {
 	return sb != nil && sb.white
 }
 
-// anyWhite tells whether any bond of label is such.
-func (t *bondTable) anyWhite(label string) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.perKey[label] == 0 {
-		return false
-	}
-	for _, sb := range t.m {
-		if sb.label == label && sb.white {
-			return true
-		}
-	}
-	return false
-}
-
 func bondKey(label string, sid [SessionIDLen]byte) string {
 	return label + "/" + hex.EncodeToString(sid[:])
 }

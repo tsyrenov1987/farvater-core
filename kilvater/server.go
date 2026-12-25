@@ -43,7 +43,9 @@ type Server struct {
 
 	split splitTable // live split sessions by sid (split.go)
 
-	white atomic.Pointer[WhiteHosts] // the metered entrances (whitemeter.go)
+	white    atomic.Pointer[WhiteHosts]          // the metered entrances (whitemeter.go)
+	zone     atomic.Pointer[WhiteZone]           // who they are for (whitezone.go)
+	zoneOpen atomic.Pointer[map[netip.Addr]bool] // who has a free way in
 
 	// SplitKeepalive is the quiet after which a split downlink sends a PAD,
 	// by the request's Host; the entry "" is for every other host, and with
@@ -290,29 +292,50 @@ func (s *Server) tunnel(w http.ResponseWriter, r *http.Request, ks *keyStat, lab
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	s.refuseWhiteEarly(r.Host, label, ks)
-	w.WriteHeader(http.StatusOK)
-	fl.Flush()
-	down := &flushed{w: w, f: fl}
-	if !s.frames(r.Context(), r.Host, label, r.Body, down, ks) {
+	s.refuseOutOfZone(r)
+	answer := func() io.Writer {
+		w.WriteHeader(http.StatusOK)
+		fl.Flush()
+		return &flushed{w: w, f: fl}
+	}
+	if !s.frames(r.Context(), r.Host, label, r.Body, answer, ks) {
 		panic(http.ErrAbortHandler)
 	}
 }
 
 // frames serves one tunnel stream once it is admitted: the OPEN (or JOIN)
-// frame read from up, then the flow it asks for, its frames written to down.
-// A POST stream (tunnel) and a split session (split.go) both end up here. It
+// frame read from up, then the flow it asks for, its frames written to what
+// answer returns. A POST stream (tunnel) and a split session (split.go) both
+// end up here. answer sends the response's 200, at once or, for a key that may
+// be refused this entrance, after the first frame has told what the stream is
+// for: a client takes a 200 for the entrance's word that it serves, and a bond
+// then keeps its datagrams on that leg. A nil answer ends the stream. frames
 // reports false when the stream was refused: the handler then has to abort its
 // response, because a clean end would pass for the target's own and the client
 // would not try another path.
-func (s *Server) frames(ctx context.Context, host, label string, up io.ReadCloser, down io.Writer, ks *keyStat) bool {
-	f, ok := s.firstFrame(ctx, up, down)
-	if !ok {
+func (s *Server) frames(ctx context.Context, host, label string, up io.ReadCloser, answer func() io.Writer, ks *keyStat) bool {
+	var down io.Writer
+	begin := func() bool {
+		if down = answer(); down == nil {
+			return false
+		}
+		WritePad(down) // vary the size of the first record the client sees
 		return true
+	}
+	held := ks != nil && ks.whiteOff.Load() && s.whiteHost(host, false)
+	if !held && !begin() {
+		return true
+	}
+	f, ok := s.firstFrame(ctx, up)
+	if !ok {
+		return !held
 	}
 	join := f.typ == FrameJoin
 	if !s.carriedWhite(label, f) && s.whiteRefused(host, join, ks) {
 		return false
+	}
+	if held && !begin() {
+		return true
 	}
 	up, down = s.meterWhite(host, join, up, down, ks)
 	if join {
@@ -332,9 +355,7 @@ type opened struct {
 
 // firstFrame reads the frame that says what the stream is for; false when none
 // that does so came.
-func (s *Server) firstFrame(ctx context.Context, up io.Reader, down io.Writer) (opened, bool) {
-	WritePad(down) // vary the size of the first record the client sees
-
+func (s *Server) firstFrame(ctx context.Context, up io.Reader) (opened, bool) {
 	// Read the OPEN frame, but never let a client that authenticated yet never
 	// opens hold the stream: bound the wait. Returning resets the stream, which
 	// unblocks the read goroutine.

@@ -385,25 +385,33 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		s.refuseWhiteEarly(r.Host, ss.label, ks)
-		h := w.Header()
-		h.Set("Content-Type", "text/event-stream")
-		h.Set("Cache-Control", "no-store")
-		h.Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		fl.Flush()
-		out := &tailFlushed{w: w, f: fl}
-		sealed := NewSealWriter(out, ss.key, ss.sid, SealDown)
-		if id.wantsSalt(r.URL.Path) {
-			var err error
-			if sealed, err = NewSaltedWriter(out, ss.key, ss.sid); err != nil {
-				return
+		s.refuseOutOfZone(r)
+		var ka *keepalive
+		defer func() {
+			if ka != nil {
+				ka.stop()
 			}
+		}()
+		answer := func() io.Writer {
+			h := w.Header()
+			h.Set("Content-Type", "text/event-stream")
+			h.Set("Cache-Control", "no-store")
+			h.Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			fl.Flush()
+			out := &tailFlushed{w: w, f: fl}
+			sealed := NewSealWriter(out, ss.key, ss.sid, SealDown)
+			if id.wantsSalt(r.URL.Path) {
+				var err error
+				if sealed, err = NewSaltedWriter(out, ss.key, ss.sid); err != nil {
+					return nil
+				}
+			}
+			ka = newKeepalive(sealed, s.splitKeepaliveFor(r.Host))
+			return ka
 		}
-		ka := newKeepalive(sealed, s.splitKeepaliveFor(r.Host))
-		defer ka.stop()
 		up := io.NopCloser(NewSealReader(ss.pr, ss.key, ss.sid, SealUp))
-		if !s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, ka, ks) {
+		if !s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, answer, ks) {
 			panic(http.ErrAbortHandler)
 		}
 	}
