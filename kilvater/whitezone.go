@@ -133,8 +133,7 @@ const (
 	// tens of kilobytes. What was only written may still sit in a buffer on the way.
 	whiteSeenDown = 128 << 10
 	// whiteSeenFor is how long a confirmation proves it. Short: a client that
-	// has just entered the zone is refused till then, and a flow it lost waits
-	// for it only DefaultResumeGrace.
+	// has just entered the zone is refused till then.
 	whiteSeenFor = 10 * time.Second
 )
 
@@ -144,6 +143,22 @@ type whiteSeen struct {
 	mu    sync.Mutex
 	pairs map[WhitePair]time.Time
 	doors map[string]time.Time
+	swept time.Time
+}
+
+// sweep forgets who was not heard for whiteSeenFor; under mu.
+func (w *whiteSeen) sweep(now time.Time) {
+	for p, at := range w.pairs {
+		if now.Sub(at) > whiteSeenFor {
+			delete(w.pairs, p)
+		}
+	}
+	for l, at := range w.doors {
+		if now.Sub(at) > whiteSeenFor {
+			delete(w.doors, l)
+		}
+	}
+	w.swept = now
 }
 
 // WhiteSeen returns the pairs that free entrances of this process serve now,
@@ -152,18 +167,11 @@ func (s *Server) WhiteSeen(now time.Time) (pairs []WhitePair, doors []string) {
 	w := &s.seen
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for p, at := range w.pairs {
-		if now.Sub(at) > whiteSeenFor {
-			delete(w.pairs, p)
-			continue
-		}
+	w.sweep(now)
+	for p := range w.pairs {
 		pairs = append(pairs, p)
 	}
-	for l, at := range w.doors {
-		if now.Sub(at) > whiteSeenFor {
-			delete(w.doors, l)
-			continue
-		}
+	for l := range w.doors {
 		doors = append(doors, l)
 	}
 	return pairs, doors
@@ -188,17 +196,19 @@ func (s *Server) watchSeen(r *http.Request, label string, up io.ReadCloser) io.R
 }
 
 // seenReader notes a client at a free entrance by what it confirms to have got
-// on this stream, and one at an entrance metered in bonds only by any byte.
+// on this stream, and one at an entrance metered in bonds only by any byte of
+// a bond's leg: a stream of its own may have come there past the metered edge.
 type seenReader struct {
 	io.ReadCloser
 	s    *Server
 	p    WhitePair // no address: an entrance metered in bonds only
+	leg  bool      // its first frame was a JOIN
 	last time.Time
 }
 
 func (r *seenReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
-	if n > 0 && !r.p.Addr.IsValid() {
+	if n > 0 && r.leg && !r.p.Addr.IsValid() {
 		r.note()
 	}
 	return n, err
@@ -215,6 +225,9 @@ func (r *seenReader) note() {
 	defer w.mu.Unlock()
 	if w.pairs == nil {
 		w.pairs, w.doors = map[WhitePair]time.Time{}, map[string]time.Time{}
+	}
+	if now.Sub(w.swept) > whiteSeenFor {
+		w.sweep(now) // no one may be asking WhiteSeen
 	}
 	if r.p.Addr.IsValid() {
 		w.pairs[r.p] = now
@@ -277,8 +290,9 @@ func (s *Server) outOfZone(from whiteFrom, host string) bool {
 
 // refuseOutOfZone counts a stream at an always metered entrance by where it
 // came from, and aborts it, before it is answered, if that is a place such an
-// entrance is not for. A flow it carried before is not spared: the client has
-// another way back to it.
+// entrance is not for. A flow it carried before is not spared. A bond does not
+// ask a leg again that was refused for its first tries (wire/bond.go), so a
+// flow that enters the zone after that has only its other legs.
 func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 	if s.Metrics == nil || !s.whiteHost(r.Host, false) {
 		return

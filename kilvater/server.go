@@ -337,6 +337,9 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 		return !held
 	}
 	join := f.typ == FrameJoin
+	if r, ok := up.(*seenReader); ok {
+		r.leg = join
+	}
 	if !s.carriedWhite(label, f) && s.whiteRefused(host, join, ks) {
 		return false
 	}

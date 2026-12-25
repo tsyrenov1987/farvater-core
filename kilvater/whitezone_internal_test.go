@@ -47,18 +47,20 @@ func TestWatchSeen(t *testing.T) {
 		host, addr, label string
 		got               uint64
 		pairs, doors      int
+		leg               bool
 	}{
-		{"free.test", "100.64.0.9", "ab12", whiteSeenDown, 1, 0},
-		{"free.test", "2001:db8::1", "ab12", whiteSeenDown, 1, 0},
-		{"free.test", "100.64.0.9", "ab12", whiteSeenDown - 1, 0, 0},
-		{"free.test", "203.0.113.5", "ab12", whiteSeenDown, 1, 0}, // home: never "open", but told in the networks
-		{"free.test", "2001:db8::5", "ab12", whiteSeenDown, 0, 0}, // a relay of ours
-		{"free.test", "::1", "ab12", whiteSeenDown, 0, 0},
-		{"free.test", "127.0.0.1", "ab12", whiteSeenDown, 0, 0},
-		{"free.test", "", "ab12", whiteSeenDown, 0, 0},
-		{"free.test", "100.64.0.9", LabelV1, whiteSeenDown, 0, 0},
-		{"st7.test", "100.64.0.9", "ab12", whiteSeenDown, 0, 0},
-		{"k1.test", "", "ab12", 0, 0, 1},
+		{"free.test", "100.64.0.9", "ab12", whiteSeenDown, 1, 0, true},
+		{"free.test", "2001:db8::1", "ab12", whiteSeenDown, 1, 0, true},
+		{"free.test", "100.64.0.9", "ab12", whiteSeenDown - 1, 0, 0, true},
+		{"free.test", "203.0.113.5", "ab12", whiteSeenDown, 1, 0, true}, // home: never "open", but told in the networks
+		{"free.test", "2001:db8::5", "ab12", whiteSeenDown, 0, 0, true}, // a relay of ours
+		{"free.test", "::1", "ab12", whiteSeenDown, 0, 0, true},
+		{"free.test", "127.0.0.1", "ab12", whiteSeenDown, 0, 0, true},
+		{"free.test", "", "ab12", whiteSeenDown, 0, 0, true},
+		{"free.test", "100.64.0.9", LabelV1, whiteSeenDown, 0, 0, true},
+		{"st7.test", "100.64.0.9", "ab12", whiteSeenDown, 0, 0, true},
+		{"k1.test", "", "ab12", 0, 0, 1, true},
+		{"k1.test", "", "ab12", 0, 0, 0, false}, // a stream of its own
 	} {
 		s := &Server{}
 		s.SetWhiteHosts(WhiteHosts{"st7.test": WhiteAlways, "k1.test": WhiteInBond})
@@ -66,6 +68,9 @@ func TestWatchSeen(t *testing.T) {
 		r := httptest.NewRequest("POST", "https://"+tc.host+"/x", strings.NewReader("up"))
 		r.Header.Set("X-Real-IP", tc.addr)
 		up := s.watchSeen(r, tc.label, r.Body)
+		if r, ok := up.(*seenReader); ok {
+			r.leg = tc.leg
+		}
 		io.ReadAll(up)
 		if p, _ := s.WhiteSeen(time.Now()); len(p) != 0 {
 			t.Errorf("%+v: noted before a confirmation", tc)
@@ -77,6 +82,18 @@ func TestWatchSeen(t *testing.T) {
 		if p, d := s.WhiteSeen(time.Now().Add(2 * whiteSeenFor)); len(p)+len(d) != 0 {
 			t.Errorf("%+v: held after it went silent", tc)
 		}
+	}
+}
+
+// What is noted does not pile up when no one asks for it.
+func TestSeenSweeps(t *testing.T) {
+	s := &Server{}
+	old := time.Now().Add(-2 * whiteSeenFor)
+	s.seen.pairs = map[WhitePair]time.Time{{Label: "old"}: old}
+	s.seen.doors = map[string]time.Time{"old": old}
+	(&seenReader{s: s, p: WhitePair{Label: "ab12"}}).note()
+	if len(s.seen.pairs) != 0 || len(s.seen.doors) != 1 {
+		t.Errorf("left: %v %v", s.seen.pairs, s.seen.doors)
 	}
 }
 
