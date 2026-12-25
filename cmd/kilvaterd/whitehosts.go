@@ -64,6 +64,50 @@ func installWhiteHosts(path string, srv *kilvater.Server) {
 		srv.SetWhiteHosts(hosts)
 		log.Printf("white-hosts-file: %d host(s) metered", len(hosts))
 	}
+	onHUP(load)
+}
+
+// readWhiteBlocked reads the key ids kept off the metered entrances, one a
+// line, '#' comments allowed. A file that does not exist means none.
+func readWhiteBlocked(path string) (map[string]bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for i, line := range strings.Split(string(data), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		id, err := kilvater.ParseKeyID(line)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", i+1, err)
+		}
+		out[id.String()] = true
+	}
+	return out, nil
+}
+
+// installWhiteBlocked loads the file now and on each SIGHUP. A read that fails
+// keeps the list in place.
+func installWhiteBlocked(path string, m *kilvater.Metrics) {
+	onHUP(func() {
+		keys, err := readWhiteBlocked(path)
+		if err != nil {
+			log.Printf("-white-block-file: %v (keeping the current list)", err)
+			return
+		}
+		m.SetWhiteBlocked(keys)
+		log.Printf("white-block-file: %d key(s) kept off the metered hosts", len(keys))
+	})
+}
+
+// onHUP runs load now and on each SIGHUP.
+func onHUP(load func()) {
 	load()
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)

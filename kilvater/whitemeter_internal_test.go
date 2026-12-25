@@ -68,3 +68,87 @@ func TestWhiteMeterBondLeg(t *testing.T) {
 		peer.Close()
 	}
 }
+
+// The refusal looks at the entrance as the meter does: a host metered in bonds
+// refuses a blocked key's leg and serves its plain stream.
+func TestWhiteRefusedByEntrance(t *testing.T) {
+	s := klServer()
+	s.SetWhiteHosts(WhiteHosts{"k1.test": WhiteInBond, "st7.test": WhiteAlways})
+	ks, _ := s.Metrics.openStream("leg", 0)
+	for _, blocked := range []bool{false, true, false} {
+		s.Metrics.SetWhiteBlocked(map[string]bool{"leg": blocked})
+		for _, tc := range []struct {
+			host string
+			bond bool
+			paid bool
+		}{{"k1.test", true, true}, {"k1.test", false, false}, {"st7.test", false, true}, {"st7.test", true, true}, {"relay.test", true, false}} {
+			if got := s.whiteRefused(tc.host, tc.bond, ks); got != (blocked && tc.paid) {
+				t.Errorf("blocked=%v %s bond=%v: refused=%v", blocked, tc.host, tc.bond, got)
+			}
+		}
+	}
+	// a key first seen after the list was set
+	s.Metrics.SetWhiteBlocked(map[string]bool{"late": true})
+	late, _ := s.Metrics.openStream("late", 0)
+	if !s.whiteRefused("st7.test", false, late) || s.whiteRefused("st7.test", false, ks) {
+		t.Error("the list does not hold for a key that came later")
+	}
+}
+
+// afterJoin holds the leg's writes until its JOIN is out.
+type afterJoin struct {
+	*io.PipeWriter
+	joined chan struct{}
+}
+
+func (w afterJoin) Write(p []byte) (int, error) { <-w.joined; return w.PipeWriter.Write(p) }
+
+// A bond whose metered leg is refused carries the whole flow over its other
+// leg.
+func TestWhiteBlockRefusesOnlyItsLeg(t *testing.T) {
+	const size = 300000
+	s := klServer()
+	remote, peer := newHalfPipe()
+	s.Dial = func(context.Context, string, string) (net.Conn, error) { return remote, nil }
+	go io.Copy(peer, peer) // echo
+	s.SetWhiteHosts(WhiteHosts{"k1.test": WhiteInBond})
+	s.Metrics.SetWhiteBlocked(map[string]bool{"leg": true})
+	ks, _ := s.Metrics.openStream("leg", 0)
+	var sid [SessionIDLen]byte
+	rand.Read(sid[:])
+	c := NewBond()
+	served := map[string]chan bool{"k1.test": make(chan bool, 1), "relay.test": make(chan bool, 1)}
+	for host, res := range served {
+		body, _ := AppendJoin(nil, sid, JoinCreate, NetTCP, "example.com:443")
+		upR, upW := io.Pipe()
+		downR, downW := io.Pipe()
+		go func() {
+			res <- s.frames(context.Background(), host, "leg", upR, downW, ks)
+			upR.Close()
+			downW.Close()
+		}()
+		joined := make(chan struct{})
+		go func() { WriteFrame(upW, FrameJoin, body); close(joined) }()
+		go c.RunLeg(legPipe{downR, afterJoin{upW, joined}}, false)
+	}
+	data := make([]byte, size)
+	rand.Read(data)
+	got := make([]byte, size)
+	late := time.AfterFunc(20*time.Second, func() { c.Close() })
+	defer late.Stop()
+	go c.Write(data)
+	if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("the bond did not survive its metered leg", err)
+	}
+	if <-served["k1.test"] {
+		t.Error("the metered leg was served")
+	}
+	c.Close()
+	peer.Close()
+	if !<-served["relay.test"] {
+		t.Error("the relay leg was refused")
+	}
+	if up, down := ks.whiteUp.Load(), ks.whiteDown.Load(); up != 0 || down != 0 {
+		t.Errorf("counted %d up, %d down at a refused entrance", up, down)
+	}
+}

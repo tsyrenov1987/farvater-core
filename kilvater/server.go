@@ -290,26 +290,54 @@ func (s *Server) tunnel(w http.ResponseWriter, r *http.Request, ks *keyStat, lab
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	s.refuseWhiteEarly(r.Host, label, ks)
 	w.WriteHeader(http.StatusOK)
 	fl.Flush()
 	down := &flushed{w: w, f: fl}
-	s.frames(r.Context(), r.Host, label, r.Body, down, ks)
+	if !s.frames(r.Context(), r.Host, label, r.Body, down, ks) {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // frames serves one tunnel stream once it is admitted: the OPEN (or JOIN)
 // frame read from up, then the flow it asks for, its frames written to down.
-// A POST stream (tunnel) and a split session (split.go) both end up here.
-func (s *Server) frames(ctx context.Context, host, label string, up io.ReadCloser, down io.Writer, ks *keyStat) {
+// A POST stream (tunnel) and a split session (split.go) both end up here. It
+// reports false when the stream was refused: the handler then has to abort its
+// response, because a clean end would pass for the target's own and the client
+// would not try another path.
+func (s *Server) frames(ctx context.Context, host, label string, up io.ReadCloser, down io.Writer, ks *keyStat) bool {
+	f, ok := s.firstFrame(ctx, up, down)
+	if !ok {
+		return true
+	}
+	join := f.typ == FrameJoin
+	if (join || !s.sess.resumes(label, f.body)) && s.whiteRefused(host, join, ks) {
+		return false
+	}
+	up, down = s.meterWhite(host, join, up, down, ks)
+	if join {
+		s.join(label, host, f.body, up, down, ks) // one leg of a bond (bond.go)
+	} else {
+		s.open(ctx, label, f.body, up, down, ks)
+	}
+	return true
+}
+
+// opened is a stream's first frame.
+type opened struct {
+	typ  byte
+	body []byte
+	err  error
+}
+
+// firstFrame reads the frame that says what the stream is for; false when none
+// that does so came.
+func (s *Server) firstFrame(ctx context.Context, up io.Reader, down io.Writer) (opened, bool) {
 	WritePad(down) // vary the size of the first record the client sees
 
 	// Read the OPEN frame, but never let a client that authenticated yet never
 	// opens hold the stream: bound the wait. Returning resets the stream, which
 	// unblocks the read goroutine.
-	type opened struct {
-		typ  byte
-		body []byte
-		err  error
-	}
 	ch := make(chan opened, 1)
 	go func() {
 		var buf []byte
@@ -321,28 +349,25 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 	case f = <-ch:
 	case <-time.After(openWait()):
 		s.Metrics.openTimeout()
-		return
+		return f, false
 	case <-ctx.Done():
+		return f, false
+	}
+	return f, f.err == nil && (f.typ == FrameJoin || f.typ == FrameOpen && len(f.body) >= 2)
+}
+
+// open serves the flow an OPEN frame asks for.
+func (s *Server) open(ctx context.Context, label string, body []byte, up io.ReadCloser, down io.Writer, ks *keyStat) {
+	if body[0] == NetResume {
+		s.resume(ctx, body[1:], label, up, down, ks)
 		return
 	}
-	up, down = s.meterWhite(host, f.err == nil && f.typ == FrameJoin, up, down, ks)
-	if f.err == nil && f.typ == FrameJoin {
-		s.join(label, host, f.body, up, down, ks) // one leg of a bond (bond.go)
-		return
-	}
-	if f.err != nil || f.typ != FrameOpen || len(f.body) < 2 {
-		return
-	}
-	if f.body[0] == NetResume {
-		s.resume(ctx, f.body[1:], label, up, down, ks)
-		return
-	}
-	addr, rest, err := ParseAddr(f.body[1:])
+	addr, rest, err := ParseAddr(body[1:])
 	if err != nil {
 		return
 	}
 
-	switch f.body[0] {
+	switch body[0] {
 	case NetTCP:
 		if sid, ok := ParseSessionExt(rest); ok && s.ResumeGrace > 0 {
 			s.tcpSession(ctx, addr, sessKey{label, sid}, up, down, ks)

@@ -3,6 +3,7 @@ package kilvater
 import (
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync/atomic"
 )
@@ -47,6 +48,43 @@ func (s *Server) whiteHost(host string, bond bool) bool {
 	}
 	when, ok := (*hosts)[strings.ToLower(host)]
 	return ok && (when == WhiteAlways || bond)
+}
+
+// SetWhiteBlocked replaces the keys (by label) that may not use the metered
+// entrances: a stream that asks for one is reset, as on a path that broke, and
+// the client goes on by its other entrances. Flows already open live on, across
+// a RESUME too, and are counted. Safe on a nil *Metrics.
+func (m *Metrics) SetWhiteBlocked(labels map[string]bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.whiteOff = labels
+	m.whiteBlocked.Store(int64(len(labels)))
+	for label, ks := range m.keys {
+		ks.whiteOff.Store(labels[label])
+	}
+}
+
+// whiteRefused tells whether the key may not have a new stream at this
+// entrance, and counts it.
+func (s *Server) whiteRefused(host string, bond bool, ks *keyStat) bool {
+	if ks == nil || !ks.whiteOff.Load() || !s.whiteHost(host, bond) {
+		return false
+	}
+	s.Metrics.whiteRefused.Add(1)
+	return true
+}
+
+// refuseWhiteEarly aborts the request of a key that may not use this entrance
+// before it is answered: a client takes a 200 for the entrance's word that it
+// serves, and a bond then keeps its datagrams on that leg. What the stream is
+// for is not known yet, so a key with a flow to resume is let on to frames.
+func (s *Server) refuseWhiteEarly(host, label string, ks *keyStat) {
+	if !s.sess.hasKey(label) && s.whiteRefused(host, false, ks) {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // meterWhite wraps a stream's two directions in the key's white counters if it

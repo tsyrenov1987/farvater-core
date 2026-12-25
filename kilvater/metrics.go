@@ -34,6 +34,8 @@ type Metrics struct {
 	keys map[string]*keyStat
 	// rates are the per-key speed limits from SetKeyRates, by label.
 	rates map[string]int64
+	// whiteOff are the labels from SetWhiteBlocked.
+	whiteOff map[string]bool
 	// fails counts refused v2 tags by claimed key id and reason. The id in a
 	// refused tag is unverified, so a scanner could mint endless ids: past
 	// maxFailLabels distinct ids the rest fold into key="other".
@@ -62,6 +64,8 @@ type Metrics struct {
 	upBytes       atomic.Int64
 	downBytes     atomic.Int64
 	whiteHosts    atomic.Int64
+	whiteBlocked  atomic.Int64
+	whiteRefused  atomic.Int64
 
 	verifier *Verifier
 }
@@ -78,6 +82,8 @@ type keyStat struct {
 	// Of the traffic, what came through a metered entrance (whitemeter.go):
 	// frame bytes on the stream, so a bond's repeated chunks count each time.
 	whiteUp, whiteDown atomic.Int64
+	// The key may not use a metered entrance now (SetWhiteBlocked).
+	whiteOff atomic.Bool
 
 	winMu    sync.Mutex
 	winStart time.Time // when the current volume window began
@@ -153,6 +159,7 @@ func (m *Metrics) stat(label string) *keyStat {
 	if ks == nil {
 		ks = &keyStat{m: m}
 		ks.pace.set(m.rates[label])
+		ks.whiteOff.Store(m.whiteOff[label])
 		m.keys[label] = ks
 	}
 	return ks
@@ -428,6 +435,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_up_bytes_total", "counter", "payload bytes from clients to targets", m.upBytes.Load()},
 		{"kilvater_down_bytes_total", "counter", "payload bytes from targets to clients", m.downBytes.Load()},
 		{"kilvater_white_hosts", "gauge", "metered CDN entrances loaded; 0 means kilvater_key_white_* counts nothing", m.whiteHosts.Load()},
+		{"kilvater_white_blocked_keys", "gauge", "keys loaded from -white-block-file", m.whiteBlocked.Load()},
+		{"kilvater_white_refused_total", "counter", "streams refused at a metered entrance: the key is in -white-block-file", m.whiteRefused.Load()},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", s.name, s.help, s.name, s.typ, s.name, s.val)
 	}

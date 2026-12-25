@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -50,5 +51,58 @@ func TestInstallWhiteHostsBrokenFile(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if n := srv.WhiteHostCount(); n != 1 {
 		t.Fatal(n)
+	}
+}
+
+func TestReadWhiteBlocked(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "b")
+	if k, err := readWhiteBlocked(p); err != nil || len(k) != 0 {
+		t.Fatal("a missing file must block no one", k, err)
+	}
+	os.WriteFile(p, []byte("# c\n0123456789abcdef # why\n\n"), 0o600)
+	if k, err := readWhiteBlocked(p); err != nil || len(k) != 1 || !k["0123456789abcdef"] {
+		t.Fatal(k, err)
+	}
+	os.WriteFile(p, []byte("nothex\n"), 0o600)
+	if _, err := readWhiteBlocked(p); err == nil {
+		t.Fatal("a bad line passed")
+	}
+}
+
+// No file, and a file that does not read, block no one; a list in force stays
+// when the file breaks and goes when the file does.
+func TestInstallWhiteBlockedBrokenFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "b")
+	keys := func(m *kilvater.Metrics) string {
+		var b strings.Builder
+		m.WritePrometheus(&b)
+		_, v, _ := strings.Cut(b.String(), "\nkilvater_white_blocked_keys ")
+		v, _, _ = strings.Cut(v, "\n")
+		return v
+	}
+	hup := func() {
+		syscall.Kill(os.Getpid(), syscall.SIGHUP)
+		time.Sleep(200 * time.Millisecond)
+	}
+	os.WriteFile(p, []byte("nothex\n"), 0o600)
+	m := kilvater.NewMetrics(nil)
+	installWhiteBlocked(p, m)
+	if n := keys(m); n != "0" {
+		t.Fatal("a broken file at the start blocked", n)
+	}
+	os.WriteFile(p, []byte("0123456789abcdef\n"), 0o600)
+	hup()
+	if n := keys(m); n != "1" {
+		t.Fatal("the list did not load", n)
+	}
+	os.WriteFile(p, []byte("nothex\n"), 0o600)
+	hup()
+	if n := keys(m); n != "1" {
+		t.Fatal("a broken file changed the list", n)
+	}
+	os.Remove(p)
+	hup()
+	if n := keys(m); n != "0" {
+		t.Fatal("a missing file must block no one", n)
 	}
 }

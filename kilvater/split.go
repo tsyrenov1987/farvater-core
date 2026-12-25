@@ -385,6 +385,7 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
+		s.refuseWhiteEarly(r.Host, ss.label, ks)
 		h := w.Header()
 		h.Set("Content-Type", "text/event-stream")
 		h.Set("Cache-Control", "no-store")
@@ -402,7 +403,9 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		ka := newKeepalive(sealed, s.splitKeepaliveFor(r.Host))
 		defer ka.stop()
 		up := io.NopCloser(NewSealReader(ss.pr, ss.key, ss.sid, SealUp))
-		s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, ka, ks)
+		if !s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, ka, ks) {
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 

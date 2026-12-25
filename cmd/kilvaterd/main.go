@@ -54,6 +54,7 @@ func main() {
 	denyDst := flag.String("deny-dst", "", "comma-separated addresses or prefixes (the sister nodes) clients may reach only on -self-ports; the server's own addresses are always in the list")
 	keyRateFile := flag.String("key-rate-file", "/etc/kilvaterd/key-rate.txt", "per-key speed limits, one \"kid rate\" line each (rate like 5mbit, each direction), '#' comments (reloaded on SIGHUP); a missing file limits no one; empty disables")
 	whiteHostsFile := flag.String("white-hosts-file", "/etc/kilvaterd/white-hosts.txt", "hosts of the paid CDN entrances, one per line, \"host bond\" for a host that is one only as a leg of a bond, '#' comments (reloaded on SIGHUP); their bytes are also counted apart in kilvater_key_white_*; a missing file counts none; empty disables")
+	whiteBlockFile := flag.String("white-block-file", "/etc/kilvaterd/white-block.txt", "v2 key ids that may not use the hosts of -white-hosts-file now, one per line, '#' comments (reloaded on SIGHUP): a new stream there is reset, open ones live on; every other host serves them as before; a missing file blocks no one; empty disables")
 	denyDstFile := flag.String("deny-dst-file", "", "more -deny-dst addresses or prefixes, one per line, '#' comments (reloaded on SIGHUP); a missing file adds nothing")
 	selfPorts := flag.String("self-ports", "80,443", "target ports left open on the server's own addresses and on -deny-dst")
 	denyPorts := flag.String("deny-ports", "25", "target ports no client may reach, comma-separated; empty allows all")
@@ -186,6 +187,9 @@ func main() {
 	}
 	if *whiteHostsFile != "" {
 		installWhiteHosts(*whiteHostsFile, srv)
+	}
+	if *whiteBlockFile != "" {
+		installWhiteBlocked(*whiteBlockFile, metrics)
 	}
 	if srv.SelfPorts, err = parsePorts(*selfPorts); err != nil {
 		log.Fatalf("-self-ports: %v", err)

@@ -412,6 +412,22 @@ func (t *sessions) get(key sessKey) *session {
 	return t.m[key]
 }
 
+// hasKey tells whether the key has a session a client may come back to.
+func (t *sessions) hasKey(label string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.keys[label] != nil
+}
+
+// resumes tells whether an OPEN's body asks for a session of label that is
+// still here.
+func (t *sessions) resumes(label string, body []byte) bool {
+	if len(body) < 1+SessionIDLen || body[0] != NetResume {
+		return false
+	}
+	return t.get(sessKey{label, SessionID(body[1 : 1+SessionIDLen])}) != nil
+}
+
 // readRemote moves the target's bytes into the buffer for as long as the
 // session lives, attached or not, and stops while the buffer is full: the
 // target is then held back by TCP, as it would be by a slow client.

@@ -138,6 +138,122 @@ func TestKilvaterSplitWhiteMeter(t *testing.T) {
 	}
 }
 
+// A key kept off a metered host: its new flow there must end as a path that
+// broke (the client then takes another one), not as a target that closed. One
+// open before the block lives on, and with the block gone the host serves again.
+func TestKilvaterWhiteBlocked(t *testing.T) {
+	for _, mode := range []string{"", "split"} {
+		var master kilvater.Key
+		rand.Read(master[:])
+		id := kilvater.KeyIDFor(master, []byte("block"))
+		k := kilvater.DeriveKey(master, id)
+		spec := kilTestSpec(hex.EncodeToString(k[:]))
+		spec.KeyID = id.String()
+		spec.Mode = mode
+		v := kilvater.NewVerifierConfig(kilvater.VerifierConfig{Master: &master})
+		srv := &kilvater.Server{Verifier: v, Metrics: kilvater.NewMetrics(v), Decoy: http.HandlerFunc(kilDecoy), AllowPrivate: true}
+		srv.SetWhiteHosts(kilvater.WhiteHosts{"kv.test": kilvater.WhiteAlways})
+		w, err := newKilWire(spec, splitDial(t, srv))
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused := func() (Outcome, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s, err := w.Dial(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s.Run(ctx, Target{Host: "127.0.0.1", Port: echoTCP(t)}, []byte("hello "), make(chan []byte), io.Discard, nopMeter{})
+		}
+		finish := flowEchoOver(t, w)
+		srv.Metrics.SetWhiteBlocked(map[string]bool{id.String(): true})
+		if o, err := refused(); o != OutcomeError {
+			t.Errorf("mode %q: refused flow ended %v (%v), want an error", mode, o, err)
+		}
+		if o, _ := finish(); o == OutcomeError {
+			t.Errorf("mode %q: the flow open before the block broke", mode)
+		}
+		srv.SetWhiteHosts(kilvater.WhiteHosts{"other.test": kilvater.WhiteAlways})
+		flowEchoOver(t, w)() // blocked, but the host is not a metered one
+		srv.SetWhiteHosts(kilvater.WhiteHosts{"kv.test": kilvater.WhiteAlways})
+		srv.Metrics.SetWhiteBlocked(nil)
+		flowEchoOver(t, w)()
+		w.Close()
+	}
+}
+
+// The flows of a key open before its block outlive a cut connection: a RESUME
+// of a live session is served at the entrance that refuses the key's new flows.
+func TestKilvaterWhiteBlockedResume(t *testing.T) {
+	for _, mode := range []string{"", "split"} {
+		lab, spec := newKilLab(t, 5*time.Second)
+		spec.Mode = mode
+		lab.srv.Metrics = kilvater.NewMetrics(lab.srv.Verifier)
+		lab.srv.SetWhiteHosts(kilvater.WhiteHosts{"kv.test": kilvater.WhiteAlways})
+		w, err := newKilWire(spec, lab.dial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := startKilFlow(t, w)
+		f.expect(t, "hello ")
+		lab.srv.Metrics.SetWhiteBlocked(map[string]bool{spec.KeyID: true})
+		lab.cut()
+		f.up <- []byte("after the cut")
+		f.expect(t, "after the cut")
+		n := startKilFlow(t, w)
+		if err := <-n.ended; err == nil || n.out != OutcomeError {
+			t.Errorf("mode %q: a new flow ended %v (%v), want an error", mode, n.out, err)
+		}
+		close(f.up)
+		go io.Copy(io.Discard, f.pr)
+		<-f.ended
+		w.Close()
+	}
+}
+
+// UDP over a bond whose first leg is at an entrance refused to the key goes by
+// the next leg: the refusal comes before the 200 a client takes for a yes.
+func TestBondPacketWhiteBlocked(t *testing.T) {
+	for _, mode := range []string{"", "split"} {
+		lab, spec := newKilLab(t, 5*time.Second)
+		spec.Mode = mode
+		relay := spec
+		relay.Host, relay.SNI = "relay.test", "relay.test"
+		lab.srv.Metrics = kilvater.NewMetrics(lab.srv.Verifier)
+		lab.srv.SetWhiteHosts(kilvater.WhiteHosts{"kv.test": kilvater.WhiteAlways})
+		lab.srv.Metrics.SetWhiteBlocked(map[string]bool{spec.KeyID: true})
+		var legs []*kilWire
+		for _, sp := range []PathSpec{spec, relay} {
+			kw, err := newKilWire(sp, lab.dial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legs = append(legs, kw)
+		}
+		w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: legs, stats: make([]legCount, 2),
+			restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2)}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ps, err := w.DialPacket(ctx)
+		if err != nil {
+			t.Fatalf("mode %q: %v", mode, err)
+		}
+		echo := udpEcho(t)
+		if err := ps.WritePacket([]byte("ping"), Target{Host: "127.0.0.1", Port: echo.Port}); err != nil {
+			t.Fatal(err)
+		}
+		if p, _, err := ps.ReadPacket(); err != nil || !strings.HasSuffix(string(p), ":ping") {
+			t.Errorf("mode %q: answer %q (%v)", mode, p, err)
+		}
+		if w.resting(0) <= 0 || w.resting(1) > 0 {
+			t.Errorf("mode %q: resting %v %v, want the refused leg only", mode, w.resting(0), w.resting(1))
+		}
+		ps.Close()
+		cancel()
+		w.Close()
+	}
+}
+
 func TestKilvaterSplitModeParsed(t *testing.T) {
 	_, hexKey := kilTestKey(t)
 	s, err := ParseURI("kilvater://" + hexKey + "@kv.test:443/connect?mode=split#x")
