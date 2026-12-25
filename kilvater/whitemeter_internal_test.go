@@ -46,9 +46,10 @@ func TestWhiteMeterBondLeg(t *testing.T) {
 			s.frames(context.Background(), "k1.test", "l", upR, downW, ks)
 			downW.Close()
 		}()
-		go WriteFrame(upW, FrameJoin, body)
+		joined := make(chan struct{})
+		go func() { WriteFrame(upW, FrameJoin, body); close(joined) }()
 		c := NewBond()
-		go c.RunLeg(legPipe{downR, upW}, false)
+		go c.RunLeg(legPipe{downR, afterJoin{upW, joined}}, false)
 		go c.Write(bytes.Repeat([]byte("z"), size))
 		late := time.AfterFunc(5*time.Second, func() { c.Close() })
 		_, err := io.ReadFull(c, make([]byte, size))
@@ -150,5 +151,67 @@ func TestWhiteBlockRefusesOnlyItsLeg(t *testing.T) {
 	}
 	if up, down := ks.whiteUp.Load(), ks.whiteDown.Load(); up != 0 || down != 0 {
 		t.Errorf("counted %d up, %d down at a refused entrance", up, down)
+	}
+}
+
+// Under the block a flow comes back to a metered entrance only if one carried
+// it before: one that ran over the relay alone would spend there anew.
+func TestWhiteBlockedReturn(t *testing.T) {
+	for _, bond := range []bool{false, true} {
+		for _, from := range []string{"st7.test", "relay.test"} {
+			s := klServer()
+			s.ResumeGrace = 5 * time.Second
+			remote, peer := newHalfPipe()
+			s.Dial = func(context.Context, string, string) (net.Conn, error) { return remote, nil }
+			s.SetWhiteHosts(WhiteHosts{"st7.test": WhiteAlways})
+			label := "ret-" + from
+			ks, _ := s.Metrics.openStream(label, 0)
+			var sid SessionID
+			rand.Read(sid[:])
+			// stream sends one first frame and returns how it was served, once
+			// the server has the flow and the stream is cut.
+			stream := func(host string, typ byte, body []byte) bool {
+				upR, upW := io.Pipe()
+				downR, downW := io.Pipe()
+				res := make(chan bool, 1)
+				go func() { res <- s.frames(context.Background(), host, label, upR, downW, ks) }()
+				go io.Copy(io.Discard, downR)
+				go WriteFrame(upW, typ, body)
+				select {
+				case ok := <-res:
+					return ok
+				case <-time.After(300 * time.Millisecond): // served: cut it
+				}
+				upW.CloseWithError(io.ErrUnexpectedEOF)
+				downR.CloseWithError(io.ErrClosedPipe)
+				return <-res
+			}
+			first, back := FrameOpen, FrameOpen
+			var body, again []byte
+			if bond {
+				first, back = FrameJoin, FrameJoin
+				body, _ = AppendJoin(nil, sid, JoinCreate, NetTCP, "example.com:443")
+				again, _ = AppendJoin(nil, sid, 0, NetTCP, "example.com:443")
+			} else {
+				body, _ = AppendAddr([]byte{NetTCP}, "example.com:443")
+				body = AppendSessionExt(body, sid)
+				again = AppendResume(nil, sid, 0)
+			}
+			if !stream(from, first, body) {
+				t.Fatalf("bond=%v %s: refused with no block", bond, from)
+			}
+			s.Metrics.SetWhiteBlocked(map[string]bool{label: true})
+			paid := from == "st7.test"
+			if any := s.sess.anyWhite(label) || bonds.anyWhite(label); any != paid {
+				t.Errorf("bond=%v %s: a flow that may return: %v", bond, from, any)
+			}
+			if got := stream("st7.test", back, again); got != paid {
+				t.Errorf("bond=%v %s: return to the metered entrance served=%v", bond, from, got)
+			}
+			if !stream("relay.test", back, again) {
+				t.Errorf("bond=%v %s: return to the relay refused", bond, from)
+			}
+			peer.Close()
+		}
 	}
 }

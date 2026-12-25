@@ -279,6 +279,7 @@ type session struct {
 	window int
 	use    *keyUse
 	budget int64 // the key's ResumeMaxBytesPerKey; 0 is none
+	white  bool  // a metered entrance has carried it (carriedWhite); under sessions.mu
 
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -412,20 +413,35 @@ func (t *sessions) get(key sessKey) *session {
 	return t.m[key]
 }
 
-// hasKey tells whether the key has a session a client may come back to.
-func (t *sessions) hasKey(label string) bool {
+// markWhite notes that a metered entrance carries se.
+func (t *sessions) markWhite(se *session) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.keys[label] != nil
+	se.white = true
 }
 
-// resumes tells whether an OPEN's body asks for a session of label that is
-// still here.
-func (t *sessions) resumes(label string, body []byte) bool {
-	if len(body) < 1+SessionIDLen || body[0] != NetResume {
+// isWhite tells whether key's session is here and a metered entrance has
+// carried it.
+func (t *sessions) isWhite(key sessKey) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	se := t.m[key]
+	return se != nil && se.white
+}
+
+// anyWhite tells whether any session of label is such.
+func (t *sessions) anyWhite(label string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.keys[label] == nil {
 		return false
 	}
-	return t.get(sessKey{label, SessionID(body[1 : 1+SessionIDLen])}) != nil
+	for k, se := range t.m {
+		if k.label == label && se.white {
+			return true
+		}
+	}
+	return false
 }
 
 // readRemote moves the target's bytes into the buffer for as long as the

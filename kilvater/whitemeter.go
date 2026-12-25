@@ -51,9 +51,10 @@ func (s *Server) whiteHost(host string, bond bool) bool {
 }
 
 // SetWhiteBlocked replaces the keys (by label) that may not use the metered
-// entrances: a stream that asks for one is reset, as on a path that broke, and
-// the client goes on by its other entrances. Flows already open live on, across
-// a RESUME too, and are counted. Safe on a nil *Metrics.
+// entrances: a stream that asks for one is reset (behind a CDN the client may
+// see the edge's own 502 instead), and the client goes on by its other
+// entrances. Flows a metered entrance carried before live on, across a RESUME
+// or a bond leg's rejoin too, and are counted. Safe on a nil *Metrics.
 func (m *Metrics) SetWhiteBlocked(labels map[string]bool) {
 	if m == nil {
 		return
@@ -80,11 +81,30 @@ func (s *Server) whiteRefused(host string, bond bool, ks *keyStat) bool {
 // refuseWhiteEarly aborts the request of a key that may not use this entrance
 // before it is answered: a client takes a 200 for the entrance's word that it
 // serves, and a bond then keeps its datagrams on that leg. What the stream is
-// for is not known yet, so a key with a flow to resume is let on to frames.
+// for is not known yet, so a key with a flow that may come back here is let on
+// to frames.
 func (s *Server) refuseWhiteEarly(host, label string, ks *keyStat) {
-	if !s.sess.hasKey(label) && s.whiteRefused(host, false, ks) {
+	if ks == nil || !ks.whiteOff.Load() || s.sess.anyWhite(label) || bonds.anyWhite(label) {
+		return
+	}
+	if s.whiteRefused(host, false, ks) {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// carriedWhite tells whether the stream's first frame continues a flow that a
+// metered entrance has carried: refused, that flow would end, since under the
+// white lists there may be no other way back to it. A flow that only free
+// entrances carried is not let over to a metered one.
+func (s *Server) carriedWhite(label string, f opened) bool {
+	if f.typ == FrameJoin {
+		sid, _, _, _, err := ParseJoin(f.body)
+		return err == nil && bonds.isWhite(bondKey(label, sid))
+	}
+	if len(f.body) < 1+SessionIDLen || f.body[0] != NetResume {
+		return false
+	}
+	return s.sess.isWhite(sessKey{label, SessionID(f.body[1 : 1+SessionIDLen])})
 }
 
 // meterWhite wraps a stream's two directions in the key's white counters if it
@@ -94,6 +114,12 @@ func (s *Server) meterWhite(host string, bond bool, up io.ReadCloser, down io.Wr
 		return up, down
 	}
 	return &meteredReader{up, &ks.whiteUp}, &meteredWriter{down, &ks.whiteDown}
+}
+
+// isMetered tells whether a stream's upload comes through a metered entrance.
+func isMetered(up io.Reader) bool {
+	_, ok := up.(*meteredReader)
+	return ok
 }
 
 type meteredReader struct {

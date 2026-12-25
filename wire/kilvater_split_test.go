@@ -231,6 +231,8 @@ func TestBondPacketWhiteBlocked(t *testing.T) {
 			}
 			legs = append(legs, kw)
 		}
+		live := startKilFlow(t, legs[1]) // a flow of the key on the relay changes nothing
+		live.expect(t, "hello ")
 		w := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: legs, stats: make([]legCount, 2),
 			restTill: make([]atomic.Int64, 2), restFor: make([]atomic.Int64, 2)}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

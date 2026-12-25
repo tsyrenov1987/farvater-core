@@ -26,6 +26,7 @@ type srvBond struct {
 	ready chan struct{} // closed once the target is dialed (or failed)
 	ok    bool
 	legs  int
+	white bool // a metered entrance has carried a leg of it (carriedWhite)
 	idle  *time.Timer
 }
 
@@ -99,6 +100,33 @@ func (t *bondTable) drop(key string, sb *srvBond) bool {
 	return true
 }
 
+// isWhite tells whether the bond is here and a metered entrance has carried it.
+func (t *bondTable) isWhite(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sb := t.m[key]
+	return sb != nil && sb.white
+}
+
+// anyWhite tells whether any bond of label is such.
+func (t *bondTable) anyWhite(label string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.perKey[label] == 0 {
+		return false
+	}
+	for _, sb := range t.m {
+		if sb.label == label && sb.white {
+			return true
+		}
+	}
+	return false
+}
+
+func bondKey(label string, sid [SessionIDLen]byte) string {
+	return label + "/" + hex.EncodeToString(sid[:])
+}
+
 type legRW struct {
 	io.Reader
 	io.Writer
@@ -124,7 +152,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 		down.Write(CloseFrames(1))
 		return
 	}
-	key := label + "/" + hex.EncodeToString(sid[:])
+	key := bondKey(label, sid)
 
 	bonds.mu.Lock()
 	sb := bonds.m[key]
@@ -159,6 +187,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 		creator = true
 	}
 	sb.legs++
+	sb.white = sb.white || isMetered(up)
 	if sb.idle != nil {
 		sb.idle.Stop()
 		sb.idle = nil

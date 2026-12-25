@@ -311,7 +311,7 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 		return true
 	}
 	join := f.typ == FrameJoin
-	if (join || !s.sess.resumes(label, f.body)) && s.whiteRefused(host, join, ks) {
+	if !s.carriedWhite(label, f) && s.whiteRefused(host, join, ks) {
 		return false
 	}
 	up, down = s.meterWhite(host, join, up, down, ks)
@@ -399,6 +399,9 @@ func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io
 		return
 	}
 	se := s.sess.add(key, remote, s.resumeWindow(), s.ResumeMaxBytesPerKey)
+	if isMetered(up) {
+		s.sess.markWhite(se)
+	}
 	gen, upDone, err := se.attach(0)
 	if err != nil {
 		se.close()
@@ -428,6 +431,9 @@ func (s *Server) resume(ctx context.Context, body []byte, label string, up io.Re
 		s.sess.gone.Add(1)
 		down.Write(CloseFrames(CloseGone))
 		return
+	}
+	if isMetered(up) {
+		s.sess.markWhite(se)
 	}
 	s.sess.resumed.Add(1)
 	s.serve(ctx, se, gen, from, upDone, up, down, ks)
