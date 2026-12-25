@@ -87,6 +87,8 @@ func runDaemon() error {
 		logf("state folder: %v", err) // the folder is the access code's only guard
 		return err
 	}
+	u := newUpdater(updatableApp(), logf)
+	u.Recover()
 	if err := desktop.Off(); err != nil {
 		logf("clean up after the last run: %v", err)
 	}
@@ -96,7 +98,6 @@ func runDaemon() error {
 		logf("socket: %v", err)
 		return err
 	}
-	u := newUpdater(updatableApp(), logf)
 	go serve(l, desk{s, u}, newPeers(logf).admit, logf)
 	go u.Loop(context.Background())
 	logf("started, version %s", service.Version)

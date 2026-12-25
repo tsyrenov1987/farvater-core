@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	updaterName = "updater.exe"
+	UpdaterName = "updater.exe"
 	setupExt    = ".exe"
 )
 

@@ -45,6 +45,8 @@ type Status struct {
 	State   string `json:"state"`
 	Version string `json:"version,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Auto: this copy can update itself.
+	Auto bool `json:"auto"`
 	// Window: a window has talked to this service since it started. The
 	// process that put this version in place asks it.
 	Window bool `json:"window"`
@@ -73,9 +75,13 @@ type Updater struct {
 	next   *Manifest
 	window bool
 	err    string
+
+	checking sync.Mutex // held by the one Check at work; guards the rest
 	// late: the version that is not coming down, and since when.
 	late      string
 	lateSince time.Time
+	// blindSince: no manifest has been read since then.
+	blindSince time.Time
 }
 
 // New prepares the updater; Loop does the work.
@@ -100,23 +106,27 @@ func (u *Updater) SawWindow() {
 func (u *Updater) Status() Status {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	s := Status{OK: true, State: u.state, Window: u.window, Error: u.err}
+	s := Status{OK: true, State: u.state, Auto: u.enabled(), Window: u.window, Error: u.err}
 	if u.next != nil {
 		s.Version = u.next.Version
 	}
 	return s
 }
 
-func (u *Updater) set(state string, m *Manifest, err error) {
+// set also removes the downloads other than keep. It does nothing, and says
+// so, once the installing process has the job: only its end changes that.
+func (u *Updater) set(state string, m *Manifest, err error, keep string) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.state == Installing {
-		return // only the end of the installing process changes that
+		return false
 	}
 	u.state, u.next, u.err = state, m, ""
 	if err != nil {
 		u.err = err.Error()
 	}
+	u.clean(keep)
+	return true
 }
 
 // Loop looks for a newer version until ctx ends.
@@ -124,7 +134,6 @@ func (u *Updater) Loop(ctx context.Context) {
 	if !u.enabled() {
 		return
 	}
-	u.recover()
 	wait := firstCheck
 	for {
 		t := time.NewTimer(wait)
@@ -142,14 +151,15 @@ func (u *Updater) Loop(ctx context.Context) {
 	}
 }
 
-// recover hands an installation cut short (the power went) back to the
-// process that takes it back. When that process is still at work, the new one
-// finds its lock taken and leaves.
-func (u *Updater) recover() {
+// Recover hands an installation cut short (the power went) back to the
+// process that ends it. The service calls it as soon as its folder is locked:
+// what comes after may be what does not work in this version. When that
+// process is still at work, the new one finds its lock taken and leaves.
+func (u *Updater) Recover() {
 	if _, err := os.Stat(filepath.Join(u.c.Dir, jobFile)); err != nil {
 		return
 	}
-	wait, err := u.c.Start(filepath.Join(u.c.Dir, updaterName), RecoverCommand, u.c.Dir)
+	wait, err := u.c.Start(filepath.Join(u.c.Dir, UpdaterName), RecoverCommand, u.c.Dir)
 	if err != nil {
 		u.c.Logf("update: cannot finish the last one: %v", err)
 		return
@@ -157,42 +167,54 @@ func (u *Updater) recover() {
 	go func() { _ = wait() }()
 }
 
-// Check looks once, and downloads what it finds.
+// Check looks once, and downloads what it finds. Nil at once when another
+// Check is at it.
 func (u *Updater) Check(ctx context.Context) error {
+	if !u.enabled() || !u.checking.TryLock() {
+		return nil
+	}
+	defer u.checking.Unlock()
 	if u.Status().State == Installing {
 		return nil
 	}
 	m, err := u.manifest(ctx)
 	if err != nil {
+		if u.blindSince.IsZero() {
+			u.blindSince = time.Now()
+		}
+		if time.Since(u.blindSince) > giveUp && (u.Status().State == None || u.Status().State == Downloading) {
+			u.set(Failed, nil, err, "")
+		}
 		return err
 	}
+	u.blindSince = time.Time{}
 	f, ok := m.Files[u.c.Platform]
 	if !ok || !Newer(m.Version, u.c.Version) {
-		u.set(None, nil, nil)
-		u.clean("")
+		u.set(None, nil, nil, "")
 		return nil
 	}
-	if r := readResult(u.c.Dir); r != nil && !r.OK && r.Version == m.Version {
-		u.set(Failed, m, errors.New(r.Error))
-		u.clean("")
+	if r := readResult(u.c.Dir); r.bars(m.Version, f) {
+		u.set(Failed, m, errors.New(r.Error), "")
 		return nil
 	}
 	path := u.file(f)
-	u.clean(filepath.Base(path))
+	keep := filepath.Base(path)
 	if checkFile(path, f) == nil {
-		u.set(Ready, m, nil)
+		u.set(Ready, m, nil, keep)
 		return nil
 	}
+	state, why := Downloading, error(nil)
 	if u.overdue(m.Version, time.Now()) {
-		u.set(Failed, m, errors.New("it does not download"))
-	} else {
-		u.set(Downloading, m, nil)
+		state, why = Failed, errors.New("it does not download")
+	}
+	if !u.set(state, m, why, keep) {
+		return nil
 	}
 	var last error
 	for _, url := range f.URLs {
 		if last = u.download(ctx, url, path, f); last == nil {
 			u.c.Logf("update: %s is ready", m.Version)
-			u.set(Ready, m, nil)
+			u.set(Ready, m, nil, keep)
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -295,8 +317,10 @@ func (u *Updater) download(ctx context.Context, url, path string, f File) error 
 		flags |= os.O_APPEND
 	case resp.StatusCode == http.StatusOK:
 		have, flags = 0, flags|os.O_TRUNC
+	case resp.StatusCode == http.StatusPartialContent, resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		_ = os.Remove(part) // it does not go on from here: from the start next time
+		return fmt.Errorf("HTTP %d %q", resp.StatusCode, resp.Header.Get("Content-Range"))
 	default:
-		_ = os.Remove(part)
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	out, err := os.OpenFile(part, flags, 0o600)
@@ -378,7 +402,7 @@ func (u *Updater) hand(j job) error {
 	if err != nil {
 		return err
 	}
-	to := filepath.Join(u.c.Dir, updaterName)
+	to := filepath.Join(u.c.Dir, UpdaterName)
 	if err := copyFile(exe, to, 0o700); err != nil {
 		return err
 	}
@@ -443,7 +467,13 @@ func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path+".tmp", b, 0o600); err != nil {
+	f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	// On the disk before it takes the name: the power may go at any moment.
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)

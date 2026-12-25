@@ -176,6 +176,8 @@ func (handler) Execute(_ []string, r <-chan svc.ChangeRequest, st chan<- svc.Sta
 		logf("state folder: %v", err) // the folder is the access code's only guard
 		return true, 1
 	}
+	u := newUpdater(updatableApp(), logf)
+	u.Recover()
 	if err := desktop.Off(); err != nil && !os.IsNotExist(err) {
 		logf("clean up after the last run: %v", err)
 	}
@@ -185,7 +187,6 @@ func (handler) Execute(_ []string, r <-chan svc.ChangeRequest, st chan<- svc.Sta
 		logf("pipe: %v", err)
 		return true, 2
 	}
-	u := newUpdater(updatableApp(), logf)
 	go serve(l, desk{s, u}, newPeers(logf).admit, logf)
 	go u.Loop(context.Background())
 	logf("started, version %s", service.Version)

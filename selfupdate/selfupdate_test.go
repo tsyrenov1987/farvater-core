@@ -89,11 +89,16 @@ type site struct {
 	body     []byte
 	cut      int // bytes after which the first download breaks
 	ranges   []string
+	busy     bool
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/manifest" {
 		_, _ = w.Write([]byte(s.manifest))
+		return
+	}
+	if s.busy {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	s.ranges = append(s.ranges, r.Header.Get("Range"))
@@ -245,7 +250,7 @@ func (f *fake) say(s string)                 { f.calls = append(f.calls, s) }
 func (f *fake) Prepare(string, string) error { f.say("prepare"); return f.prepare }
 func (f *fake) Windows() []int               { return f.windows }
 func (f *fake) Install(string) error         { f.say("install"); return f.install }
-func (f *fake) Open(who []int) int           { f.say("open"); return len(who) }
+func (f *fake) Open(who []int) (int, error)  { f.say("open"); return len(who), nil }
 func (f *fake) Ask() (string, Status, error) { return f.version, Status{Window: f.comes}, nil }
 func (f *fake) Restore() error               { f.say("restore"); return f.restore }
 func (f *fake) Clean()                       { f.say("clean") }
@@ -268,6 +273,8 @@ func TestRun(t *testing.T) {
 		"installer failed":     {fake{install: boom}, preparing, "prepare install restore open clean", false, false},
 		"old service answers":  {fake{version: "1.0.49"}, preparing, "prepare install restore open clean", false, false},
 		"window does not come": {fake{version: "1.0.50", windows: []int{1}}, preparing, "prepare install open restore open clean", false, false},
+		"cut short, checked":   {fake{version: "1.0.50"}, checking, "open clean", true, false},
+		"cut short, and bad":   {fake{version: "1.0.49"}, checking, "restore open clean", false, false},
 		"cut short":            {fake{}, installing, "restore open clean", false, false},
 		"cannot be taken back": {fake{install: boom, restore: boom}, preparing, "prepare install restore", false, true},
 	} {
@@ -288,6 +295,81 @@ func TestRun(t *testing.T) {
 				t.Errorf("job left: %v", err == nil)
 			}
 		})
+	}
+}
+
+func TestWhatBarsAVersion(t *testing.T) {
+	f, other := fileOf([]byte("x"), "u"), fileOf([]byte("y"), "u")
+	boom := errors.New("boom")
+	for name, c := range map[string]struct {
+		phase string
+		why   error
+		f     File
+		bars  bool
+	}{
+		"no room":            {preparing, boom, f, false},
+		"power went":         {installing, errCut, f, false},
+		"did not work":       {installing, boom, f, true},
+		"another build":      {checking, boom, other, false},
+		"put in place, fine": {checking, nil, f, false},
+	} {
+		r := resultOf(job{Version: "1.0.50", Want: f, Phase: c.phase}, c.why)
+		if r.bars("1.0.50", c.f) != c.bars {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+func TestManifestNeverRead(t *testing.T) {
+	u, s, _ := newTest(t, "1.0.50", []byte("x"))
+	good := s.manifest
+	s.manifest = "not one"
+	if err := u.Check(context.Background()); err == nil || u.Status().State != None {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+	u.blindSince = u.blindSince.Add(-giveUp - time.Minute)
+	if err := u.Check(context.Background()); err == nil || u.Status().State != Failed || u.Status().Version != "" {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+	s.manifest = good
+	if err := u.Check(context.Background()); err != nil || u.Status().State != Ready || !u.Status().Auto {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+}
+
+// What is being installed is not touched by a Check begun before it.
+func TestCheckLeavesTheInstallerAlone(t *testing.T) {
+	u, _, _ := newTest(t, "1.0.50", []byte("x"))
+	if err := u.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	u.state = Installing
+	if u.set(None, nil, nil, "") || u.Status().State != Installing {
+		t.Fatal("changed")
+	}
+	if left, _ := filepath.Glob(filepath.Join(u.c.Dir, "setup-*")); len(left) != 1 {
+		t.Fatalf("left %q", left)
+	}
+	u.checking.Lock() // one at a time
+	u.state = Ready
+	if err := u.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBusySiteKeepsThePart(t *testing.T) {
+	u, s, _ := newTest(t, "1.0.50", []byte("x"))
+	s.busy = true
+	f := fileOf([]byte("0123456789"), "")
+	path := u.file(f)
+	_ = os.MkdirAll(u.c.Dir, 0o700)
+	_ = os.WriteFile(path+".part", []byte("01234"), 0o600)
+	url := strings.TrimSuffix(u.spec.urls[0], "/manifest") + "/f"
+	if err := u.download(context.Background(), url, path, f); err == nil {
+		t.Fatal("taken")
+	}
+	if b, _ := os.ReadFile(path + ".part"); string(b) != "01234" {
+		t.Fatalf("part %q", b)
 	}
 }
 

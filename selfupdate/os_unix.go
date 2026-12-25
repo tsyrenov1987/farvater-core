@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	updaterName = "updater"
+	UpdaterName = "updater"
 	setupExt    = ".dmg"
 )
 

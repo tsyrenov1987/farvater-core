@@ -177,6 +177,9 @@ func (m *machine) closeWindows() {
 	}
 }
 
+// Install: each step is a rename or a whole new file, and Prepare has seen the
+// new service run, so after a power cut there is one to start and to call
+// Recover.
 func (m *machine) Install(string) error {
 	m.closeWindows()
 	if err := os.Rename(m.app, m.kept); err != nil {
@@ -188,17 +191,20 @@ func (m *machine) Install(string) error {
 	return command(m.freshSvc, "install", m.app)
 }
 
-func (m *machine) Open(who []int) int {
-	n := 0
+func (m *machine) Open(who []int) (n int, failed error) {
 	for _, uid := range who {
 		id := strconv.Itoa(uid)
 		if err := command("/bin/launchctl", "asuser", id, "/usr/bin/sudo", "-n", "-u", "#"+id, "/usr/bin/open", m.app); err != nil {
 			m.logf("update: the window of user %d: %v", uid, err)
+			// Whoever has the Dock is still signed in.
+			if command("/usr/bin/pgrep", "-u", id, "-x", "Dock") == nil {
+				failed = err
+			}
 			continue
 		}
 		n++
 	}
-	return n
+	return n, failed
 }
 
 func (m *machine) Ask() (string, selfupdate.Status, error) { return askService() }

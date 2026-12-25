@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -140,22 +143,30 @@ func (m *machine) closeWindows() {
 func (m *machine) Install(file string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	// Until Clean, should this process not live to see the end of it.
+	if err := atBoot(filepath.Join(updateDir, bootFile)); err != nil {
+		m.logf("update: no way back at the next start of Windows: %v", err)
+	}
 	c := exec.CommandContext(ctx, file, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG="+filepath.Join(updateDir, "setup.log"))
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return c.Run()
 }
 
 // Open starts the window in the sessions, as the person signed in there.
-func (m *machine) Open(who []int) int {
-	n := 0
+func (m *machine) Open(who []int) (n int, failed error) {
 	for _, id := range who {
-		if err := m.open(uint32(id)); err != nil {
-			m.logf("update: the window of session %d: %v", id, err)
+		err := m.open(uint32(id))
+		if err == nil {
+			n++
 			continue
 		}
-		n++
+		m.logf("update: the window of session %d: %v", id, err)
+		// Those who have signed out in the meantime are nobody to open it for.
+		if !errors.Is(err, windows.ERROR_NO_TOKEN) && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_CTX_WINSTATION_NOT_FOUND) {
+			failed = err
+		}
 	}
-	return n
+	return n, failed
 }
 
 func (m *machine) open(session uint32) error {
@@ -186,7 +197,7 @@ func (m *machine) open(session uint32) error {
 	si.Cb = uint32(unsafe.Sizeof(si))
 	var pi windows.ProcessInformation
 	if err := windows.CreateProcessAsUser(t, app, line, nil, nil, false, windows.CREATE_UNICODE_ENVIRONMENT, env, dir, &si, &pi); err != nil {
-		return err
+		return fmt.Errorf("%s: %v", windowExe, err) // not %w: a program not found is no person signed out
 	}
 	windows.CloseHandle(pi.Thread)
 	windows.CloseHandle(pi.Process)
@@ -221,7 +232,60 @@ func (m *machine) Restore() error {
 	return nil
 }
 
-func (m *machine) Clean() { _ = os.RemoveAll(m.kept) }
+func (m *machine) Clean() {
+	_ = os.RemoveAll(m.kept)
+	if p := filepath.Join(updateDir, bootFile); os.Remove(p) == nil {
+		if out, err := schtasks("/Delete", "/F", "/TN", bootTask); err != nil {
+			m.logf("update: the task stays: %v %s", err, out)
+		}
+	}
+}
+
+const (
+	bootTask = "Farvater update"
+	bootFile = "at-boot.xml" // while it is there, so is the task
+)
+
+// atBoot has Windows itself run RecoverCommand when it starts: the installer
+// is not done in one step, and a new service that does not start calls nobody.
+func atBoot(file string) error {
+	var esc bytes.Buffer
+	xmlText := func(s string) string {
+		esc.Reset()
+		_ = xml.EscapeText(&esc, []byte(s))
+		return esc.String()
+	}
+	task := `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+<Principals><Principal id="System"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT30M</ExecutionTimeLimit></Settings>
+<Actions Context="System"><Exec><Command>` + xmlText(filepath.Join(updateDir, selfupdate.UpdaterName)) + `</Command><Arguments>` +
+		xmlText(selfupdate.RecoverCommand+` "`+updateDir+`"`) + `</Arguments></Exec></Actions>
+</Task>`
+	b := []byte{0xff, 0xfe}
+	for _, c := range utf16.Encode([]rune(task)) {
+		b = append(b, byte(c), byte(c>>8))
+	}
+	if err := os.WriteFile(file, b, 0o600); err != nil {
+		return err
+	}
+	if out, err := schtasks("/Create", "/F", "/TN", bootTask, "/XML", file); err != nil {
+		return fmt.Errorf("%v %s", err, out)
+	}
+	return nil
+}
+
+func schtasks(args ...string) (string, error) {
+	dir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return "", err
+	}
+	c := exec.Command(filepath.Join(dir, "schtasks.exe"), args...)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := c.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
 
 // stopService stops it if it is there and runs.
 func stopService() error {

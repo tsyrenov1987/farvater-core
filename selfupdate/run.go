@@ -25,6 +25,7 @@ const (
 const (
 	preparing  = "preparing"
 	installing = "installing"
+	checking   = "checking" // the new version is in place; is it healthy?
 )
 
 type job struct {
@@ -39,8 +40,30 @@ type job struct {
 
 type result struct {
 	Version string `json:"version"`
+	SHA256  string `json:"sha256,omitempty"`
 	OK      bool   `json:"ok"`
 	Error   string `json:"error,omitempty"`
+	// Again: it says nothing against the version (no room on the disk, the
+	// power went), which is offered again.
+	Again bool `json:"again,omitempty"`
+}
+
+// bars tells whether f was put in place here and did not work.
+func (r *result) bars(version string, f File) bool {
+	return r != nil && !r.OK && !r.Again && r.Version == version && (r.SHA256 == "" || r.SHA256 == f.SHA256)
+}
+
+// errCut: the power went, or the installing process was ended. Whether the
+// version works was not learnt.
+var errCut = errors.New("the installation was cut short")
+
+func resultOf(j job, why error) result {
+	r := result{Version: j.Version, SHA256: j.Want.SHA256, OK: why == nil}
+	if why != nil {
+		r.Error = why.Error()
+		r.Again = j.Phase == preparing || errors.Is(why, errCut)
+	}
+	return r
 }
 
 func readResult(dir string) *result {
@@ -59,10 +82,13 @@ type Machine interface {
 	Prepare(file, version string) error
 	// Windows lists whose windows are open: sessions on Windows, user ids on a Mac.
 	Windows() []int
-	// Install replaces the app and starts the new service.
+	// Install replaces the app and starts the new service. Should this process
+	// end on the way, the next start of the system must run RecoverCommand
+	// even where the new service does not start.
 	Install(file string) error
-	// Open starts the app's window for each of who and says how many it started.
-	Open(who []int) int
+	// Open starts the app's window for each of who and says how many it
+	// started; the error is of one still signed in whose window did not start.
+	Open(who []int) (int, error)
 	// Ask reads the running service's version and updater status.
 	Ask() (version string, st Status, err error)
 	// Restore puts back what Prepare kept and starts the old service. It may
@@ -80,10 +106,10 @@ var (
 
 // Run does the job in dir. Nil also when another process is doing it.
 func Run(dir string, machine func(app string) Machine, logf func(string, ...any)) error {
-	return locked(dir, func(j job) error {
+	return locked(dir, logf, func(j job) error {
 		m := machine(j.App)
 		if j.Phase != preparing {
-			return takeBack(dir, j, m, errors.New("the installation was cut short"), logf)
+			return resume(dir, j, m, logf)
 		}
 		logf("update %s -> %s", j.From, j.Version)
 		err := checkFile(j.File, j.Want)
@@ -95,11 +121,16 @@ func Run(dir string, machine func(app string) Machine, logf func(string, ...any)
 		}
 		j.Windows, j.Phase = m.Windows(), installing
 		if err := writeJSON(filepath.Join(dir, jobFile), j); err != nil {
+			j.Phase = preparing
 			return finish(dir, j, m, err, logf)
 		}
 		if err = m.Install(j.File); err != nil {
 			err = fmt.Errorf("install: %w", err)
 		} else {
+			j.Phase = checking
+			if err := writeJSON(filepath.Join(dir, jobFile), j); err != nil {
+				logf("update: %v", err) // cut short now, it would be taken back
+			}
 			err = healthy(j, m)
 		}
 		if err != nil {
@@ -111,19 +142,32 @@ func Run(dir string, machine func(app string) Machine, logf func(string, ...any)
 
 // Recover ends a job no process is doing any more.
 func Recover(dir string, machine func(app string) Machine, logf func(string, ...any)) error {
-	return locked(dir, func(j job) error {
+	return locked(dir, logf, func(j job) error {
 		m := machine(j.App)
 		if j.Phase == preparing {
 			// Nothing was changed: the version is offered again.
 			m.Clean()
 			return os.Remove(filepath.Join(dir, jobFile))
 		}
-		return takeBack(dir, j, m, errors.New("the installation was cut short"), logf)
+		return resume(dir, j, m, logf)
 	})
 }
 
+// resume goes on with a job cut short after the app was touched. A version
+// wholly in place stays if it works.
+func resume(dir string, j job, m Machine, logf func(string, ...any)) error {
+	if j.Phase != checking {
+		return takeBack(dir, j, m, errCut, logf)
+	}
+	logf("update %s: cut short while being checked, checking again", j.Version)
+	if err := healthy(j, m); err != nil {
+		return takeBack(dir, j, m, fmt.Errorf("%w: %v", errCut, err), logf)
+	}
+	return finish(dir, j, m, nil, logf)
+}
+
 // locked reads the job once this process alone may do it.
-func locked(dir string, do func(job) error) error {
+func locked(dir string, logf func(string, ...any), do func(job) error) error {
 	release, err := lock(filepath.Join(dir, lockFile))
 	if err != nil {
 		return nil // another process has it
@@ -138,6 +182,7 @@ func locked(dir string, do func(job) error) error {
 	}
 	var j job
 	if err := json.Unmarshal(b, &j); err != nil {
+		logf("update: the job cannot be read: %v", err)
 		_ = os.Remove(filepath.Join(dir, jobFile))
 		return err
 	}
@@ -156,7 +201,10 @@ func healthy(j job, m Machine) error {
 	}); err != nil {
 		return fmt.Errorf("the new service: %w", err)
 	}
-	if m.Open(j.Windows) == 0 {
+	if n, err := m.Open(j.Windows); n == 0 {
+		if err != nil {
+			return fmt.Errorf("the new window does not start: %w", err)
+		}
 		return nil // nobody's window to judge by
 	}
 	if err := until(windowWait, func() error {
@@ -185,21 +233,18 @@ func until(limit time.Duration, try func() error) error {
 func takeBack(dir string, j job, m Machine, why error, logf func(string, ...any)) error {
 	logf("update %s: %v; going back to %s", j.Version, why, j.From)
 	// The result first: the old service reads it when it starts.
-	_ = writeJSON(filepath.Join(dir, resultFile), result{Version: j.Version, Error: why.Error()})
+	_ = writeJSON(filepath.Join(dir, resultFile), resultOf(j, why))
 	if err := m.Restore(); err != nil {
 		// The job and the kept copy stay: the next start tries again.
 		logf("update: going back failed: %v", err)
 		return err
 	}
-	m.Open(j.Windows)
+	_, _ = m.Open(j.Windows)
 	return finish(dir, j, m, why, logf)
 }
 
 func finish(dir string, j job, m Machine, why error, logf func(string, ...any)) error {
-	r := result{Version: j.Version, OK: why == nil}
-	if why != nil {
-		r.Error = why.Error()
-	}
+	r := resultOf(j, why)
 	logf("update %s: done, ok=%v %s", j.Version, r.OK, r.Error)
 	err := writeJSON(filepath.Join(dir, resultFile), r)
 	_ = os.Remove(filepath.Join(dir, jobFile))
