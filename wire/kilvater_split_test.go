@@ -106,8 +106,8 @@ func TestKilvaterSplitV2Flow(t *testing.T) {
 	flowEchoOver(t, w)
 }
 
-// The bytes of a split flow through a metered host are counted apart: the
-// downlink as sent, the uplink without the edge's per-piece request overhead.
+// The bytes of a split flow through a metered host are counted apart, both
+// ways, without the seal and the edge's per-piece requests.
 func TestKilvaterSplitWhiteMeter(t *testing.T) {
 	for _, host := range []string{"kv.test", "other.test"} {
 		var master kilvater.Key
