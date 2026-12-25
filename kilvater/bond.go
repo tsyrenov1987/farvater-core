@@ -309,6 +309,7 @@ type Bond struct {
 	closeCode    byte
 	err          error
 	quit         chan struct{}
+	bare         chan struct{} // see Bare; nil when nobody waits
 	now          func() time.Time
 	parked       bool          // the ticker found nothing to do and waits for a kick
 	lastRate     time.Time     // when the legs' rates were last taken
@@ -691,6 +692,43 @@ func (b *Bond) Legs() int {
 	return len(b.legs)
 }
 
+// carriedLocked reports whether a leg the far end has answered on is up.
+func (b *Bond) carriedLocked() bool {
+	for l := range b.legs {
+		if l.accepted && !l.dead {
+			return true
+		}
+	}
+	return false
+}
+
+// Carried reports whether a leg the far end has answered on is up now.
+func (b *Bond) Carried() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.carriedLocked()
+}
+
+// Bare returns a channel that is closed once no leg the far end has answered
+// on is up, or the bond is closed; closed already when that is so now.
+func (b *Bond) Bare() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.bare == nil {
+		b.bare = make(chan struct{})
+	}
+	c := b.bare
+	b.bareLocked()
+	return c
+}
+
+func (b *Bond) bareLocked() {
+	if b.bare != nil && (b.closed || !b.carriedLocked()) {
+		close(b.bare)
+		b.bare = nil
+	}
+}
+
 func (b *Bond) shut(code byte, err error) {
 	b.mu.Lock()
 	if b.closed {
@@ -698,6 +736,7 @@ func (b *Bond) shut(code byte, err error) {
 		return
 	}
 	b.closed, b.closeCode, b.err = true, code, err
+	b.bareLocked()
 	close(b.quit)
 	go theBondClock.remove(b)
 	legs := make([]*bondLeg, 0, len(b.legs))
@@ -892,6 +931,7 @@ func (b *Bond) legDeadLocked(l *bondLeg) {
 	}
 	l.dead = true
 	delete(b.legs, l)
+	b.bareLocked()
 	if b.padLeg == l {
 		b.padLeg, b.quiet = nil, false
 	}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	mrand "math/rand/v2"
 	"net"
 	"net/url"
 	"sort"
@@ -1125,6 +1126,46 @@ func (s *bondSession) othersCarry(i int) bool {
 	return false
 }
 
+// bondHold tells when a flow has no leg left to wait for: every leg is spent
+// and none of them is being asked.
+type bondHold struct {
+	mu   sync.Mutex
+	legs int // not spent
+	asks int // spent, being asked or carrying since
+}
+
+// spend counts a leg out of tries, and reports whether the flow is over.
+func (h *bondHold) spend() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.legs--
+	return h.legs == 0 && h.asks == 0
+}
+
+// ask lets a spent leg be asked, unless only spent ones are left: they would
+// keep each other, and a dead flow, up.
+func (h *bondHold) ask() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.legs == 0 {
+		return false
+	}
+	h.asks++
+	return true
+}
+
+// asked ends an ask: a leg that got in is not spent any more. It reports
+// whether the flow is over.
+func (h *bondHold) asked(in bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.asks--
+	if in {
+		h.legs++
+	}
+	return h.legs == 0 && h.asks == 0
+}
+
 func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up <-chan []byte, down io.Writer, m Meter) (Outcome, error) {
 	var sid [kilvater.SessionIDLen]byte
 	rand.Read(sid[:])
@@ -1158,18 +1199,36 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 
 	// Each leg is kept up while the flow lives: opened, joined, carried until
 	// it fails, opened again after a pause, also after it failed to reopen
-	// (see bondLegRejoins). A leg the server never answered on (a server
-	// without bonds, a refused key) is let go after bondLegTries.
+	// (see bondLegRejoins). A leg that ran out of tries (bondLegTries if the
+	// server never answered on it: a server without bonds, a refused key, a
+	// client out of the leg's zone) is spent: it is asked only while no leg
+	// carries the flow and another is still trying. A client that came under
+	// the white lists since is let in there, and its free legs die.
 	var legsWG sync.WaitGroup
-	alive := make(chan struct{}, len(s.w.legs)) // a leg ended
-	firstDown := make(chan struct{})            // the first leg's first try is over: a spared leg waits no more
+	hold := bondHold{legs: len(s.w.legs)}
+	// bare waits till no leg carries the flow, and a little more: a connection
+	// that broke takes the legs of many flows with it, and most are back at once.
+	// It reports whether the flow is still bare then.
+	bare := func(c <-chan struct{}) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c:
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(tn.retry/4 + mrand.N(tn.retry/4+1)):
+		}
+		return !b.Carried()
+	}
+	firstDown := make(chan struct{}) // the first leg's first try is over: a spared leg waits no more
 	var firstOnce sync.Once
 	for i := range s.w.legs {
 		i := i
 		legsWG.Add(1)
 		go func() {
 			defer legsWG.Done()
-			defer func() { alive <- struct{}{} }()
 			create, fails, pause := true, 0, tn.retry
 			d := s.w.resting(i)
 			var wake chan struct{}
@@ -1179,6 +1238,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			if d > 0 && i != s.firstLeg { // the leg failed the flows before this one, or is spared: it joins after the wait
 				t := time.NewTimer(d)
 				var mute <-chan time.Time
+				var gone <-chan struct{}
 				first := firstDown
 				if wake == nil && d > bondRestJoin { // resting: only a flow the server answers can do without it
 					mt := time.NewTimer(bondRestJoin)
@@ -1196,6 +1256,12 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 						if !b.Answered() {
 							break wait
 						}
+						gone = b.Bare()
+					case <-gone: // the legs the flow was left to are gone
+						if bare(gone) {
+							break wait
+						}
+						gone = b.Bare()
 					case <-first:
 						first = nil
 						if wake != nil || !b.Answered() {
@@ -1209,7 +1275,23 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			}
 			tookFirst := false
 			restedMute := false // one flow puts the first leg to rest once
+			spent := false      // out of tries, see above
 			for ctx.Err() == nil && !b.Done() {
+				if spent {
+					if b.Carried() {
+						if pause = tn.retry; !bare(b.Bare()) {
+							continue
+						}
+					}
+					if !hold.ask() { // the last leg that tried is up or about to try
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(tn.retry):
+						}
+						continue
+					}
+				}
 				var st net.Conn
 				var err error
 				var on int32
@@ -1252,6 +1334,13 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 				if i == s.firstLeg {
 					firstOnce.Do(func() { close(firstDown) })
 				}
+				if spent {
+					if hold.asked(accepted) {
+						b.Abort(1, ErrWireDead)
+						return
+					}
+					spent = !accepted
+				}
 				if accepted {
 					if lc != nil {
 						if !create {
@@ -1281,16 +1370,18 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 							return
 						}
 					}
-					switch {
-					case create && fails > tn.tries: // never got in: a refused key, a server without bonds
-						if ctx.Err() == nil && !b.Done() && !restedMute {
+					if !spent && (create && fails > tn.tries || // never got in: a refused key, a server without bonds
+						!create && (fails > tn.rejoins || b.Legs() == 0 && fails > tn.alone)) {
+						if create && ctx.Err() == nil && !b.Done() && !restedMute {
 							s.w.rested(i, false)
 						}
-						return
-					case !create && (fails > tn.rejoins || b.Legs() == 0 && fails > tn.alone):
-						return
+						if hold.spend() { // the flow fails when every leg has given up
+							b.Abort(1, ErrWireDead)
+							return
+						}
+						spent = true
 					}
-					if !create {
+					if !create || spent {
 						if pause *= 2; pause > tn.retryMax {
 							pause = tn.retryMax
 						}
@@ -1304,17 +1395,6 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			}
 		}()
 	}
-	// The flow fails when every leg has given up.
-	go func() {
-		for n := 0; n < len(s.w.legs); n++ {
-			select {
-			case <-alive:
-			case <-ctx.Done():
-				return
-			}
-		}
-		b.Abort(1, ErrWireDead)
-	}()
 	defer func() {
 		b.Close()
 		cancel()

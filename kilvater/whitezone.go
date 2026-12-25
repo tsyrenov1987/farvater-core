@@ -290,9 +290,10 @@ func (s *Server) outOfZone(from whiteFrom, host string) bool {
 
 // refuseOutOfZone counts a stream at an always metered entrance by where it
 // came from, and aborts it, before it is answered, if that is a place such an
-// entrance is not for. A flow it carried before is not spared. A bond does not
-// ask a leg again that was refused for its first tries (wire/bond.go), so a
-// flow that enters the zone after that has only its other legs.
+// entrance is not for. A flow it carried before is not spared. A bond asks a
+// leg that ran out of tries again while none carries the flow and another
+// still tries (wire/bond.go); clients before 26.12.2026 do not, and their flows that enter
+// the zone after that end with their other legs.
 func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 	if s.Metrics == nil || !s.whiteHost(r.Host, false) {
 		return

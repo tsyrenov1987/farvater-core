@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,15 @@ import (
 // metered entrance that refuses this client's address, and the rest through a
 // free one. posts counts the streams each leg asked for.
 func zoneBond(t *testing.T, legs int, white map[int]bool) (*bondWire, []atomic.Int64) {
+	w, posts, _ := zoneBondMoving(t, legs, white, 0)
+	return w, posts
+}
+
+// zoneBondMoving is zoneBond with a client that changes networks on move: the
+// free legs' connections break and new ones open only if free is up; the
+// client's address is a mobile one if in, else the white connections break too.
+// A refusal takes slow.
+func zoneBondMoving(t *testing.T, legs int, white map[int]bool, slow time.Duration) (*bondWire, []atomic.Int64, func(up, in bool)) {
 	t.Helper()
 	key, hexKey := kilTestKey(t)
 	srv := kilServerFor(key)
@@ -27,10 +37,19 @@ func zoneBond(t *testing.T, legs int, white map[int]bool) (*bondWire, []atomic.I
 	srv.SetWhiteZone(kilvater.WhiteZone{RefuseHome: true,
 		Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}})
 	posts := make([]atomic.Int64, legs)
+	var in, down atomic.Bool
+	var mu sync.Mutex
+	conns := map[bool][]net.Conn{} // by white
 	var ws []*kilWire
 	for i := range legs {
 		w, err := newKilWire(kilTestSpec(hexKey), func(context.Context) (net.Conn, error) {
+			if !white[i] && down.Load() {
+				return nil, io.ErrClosedPipe
+			}
 			c, s := net.Pipe()
+			mu.Lock()
+			conns[white[i]] = append(conns[white[i]], s)
+			mu.Unlock()
 			t.Cleanup(func() { s.Close() })
 			h := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
@@ -39,6 +58,11 @@ func zoneBond(t *testing.T, legs int, white map[int]bool) (*bondWire, []atomic.I
 				if white[i] {
 					r.Host = "st7.test"
 					r.Header.Set("X-Forwarded-For", "192.0.2.1")
+					if in.Load() {
+						r.Header.Set("X-Forwarded-For", "100.64.0.9")
+					} else {
+						time.Sleep(slow)
+					}
 				}
 				srv.ServeHTTP(rw, r)
 			})
@@ -53,7 +77,126 @@ func zoneBond(t *testing.T, legs int, white map[int]bool) (*bondWire, []atomic.I
 	bw := &bondWire{spec: PathSpec{ID: "bond", Kind: KindBond}, legs: ws, stats: make([]legCount, legs),
 		restTill: make([]atomic.Int64, legs), restFor: make([]atomic.Int64, legs)}
 	t.Cleanup(func() { bw.Close() })
-	return bw, posts
+	return bw, posts, func(up, zone bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		in.Store(zone)
+		down.Store(!up)
+		for _, w := range []bool{false, true} {
+			if w && zone {
+				break
+			}
+			for _, c := range conns[w] {
+				c.Close()
+			}
+			conns[w] = nil
+		}
+	}
+}
+
+// A flow whose white leg was refused lives on over that leg when the client
+// comes under the white lists and the free leg dies: after the leg's tries ran
+// out, during the last of them, or while the leg rests for an earlier flow.
+func TestBondWhiteLegOnEnteringZone(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		after time.Duration // the client moves this long after the last of the posts
+		slow  time.Duration // how long a refusal takes
+		rests bool
+		posts int64 // the tries before that
+	}{
+		{"tries over", time.Second, 0, false, bondLegTries + 1},
+		{"last try", 50 * time.Millisecond, 200 * time.Millisecond, false, bondLegTries + 1},
+		{"resting", 1500 * time.Millisecond, 0, true, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, c.slow)
+			w.tune = &bondTune{20 * time.Millisecond, 80 * time.Millisecond, bondLegTries, bondLegRejoins, bondLegRejoinsAlone}
+			if c.rests {
+				w.rested(1, false)
+			}
+			go func() {
+				for till := time.Now().Add(2 * time.Second); posts[1].Load() < c.posts && time.Now().Before(till); {
+					time.Sleep(5 * time.Millisecond)
+				}
+				time.Sleep(c.after)
+				if n := posts[1].Load(); n != c.posts {
+					t.Errorf("%d tries before the client moved, want %d", n, c.posts)
+				}
+				move(false, true)
+			}()
+			pacedEcho(t, w, 1<<20, 50*time.Millisecond, func() {}) // ~3 s
+			if st := w.BondStats(); st[1].Down == 0 {
+				t.Error("the white leg carried nothing")
+			}
+		})
+	}
+}
+
+// The same after the network was gone for longer than the white leg's tries, or
+// after the client left the zone for longer than a leg that carried is retried.
+func TestBondWhiteLegMovesTwice(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		first bool // the flow starts in the zone, on the white leg alone
+		gap   time.Duration
+	}{
+		{"an outage, then the zone", false, 300 * time.Millisecond},
+		{"the zone, home, the zone", true, 1500 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, 0)
+			w.tune = &bondTune{40 * time.Millisecond, 80 * time.Millisecond, 2, 4, 20}
+			if c.first {
+				move(false, true)
+			}
+			go func() {
+				time.Sleep(700 * time.Millisecond)
+				if c.first {
+					move(true, false)
+				} else {
+					move(false, false)
+				}
+				time.Sleep(c.gap)
+				if !c.first {
+					move(true, false)
+				}
+				time.Sleep(500 * time.Millisecond)
+				n := posts[1].Load()
+				time.Sleep(300 * time.Millisecond)
+				if again := posts[1].Load(); again != n {
+					t.Errorf("the white leg is asked while the free one carries: %d -> %d", n, again)
+				}
+				move(false, true)
+			}()
+			pacedEcho(t, w, 3<<19, 50*time.Millisecond, func() {}) // ~5 s
+			if st := w.BondStats(); st[0].Down == 0 || st[1].Down == 0 {
+				t.Errorf("the legs carried %d and %d", st[0].Down, st[1].Down)
+			}
+		})
+	}
+}
+
+// A free leg that drops and is back at once does not have the refused one asked
+// tries and tries again.
+func TestBondWhiteLegOnShortBreaks(t *testing.T) {
+	w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, 0)
+	w.tune = &bondTune{20 * time.Millisecond, 80 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
+	const breaks = 5
+	var before atomic.Int64
+	go func() {
+		time.Sleep(time.Second)
+		before.Store(posts[1].Load())
+		for range breaks {
+			move(true, false)
+			time.Sleep(300 * time.Millisecond)
+		}
+	}()
+	pacedEcho(t, w, 1<<20, 50*time.Millisecond, func() {}) // ~3 s
+	first := before.Load()
+	if n := posts[1].Load() - first; first != 3 || n > 2*breaks {
+		t.Errorf("the refused leg was asked %d times, then %d more in %d short breaks", first, n, breaks)
+	}
 }
 
 // A leg refused for its place, before any frame of it is read, leaves the flow
