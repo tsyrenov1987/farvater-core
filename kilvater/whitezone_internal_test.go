@@ -52,6 +52,8 @@ func TestWatchSeen(t *testing.T) {
 		{"free.test", "2001:db8::1", "ab12", whiteSeenDown, 1, 0},
 		{"free.test", "100.64.0.9", "ab12", whiteSeenDown - 1, 0, 0},
 		{"free.test", "203.0.113.5", "ab12", whiteSeenDown, 0, 0}, // a relay
+		{"free.test", "2001:db8::5", "ab12", whiteSeenDown, 0, 0}, // a relay of ours
+		{"free.test", "::1", "ab12", whiteSeenDown, 0, 0},
 		{"free.test", "127.0.0.1", "ab12", whiteSeenDown, 0, 0},
 		{"free.test", "", "ab12", whiteSeenDown, 0, 0},
 		{"free.test", "100.64.0.9", LabelV1, whiteSeenDown, 0, 0},
@@ -60,7 +62,7 @@ func TestWatchSeen(t *testing.T) {
 	} {
 		s := &Server{}
 		s.SetWhiteHosts(WhiteHosts{"st7.test": WhiteAlways, "k1.test": WhiteInBond})
-		s.SetWhiteZone(WhiteZone{Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}})
+		s.SetWhiteZone(WhiteZone{Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}, Ours: []netip.Prefix{netip.MustParsePrefix("2001:db8::5/128")}})
 		r := httptest.NewRequest("POST", "https://"+tc.host+"/x", strings.NewReader("up"))
 		r.Header.Set("X-Real-IP", tc.addr)
 		up := s.watchSeen(r, tc.label, r.Body)

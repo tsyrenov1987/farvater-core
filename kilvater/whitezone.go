@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 // free way in.
 type WhiteZone struct {
 	Mobile     map[netip.Prefix]bool // the carriers' networks; empty: no address is told apart
+	Ours       []netip.Prefix        // relays and CDN edges: an address that is not the client's own
 	RefuseHome bool                  // refuse an address outside Mobile, not only count it
 	RefuseOpen bool                  // refuse a key at an address in the open list, not only count it
 }
@@ -25,13 +27,50 @@ type WhiteZone struct {
 type whiteFrom int
 
 const (
-	fromUnknown whiteFrom = iota // no address, an IPv6 one, or no list to tell by
+	fromUnknown whiteFrom = iota // no address of the client's own, an IPv6 one, or no list to tell by
 	fromMobile
 	fromHome
 	fromOpen
 )
 
 var whiteFromNames = [...]string{"unknown", "mobile", "home", "open"}
+
+// notClient tells an address that is surely not a client's: this host's, a
+// private network's, a relay's.
+func (z *WhiteZone) notClient(a netip.Addr) bool {
+	return !a.IsGlobalUnicast() || a.IsPrivate() ||
+		slices.ContainsFunc(z.Ours, func(p netip.Prefix) bool { return p.Contains(a) })
+}
+
+// whiteCrowd is who came to the always metered entrances since the start, by
+// where from: what a refusal would touch, told before it is turned on.
+type whiteCrowd struct {
+	mu    sync.Mutex
+	keys  [len(whiteFromNames)]map[string]struct{}
+	addrs [len(whiteFromNames)]map[netip.Addr]struct{}
+}
+
+const whiteCrowdMax = 50000 // of each
+
+func (c *whiteCrowd) add(from whiteFrom, label string, a netip.Addr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.keys[from] == nil {
+		c.keys[from], c.addrs[from] = map[string]struct{}{}, map[netip.Addr]struct{}{}
+	}
+	if len(c.keys[from]) < whiteCrowdMax {
+		c.keys[from][label] = struct{}{}
+	}
+	if a.IsValid() && len(c.addrs[from]) < whiteCrowdMax {
+		c.addrs[from][a] = struct{}{}
+	}
+}
+
+func (c *whiteCrowd) sizes(from int) (keys, addrs int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.keys[from]), len(c.addrs[from])
+}
 
 // SetWhiteZone replaces the networks and what is refused. Safe while serving.
 func (s *Server) SetWhiteZone(z WhiteZone) { s.zone.Store(&z) }
@@ -99,13 +138,14 @@ func (s *Server) WhiteSeen(now time.Time) (pairs []WhitePair, doors []string) {
 // proxy has to give a free entrance's client address in X-Real-IP; without it,
 // and for the v1 keys, whose label is everyone's, nothing is noted.
 func (s *Server) watchSeen(r *http.Request, label string, up io.ReadCloser) io.ReadCloser {
-	if z := s.zone.Load(); z == nil || len(z.Mobile) == 0 || label == LabelV1 || s.whiteHost(r.Host, false) {
+	z := s.zone.Load()
+	if z == nil || len(z.Mobile) == 0 || label == LabelV1 || s.whiteHost(r.Host, false) {
 		return up
 	}
 	sr := &seenReader{ReadCloser: up, s: s, p: WhitePair{Label: label}}
 	if !s.whiteHost(r.Host, true) {
-		sr.p.Addr = clientAddr(r.Header)
-		if !sr.p.Addr.IsValid() || s.whiteFrom(sr.p.Addr, "") == fromHome {
+		sr.p.Addr = parseAddr(r.Header.Get("X-Real-IP"))
+		if !sr.p.Addr.IsValid() || z.notClient(sr.p.Addr) || s.whiteFrom(sr.p.Addr, "") == fromHome {
 			return up
 		}
 	}
@@ -156,24 +196,30 @@ func noteGot(up io.Reader, n uint64) {
 	}
 }
 
-// clientAddr is the client's address by the CDN edge's word: the last
-// X-Forwarded-For entry, the one the edge itself added, or X-Real-IP.
-func clientAddr(h http.Header) netip.Addr {
-	v := h.Get("X-Real-IP")
-	if x := h.Values("X-Forwarded-For"); len(x) > 0 {
-		v = x[len(x)-1]
-		v = v[strings.LastIndexByte(v, ',')+1:]
+// edgeClient is the client's address by the CDN edge's word: the last
+// X-Forwarded-For entry, the one the edge itself added. X-Real-IP is the
+// front proxy's, and names the edge there.
+func edgeClient(h http.Header) netip.Addr {
+	x := h.Values("X-Forwarded-For")
+	if len(x) == 0 {
+		return netip.Addr{}
 	}
+	v := x[len(x)-1]
+	return parseAddr(v[strings.LastIndexByte(v, ',')+1:])
+}
+
+func parseAddr(v string) netip.Addr {
 	a, _ := netip.ParseAddr(strings.TrimSpace(v))
 	return a.Unmap()
 }
 
 func (s *Server) whiteFrom(a netip.Addr, label string) whiteFrom {
-	if !a.IsValid() {
+	z := s.zone.Load()
+	if !a.IsValid() || z != nil && z.notClient(a) {
 		return fromUnknown
 	}
 	from := fromUnknown
-	if z := s.zone.Load(); z != nil && len(z.Mobile) > 0 && a.Is4() {
+	if z != nil && len(z.Mobile) > 0 && a.Is4() {
 		from = fromHome
 		for bits := 8; bits <= 32; bits++ {
 			if p, _ := a.Prefix(bits); z.Mobile[p] {
@@ -202,7 +248,9 @@ func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 	if s.Metrics == nil || !s.whiteHost(r.Host, false) {
 		return
 	}
-	from := s.whiteFrom(clientAddr(r.Header), label)
+	addr := edgeClient(r.Header)
+	from := s.whiteFrom(addr, label)
+	s.Metrics.whiteCrowd.add(from, label, addr)
 	// By entrance: a CDN that gives its own address for the client's shows
 	// here, before anyone is refused by it. whiteHost keeps the names few.
 	host := bareHost(r.Host)
@@ -212,7 +260,7 @@ func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 	}
 	n.(*[len(whiteFromNames)]atomic.Int64)[from].Add(1)
 	if s.outOfZone(from, r.Host) {
-		s.Metrics.whiteOut.Add(1)
+		s.Metrics.whiteOut[from].Add(1)
 		panic(http.ErrAbortHandler)
 	}
 }

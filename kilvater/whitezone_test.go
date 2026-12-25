@@ -20,7 +20,7 @@ func TestWhiteZone(t *testing.T) {
 	mobile := map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}
 	count := kilvater.WhiteZone{Mobile: mobile}
 	home := kilvater.WhiteZone{Mobile: mobile, RefuseHome: true}
-	both := kilvater.WhiteZone{Mobile: mobile, RefuseHome: true, RefuseOpen: true}
+	both := kilvater.WhiteZone{Mobile: mobile, RefuseHome: true, RefuseOpen: true, Ours: []netip.Prefix{netip.MustParsePrefix("203.0.113.5/32")}}
 	for _, tc := range []struct {
 		zone    kilvater.WhiteZone
 		host    string
@@ -40,6 +40,12 @@ func TestWhiteZone(t *testing.T) {
 		{both, "st7.test", "2001:db8::9", "open", true},
 		{both, "st7.test", "", "unknown", false},
 		{both, "st7.test", "junk", "unknown", false},
+		// Not the client's own address: this host, a private network, a relay.
+		{both, "st7.test", "127.0.0.1", "unknown", false},
+		{both, "st7.test", "::1", "unknown", false},
+		{both, "st7.test", "10.0.0.5", "unknown", false},
+		{both, "st7.test", "203.0.113.5", "unknown", false},
+		{both, "st7.test", "192.0.2.1, 203.0.113.5", "unknown", false},
 		{both, "st7.test", "192.0.2.1, 100.64.0.1", "mobile", false}, // the edge's own word is the last
 		{both, "k1.test", "192.0.2.1", "", false},                    // metered in bonds only
 		{both, "relay.test", "192.0.2.1", "", false},
@@ -49,7 +55,7 @@ func TestWhiteZone(t *testing.T) {
 		srv.SetWhiteHosts(kilvater.WhiteHosts{"st7.test": kilvater.WhiteAlways, "k1.test": kilvater.WhiteInBond})
 		srv.SetWhiteZone(tc.zone)
 		open := map[kilvater.WhitePair]bool{}
-		for _, a := range []string{"100.64.0.9", "192.0.2.9", "2001:db8::9"} {
+		for _, a := range []string{"100.64.0.9", "192.0.2.9", "2001:db8::9", "203.0.113.5"} {
 			open[kilvater.WhitePair{Label: kilvater.Identity{V2: true, KeyID: id}.Label(), Addr: netip.MustParseAddr(a)}] = true
 		}
 		srv.SetWhiteOpen(open)
@@ -62,7 +68,10 @@ func TestWhiteZone(t *testing.T) {
 				t.Errorf("%s from %q: the count of %s is off", tc.host, tc.xff, n)
 			}
 		}
-		if tc.refused != strings.Contains(text, "\nkilvater_white_out_of_zone_total 1\n") {
+		if tc.from != "" && !strings.Contains(text, fmt.Sprintf("kilvater_white_from_keys{from=%q} 1\n", tc.from)) {
+			t.Errorf("%s from %q: the key is not counted", tc.host, tc.xff)
+		}
+		if tc.refused != strings.Contains(text, fmt.Sprintf("\nkilvater_white_out_of_zone_total{from=%q} 1\n", tc.from)) {
 			t.Errorf("%s from %q: the refusal count is off", tc.host, tc.xff)
 		}
 	}
@@ -92,6 +101,7 @@ func zoneRefuses(t *testing.T, srv *kilvater.Server, id kilvater.KeyID, k kilvat
 	kilvater.WriteFrame(&body, kilvater.FrameData, []byte("ping"))
 	kilvater.WriteFrame(&body, kilvater.FrameClose, []byte{0})
 	req := httptest.NewRequest("POST", "https://"+host+"/connect", &body)
+	req.Header.Set("X-Real-IP", "198.51.100.7") // the front's word: the edge of the CDN
 	req.AddCookie(&http.Cookie{Name: kilvater.CookieName, Value: kilvater.NewTagV2(id, k, "/connect", time.Now())})
 	if xff != "" {
 		req.Header.Set("X-Forwarded-For", xff)

@@ -66,7 +66,8 @@ type Metrics struct {
 	whiteHosts    atomic.Int64
 	whiteBlocked  atomic.Int64
 	whiteRefused  atomic.Int64
-	whiteOut      atomic.Int64
+	whiteOut      [len(whiteFromNames)]atomic.Int64
+	whiteCrowd    whiteCrowd
 	whiteFrom     sync.Map // host → *[len(whiteFromNames)]atomic.Int64
 	whiteOpen     atomic.Int64
 
@@ -441,7 +442,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_white_blocked_keys", "gauge", "keys loaded from -white-block-file", m.whiteBlocked.Load()},
 		{"kilvater_white_refused_total", "counter", "streams refused at a metered entrance: the key is in -white-block-file", m.whiteRefused.Load()},
 		{"kilvater_white_open_pairs", "gauge", "keys, by address, that free entrances of the host serve now, as read from -white-open-dir", m.whiteOpen.Load()},
-		{"kilvater_white_out_of_zone_total", "counter", "streams refused at a metered entrance: the address is not a mobile one or the key has a free way in from it", m.whiteOut.Load()},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", s.name, s.help, s.name, s.typ, s.name, s.val)
 	}
@@ -453,6 +453,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		}
 		return true
 	})
+	fmt.Fprintf(w, "# HELP kilvater_white_out_of_zone_total streams refused at a metered entrance, by where they came from: the address is not a mobile one (home) or the key has a free way in from it (open)\n# TYPE kilvater_white_out_of_zone_total counter\n")
+	for i, from := range whiteFromNames {
+		fmt.Fprintf(w, "kilvater_white_out_of_zone_total{from=%q} %d\n", from, m.whiteOut[i].Load())
+	}
+	for i, from := range whiteFromNames {
+		keys, addrs := m.whiteCrowd.sizes(i)
+		fmt.Fprintf(w, "kilvater_white_from_keys{from=%q} %d\nkilvater_white_from_addrs{from=%q} %d\n", from, keys, from, addrs)
+	}
 
 	fmt.Fprintf(w, "# HELP kilvater_dial_fail_reasons_total targets the server could not reach, by reason\n# TYPE kilvater_dial_fail_reasons_total counter\n")
 	for i, n := range dialFailNames {

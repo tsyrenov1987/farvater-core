@@ -14,7 +14,8 @@ import (
 )
 
 // readWhiteZone reads the mobile networks, one IPv4 prefix a line, and the
-// lines "refuse home" and "refuse open". A file that does not exist tells no
+// lines "ours <prefix or address>" (WhiteZone.Ours), "refuse home" and
+// "refuse open". A file that does not exist tells no
 // address apart. Refusing with no networks is an error: home would refuse
 // everyone, and open no one.
 func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
@@ -35,9 +36,20 @@ func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
 		case "refuse open":
 			z.RefuseOpen = true
 		default:
+			if v, ok := strings.CutPrefix(line, "ours "); ok {
+				p, err := netip.ParsePrefix(v)
+				if a, aerr := netip.ParseAddr(v); aerr == nil {
+					p, err = netip.PrefixFrom(a, a.BitLen()), nil
+				}
+				if err != nil || p.Bits() < 8 || p != p.Masked() {
+					return kilvater.WhiteZone{}, fmt.Errorf("line %d: want an address or a prefix after \"ours\"", i+1)
+				}
+				z.Ours = append(z.Ours, p)
+				continue
+			}
 			p, err := netip.ParsePrefix(line)
 			if err != nil || !p.Addr().Is4() || p.Bits() < 8 || p != p.Masked() {
-				return kilvater.WhiteZone{}, fmt.Errorf("line %d: want an IPv4 prefix, \"refuse home\" or \"refuse open\"", i+1)
+				return kilvater.WhiteZone{}, fmt.Errorf("line %d: want an IPv4 prefix, \"ours …\", \"refuse home\" or \"refuse open\"", i+1)
 			}
 			z.Mobile[p] = true
 		}
@@ -58,7 +70,7 @@ func installWhiteZone(path string, srv *kilvater.Server) {
 			return
 		}
 		srv.SetWhiteZone(z)
-		log.Printf("white-nets-file: %d network(s), refuse home=%v open=%v", len(z.Mobile), z.RefuseHome, z.RefuseOpen)
+		log.Printf("white-nets-file: %d network(s), %d of ours, refuse home=%v open=%v", len(z.Mobile), len(z.Ours), z.RefuseHome, z.RefuseOpen)
 	})
 }
 

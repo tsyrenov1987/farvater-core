@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,12 +17,13 @@ func TestReadWhiteZone(t *testing.T) {
 	if z, err := readWhiteZone(p); err != nil || len(z.Mobile) != 0 || z.RefuseHome || z.RefuseOpen {
 		t.Fatal("a missing file must refuse no one", z, err)
 	}
-	os.WriteFile(p, []byte("# c\n100.64.0.0/16 # MTS\n\nrefuse  home\n"), 0o600)
+	os.WriteFile(p, []byte("# c\n100.64.0.0/16 # MTS\n\nrefuse  home\nours 203.0.113.5\nours 2001:db8::/32\n"), 0o600)
 	z, err := readWhiteZone(p)
-	if err != nil || len(z.Mobile) != 1 || !z.Mobile[netip.MustParsePrefix("100.64.0.0/16")] || !z.RefuseHome || z.RefuseOpen {
+	if err != nil || len(z.Mobile) != 1 || !z.Mobile[netip.MustParsePrefix("100.64.0.0/16")] || !z.RefuseHome || z.RefuseOpen ||
+		!slices.Equal(z.Ours, []netip.Prefix{netip.MustParsePrefix("203.0.113.5/32"), netip.MustParsePrefix("2001:db8::/32")}) {
 		t.Fatal(z, err)
 	}
-	for _, bad := range []string{"refuse home\n", "refuse open\n", "refuse all\n100.64.0.0/16\n", "100.64.0.1/16\n", "0.0.0.0/0\n", "2001:db8::/32\n", "100.64.0.0/16 1;\n"} {
+	for _, bad := range []string{"refuse home\n", "refuse open\n", "refuse all\n100.64.0.0/16\n", "100.64.0.1/16\n", "0.0.0.0/0\n", "ours\n", "ours 0.0.0.0/0\n", "ours relay\n", "2001:db8::/32\n", "100.64.0.0/16 1;\n"} {
 		os.WriteFile(p, []byte(bad), 0o600)
 		if _, err := readWhiteZone(p); err == nil {
 			t.Errorf("a bad file passed: %q", bad)

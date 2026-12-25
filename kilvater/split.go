@@ -326,7 +326,7 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		s.Metrics.stat(id.Label()).windowBytes(time.Now(), s.MaxBytesWindow) >= s.MaxBytesPerKey)
 	// A piece ahead of or behind a downlink refused for its place would leave a
 	// session no one ends before splitIdle.
-	out := kind == splitUp && s.outOfZone(s.whiteFrom(clientAddr(r.Header), id.Label()), r.Host)
+	out := kind == splitUp && s.outOfZone(s.whiteFrom(edgeClient(r.Header), id.Label()), r.Host)
 	ss, ok := s.split.get(sid, id, time.Now(), fresh && !out, kind == splitDown)
 	if !ok {
 		if out {
