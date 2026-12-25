@@ -79,6 +79,32 @@ var ruNames = []string{
 	"sypexgeo.net", "ipapi.is", "iplocate.io", "ip.sb", "showip.net",
 }
 
+// directOnly are names, with their subdomains, that never go over a path: not
+// after a failed direct dial, not with RuDirect off, not by the catalogue's
+// RuPaths. The state services portal must never see the person come from a
+// VPN's address (the owner's word, 25.12.2026); where the device's own network
+// cannot reach it, the app gets the refusal.
+var directOnly = []string{"gosuslugi.ru"}
+
+func isDirectOnly(host string) bool {
+	return matchName(directOnly, strings.TrimSuffix(strings.ToLower(host), "."))
+}
+
+// serveDirectOnly dials a directOnly site over the device's own network and
+// refuses the app when that fails. Nothing stands in for this dial, so it has
+// the whole DialTimeout, and the next connection tries it again.
+func (s *Switchboard) serveDirectOnly(ctx context.Context, c net.Conn, req socksRequest) {
+	defer c.Close()
+	d := wire.NewDialer(s.cfg.DialTimeout)
+	r, err := d.DialContext(ctx, "tcp", req.String())
+	if err != nil {
+		s.logf("direct only %s: %v; refused", req, err)
+		_ = replySocks5(c, 4) // host unreachable
+		return
+	}
+	s.pipeDirect(ctx, c, r)
+}
+
 // pushNames are the phones' push channels, sent direct on RuDirect's terms:
 // Google's FCM connections (mtalk, port 5228) and Apple's APNs (*.push.apple.com,
 // 5223/443). Held for hours, over a path such a connection dies with every

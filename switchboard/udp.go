@@ -149,6 +149,12 @@ func (s *Switchboard) serveUDP(ctx context.Context, c net.Conn) {
 		if err != nil || d.to.Port == 443 || !routable(d.to.Host) {
 			break
 		}
+		if a.dc == nil && isDirectOnly(d.to.Host) {
+			if a.ps != nil || !s.openRuUDP(ctx, a, d) {
+				break // never over a path
+			}
+			go a.pumpDirect(cancel, c)
+		}
 		if a.ps == nil && a.dc == nil && s.ruDirect(d.to.Host) && s.openRuUDP(ctx, a, d) {
 			go a.pumpDirect(cancel, c)
 		}

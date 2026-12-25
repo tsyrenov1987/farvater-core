@@ -844,6 +844,10 @@ func (s *Switchboard) handle(ctx context.Context, c net.Conn) {
 	if s.refused(c) {
 		return
 	}
+	if isDirectOnly(req.Host) {
+		s.serveDirectOnly(ctx, c, req)
+		return
+	}
 	if s.isDirect(req.Host) && !s.failedDirect(req.Host) && s.serveDirect(ctx, c, req) {
 		return
 	}

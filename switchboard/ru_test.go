@@ -393,3 +393,77 @@ func TestPushChannelsGoDirect(t *testing.T) {
 		t.Fatal("RuDirect off, yet a push channel went direct")
 	}
 }
+
+func TestDirectOnlyNames(t *testing.T) {
+	for host, want := range map[string]bool{
+		"gosuslugi.ru": true, "www.gosuslugi.ru": true, "ESIA.gosuslugi.ru.": true,
+		"notgosuslugi.ru": false, "gosuslugi.ru.example.com": false, "yandex.ru": false,
+	} {
+		if got := isDirectOnly(host); got != want {
+			t.Errorf("isDirectOnly(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+// A direct-only site never goes over a path: a failed direct dial is refused,
+// by TCP and by UDP, and the next connection is dialled directly again; with
+// RuDirect off and with the site on the person's own list too.
+func TestDirectOnlyNeverGoesOverThePaths(t *testing.T) {
+	old := directOnly
+	t.Cleanup(func() { directOnly = old })
+	directOnly = append(append([]string(nil), old...), "localhost")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	for _, ru := range []bool{true, false} {
+		s, addr := directBoard(t, "localhost")
+		s.cfg.RuDirect = ru
+		s.cfg.RuPaths = []string{"localhost"}
+		for range 2 {
+			if _, status := socksTo(t, addr, "localhost", port); status != 4 {
+				t.Fatalf("RuDirect %v: reply %d, want 4 (refused)", ru, status)
+			}
+		}
+		if st := s.Status(); st.Flows != 0 || st.Direct != 0 || s.failedDirect("localhost") {
+			t.Fatalf("flows=%d direct=%d; want nothing carried or held over the paths", st.Flows, st.Direct)
+		}
+		site, err := net.Listen("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if c, err := site.Accept(); err == nil {
+				_, _ = c.Write([]byte("hi"))
+				c.Close()
+			}
+		}()
+		c, status := socksTo(t, addr, "localhost", port)
+		if b, _ := io.ReadAll(c); status != 0 || string(b) != "hi" {
+			t.Fatalf("RuDirect %v: status %d, answer %q; want the site, directly", ru, status, b)
+		}
+		site.Close()
+	}
+
+	// UDP: a name that does not resolve cannot be dialled; the association ends.
+	directOnly = append(directOnly, "invalid")
+	_, addr, fakes := udpBoard(t)
+	c := associate(t, addr)
+	name := "x.invalid"
+	f := []byte{0, 1, byte(3 + 4 + len(name)), 3, byte(len(name))}
+	f = append(append(f, name...), 0, 53, 'x')
+	if _, err := c.Write(f); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := readDatagram(c); err == nil {
+		t.Fatalf("got %+v, want the association closed", d)
+	}
+	for id, f := range fakes {
+		if f.dials.Load() != 0 {
+			t.Fatalf("path %s dialled for a direct-only destination", id)
+		}
+	}
+}
