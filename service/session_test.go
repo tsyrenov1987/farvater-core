@@ -254,6 +254,33 @@ func TestUnpaidComputerIsToldAndGoesOnPayment(t *testing.T) {
 	}
 }
 
+func TestUnpaidGivesWayToTheWholeSubscription(t *testing.T) {
+	for e, want := range map[string]bool{
+		"catalogue: HTTP 403: expired": false, "catalogue: HTTP 404: revoked": false,
+		"catalogue: HTTP 403": true, "catalogue: HTTP 404": true, "catalogue: HTTP 500": true, "offline": true,
+	} {
+		s := session(t, newWorld(t), true)
+		s.prefs.Unpaid, s.prefs.UpdatedMs = true, 7
+		s.refused(s.prefs.Source, 7, errors.New(e))
+		if s.CurrentState().Unpaid != want {
+			t.Errorf("%s: unpaid=%v", e, !want)
+		}
+	}
+}
+
+func TestALateRefusalDoesNotUndoAPayment(t *testing.T) {
+	s := session(t, newWorld(t), true)
+	s.prefs.UpdatedMs = 8 // saved while the request of copy 7 was under way
+	s.refused(s.prefs.Source, 7, errors.New("catalogue: HTTP 402"))
+	if s.CurrentState().Unpaid {
+		t.Fatal("an older answer won")
+	}
+	s.refused(s.prefs.Source, 8, errors.New("catalogue: HTTP 402"))
+	if !s.CurrentState().Unpaid {
+		t.Fatal("the current answer is lost")
+	}
+}
+
 func TestOtherFailuresAreNotUnpaid(t *testing.T) {
 	for _, e := range []string{"offline", "catalogue: HTTP 404", "catalogue: HTTP 403", "catalogue: HTTP 500"} {
 		w := newWorld(t)

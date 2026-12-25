@@ -25,6 +25,7 @@ var (
 	subPath   = regexp.MustCompile(`(?i)^/(?:hsub|sub)/[^/?#\s]+$`)
 	anySub    = regexp.MustCompile(`(?i)^/(?:hsub|sub)/`)
 	httpCode  = regexp.MustCompile(`HTTP (\d{3})`)
+	overCode  = regexp.MustCompile(`HTTP (403: expired|404: revoked)\b`)
 )
 
 var errNotOrden = errors.New("На компьютере работают только код доступа и ссылка Orden.")
@@ -86,6 +87,10 @@ func unpaid(err error) bool {
 	m := httpCode.FindStringSubmatch(err.Error())
 	return m != nil && m[1] == "402"
 }
+
+// over says the server refused the code itself: the whole subscription ended
+// or was revoked, whatever this computer's add-on is.
+func over(err error) bool { return err != nil && overCode.MatchString(err.Error()) }
 
 // settled says a mirror's failure is the server's answer about the code,
 // which every other mirror would repeat (AccessCode.settled).

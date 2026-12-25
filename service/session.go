@@ -445,15 +445,18 @@ func (s *Session) remember(f *fetched) {
 
 // refused keeps that the server asked for this computer's add-on. The tunnel
 // goes on with the saved copy: the server gives notice before it closes one.
-// Any other failure says nothing about the payment and changes nothing.
-func (s *Session) refused(source string, err error) {
-	if !unpaid(err) {
+// An answer that the whole subscription is over takes its place. Any other
+// failure says nothing about the payment and changes nothing, and neither does
+// an answer older than the copy saved now (had: its time when it was asked).
+func (s *Session) refused(source string, had int64, err error) {
+	no := unpaid(err)
+	if !no && !over(err) {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.prefs.Source == source && !s.prefs.Unpaid { // not another code, saved meanwhile
-		s.prefs.Unpaid = true
+	if s.prefs.Source == source && s.prefs.UpdatedMs == had && s.prefs.Unpaid != no { // not another code, saved meanwhile
+		s.prefs.Unpaid = no
 		s.writePrefs()
 	}
 }
@@ -521,7 +524,7 @@ func (s *Session) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	s.refused(p.Source, err)
+	s.refused(p.Source, p.UpdatedMs, err)
 	fromSaved := false
 	var cat *catalogue.Catalogue
 	provider := p.Provider
@@ -650,13 +653,16 @@ func (s *Session) refresh(ctx context.Context, l *live, source string, first tim
 			}
 		}
 		triedAt = time.Now()
+		s.mu.Lock()
+		had := s.prefs.UpdatedMs
+		s.mu.Unlock()
 		f, err := s.fetch(ctx, source)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			s.logf("catalogue refresh: %v", err)
-			s.refused(source, err)
+			s.refused(source, had, err)
 			nextAt = time.Now().Add(refreshRetry)
 			continue
 		}
