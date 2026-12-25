@@ -98,13 +98,13 @@ answer until `ReadHeaderTimeout`, where nginx answers at once. A head that grows
 knows the header name can see either difference.
 
 Neither difference can be closed on the server alone without refusing real pieces (checked 20.12.2026).
-Deciding at the overflow would need the key before the `X-Sd-` lines. The Chrome profile writes the cookie
-first (`wire/h2fp.go`, unlisted headers follow the listed ones), but every other fingerprint, safari16 among
-them, keeps Go's map order (`x/net/internal/httpcommon`, `range req.Header`), and the CDNs' order is not
-measured. The piece's path does not settle it either: an uplink piece may reach the server before its
+Deciding at the overflow would need the key before the `X-Sd-` lines (OA-04). Clients up to core 57b985b
+guarantee that order only with the Chrome profile; every other fingerprint, safari16 among them, wrote Go's
+map order (`x/net/internal/httpcommon`, `range req.Header`). From c5585c7 (24.12.2026) on, the cookie goes
+before the `X-Sd-` lines at every fingerprint (`plainH2` in `wire/h2fp.go`). The CDNs' order is not measured. The piece's path does not settle it either: an uplink piece may reach the server before its
 downlink and before any earlier piece (the client's `sendLoop` does not wait for the downlink's answer), so
 an unknown session id at the overflow is not proof of a visitor. Closing it takes two steps: clients that
-always put the cookie before the `X-Sd-` lines, then, once the older builds are gone, a server that grants
+always put the cookie before the `X-Sd-` lines (done, c5585c7), then, once the older builds are gone, a server that grants
 the extra room only to a head whose tag has already verified.
 
 ## Publication

@@ -118,12 +118,14 @@ func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, tim
 	var first atomic.Int64
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.Store(time.Since(start).Milliseconds()) }}
 	req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "GET", probeURL, nil)
+	client := &http.Client{Transport: tr}
 	if asPage {
+		client = wire.PageClient(tr)
 		wire.PageHeaders(req.Header)
 	} else {
 		req.Header.Set("User-Agent", "farvater-probe/"+Version)
 	}
-	resp, err := (&http.Client{Transport: tr}).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		p := Proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
 		// What the paths it waited on did: their receipts are written as the

@@ -187,3 +187,24 @@ func TestProveStopsWhenTold(t *testing.T) {
 		t.Fatal("still proving after a cancel")
 	}
 }
+
+// A site that sets a cookie and redirects is answered as by a browser: with the
+// cookie, and without a Referer nobody typed.
+func TestCheckKeepsCookiesOnRedirect(t *testing.T) {
+	var ref string
+	srv, probe := probeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if _, err := r.Cookie("seen"); err != nil {
+			http.SetCookie(w, &http.Cookie{Name: "seen", Value: "1", Path: "/"})
+			http.Redirect(w, r, "/again", http.StatusTemporaryRedirect)
+			return
+		}
+		ref = r.Header.Get("Referer")
+		w.WriteHeader(403)
+	})
+	c := &socksCarrier{t: t, user: "u", pass: "p", to: hostport(srv.URL), receipt: true, host: "example.com"}
+	var read, size atomic.Int64
+	p := fetchOver(context.Background(), c, "u", "p", probe, checkTimeout, true, &read, &size)
+	if p.Error != "HTTP 403" || ref != "" {
+		t.Fatalf("%+v, Referer %q", p, ref)
+	}
+}

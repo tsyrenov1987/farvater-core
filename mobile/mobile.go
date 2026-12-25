@@ -694,12 +694,14 @@ func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, pr
 	var first time.Duration
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first = time.Since(start) }}
 	req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "GET", probeURL, nil)
+	client := &http.Client{Transport: tr}
 	if asPage {
+		client = wire.PageClient(tr)
 		wire.PageHeaders(req.Header)
 	} else {
 		req.Header.Set("User-Agent", "farvater-probe/"+switchboard.Version)
 	}
-	resp, err := (&http.Client{Transport: tr}).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		p := proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
 		// What the paths it waited on did: their receipts are written as the

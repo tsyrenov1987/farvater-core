@@ -3,8 +3,10 @@ package wire
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"math/rand/v2"
 	"net/http"
+	"net/http/cookiejar"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,3 +236,18 @@ func setIfAbsent(h http.Header, k, v string) {
 // mrandN is a non-cryptographic int in [0, n); used for padding lengths,
 // where only variety matters.
 func mrandN(n int) int { return rand.IntN(n) }
+
+// PageClient asks through tr as a browser opens a page: it keeps the cookies a
+// site sets on the way (one that sets a cookie and redirects would otherwise
+// go round for ever), and a redirect of an address typed by hand carries no
+// Referer. The cookies live as long as the client: one check, one client.
+func PageClient(tr http.RoundTripper) *http.Client {
+	jar, _ := cookiejar.New(nil) // no options, no error
+	return &http.Client{Transport: tr, Jar: jar, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		req.Header.Del("Referer")
+		return nil
+	}}
+}
