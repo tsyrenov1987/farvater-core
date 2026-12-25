@@ -743,6 +743,7 @@ func (se *session) detach(gen uint64, grace time.Duration, maxKept, maxBytes, ma
 // serve carries the session over one stream until the stream or the flow
 // ends. sent is where the client's copy of the target's bytes stops.
 func (s *Server) serve(ctx context.Context, se *session, gen, sent uint64, upDone uint64, up io.Reader, down io.Writer, ks *keyStat) {
+	from, got := sent, sent // what the client had before this stream, and has by its word
 	sh := NewShaper(down, s.Pad)
 	defer sh.Close()
 	// The first frame tells the client the flow is resumable and, on a
@@ -888,6 +889,10 @@ loop:
 		case FrameFlowAck:
 			if off, ok := ParseAck(body); ok {
 				se.ack(off)
+				if off > got {
+					got = off
+					noteGot(up, off-from)
+				}
 			}
 		case FrameEnd:
 			ended = true

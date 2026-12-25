@@ -944,7 +944,11 @@ func (b *Bond) reader(l *bondLeg) {
 			}
 			b.ack(l, binary.BigEndian.Uint64(body), binary.BigEndian.Uint64(body[8:]))
 			if len(body) >= 24 {
-				b.legAck(l, binary.BigEndian.Uint64(body[16:]))
+				got := binary.BigEndian.Uint64(body[16:])
+				grown := b.legAck(l, got)
+				if rw, ok := l.rw.(*legRW); ok && grown {
+					noteGot(rw.Reader, got)
+				}
 			}
 		case FrameFin:
 			if len(body) < 8 {
@@ -1114,8 +1118,9 @@ func (b *Bond) ack(l *bondLeg, rcv, read uint64) {
 }
 
 // legAck takes the far end's count for leg l: the chunks it brought are had,
-// and each gives a sample of the leg's own delay.
-func (b *Bond) legAck(l *bondLeg, got uint64) {
+// and each gives a sample of the leg's own delay. It tells whether the count
+// has grown.
+func (b *Bond) legAck(l *bondLeg, got uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	l.counts = true
@@ -1124,7 +1129,7 @@ func (b *Bond) legAck(l *bondLeg, got uint64) {
 		got = l.sent
 	}
 	if got <= l.peerGot {
-		return
+		return false
 	}
 	l.peerGot = got
 	now := b.now()
@@ -1157,6 +1162,7 @@ func (b *Bond) legAck(l *bondLeg, got uint64) {
 		l.rest, l.restTill = 0, now
 	}
 	b.cond.Broadcast()
+	return true
 }
 
 // room is how much more the leg may take now.

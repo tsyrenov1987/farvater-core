@@ -417,7 +417,7 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 			return ka
 		}
 		up := io.NopCloser(NewSealReader(ss.pr, ss.key, ss.sid, SealUp))
-		if !s.frames(r.Context(), r.Host, ss.label, &splitUpReader{Reader: up, ss: ss}, answer, ks) {
+		if !s.frames(r.Context(), r.Host, ss.label, s.watchSeen(r, ss.label, &splitUpReader{Reader: up, ss: ss}), answer, ks) {
 			panic(http.ErrAbortHandler)
 		}
 	}

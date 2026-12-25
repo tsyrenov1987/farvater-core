@@ -294,13 +294,13 @@ func (s *Server) tunnel(w http.ResponseWriter, r *http.Request, ks *keyStat, lab
 		return
 	}
 	s.refuseOutOfZone(r, label)
-	up, down := s.watchSeen(r, label, &flushed{w: w, f: fl})
+	down := &flushed{w: w, f: fl}
 	answer := func() io.Writer {
 		w.WriteHeader(http.StatusOK)
 		fl.Flush()
 		return down
 	}
-	if !s.frames(r.Context(), r.Host, label, up, answer, ks) {
+	if !s.frames(r.Context(), r.Host, label, s.watchSeen(r, label, r.Body), answer, ks) {
 		panic(http.ErrAbortHandler)
 	}
 }

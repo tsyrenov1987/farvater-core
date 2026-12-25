@@ -15,8 +15,8 @@ import (
 
 // readWhiteZone reads the mobile networks, one IPv4 prefix a line, and the
 // lines "refuse home" and "refuse open". A file that does not exist tells no
-// address apart. Refusing home with no networks is an error: it would refuse
-// everyone.
+// address apart. Refusing with no networks is an error: home would refuse
+// everyone, and open no one.
 func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -42,8 +42,8 @@ func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
 			z.Mobile[p] = true
 		}
 	}
-	if z.RefuseHome && len(z.Mobile) == 0 {
-		return kilvater.WhiteZone{}, errors.New("\"refuse home\" with no networks")
+	if (z.RefuseHome || z.RefuseOpen) && len(z.Mobile) == 0 {
+		return kilvater.WhiteZone{}, errors.New("\"refuse\" with no networks")
 	}
 	return z, nil
 }
@@ -70,7 +70,7 @@ const whiteOpenStale = 20 * time.Second
 // there: one entrance's streams and another's may be served by two processes.
 func shareWhiteOpen(dir, name string, srv *kilvater.Server) {
 	failed := false
-	for ; ; time.Sleep(5 * time.Second) {
+	for ; ; time.Sleep(2 * time.Second) {
 		now := time.Now()
 		err := writeWhiteOpen(dir, name, srv, now)
 		open, rerr := readWhiteOpen(dir, now)

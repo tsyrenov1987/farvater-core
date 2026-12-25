@@ -54,12 +54,14 @@ func (s *Server) SetWhiteOpen(open map[WhitePair]bool) {
 }
 
 const (
-	// whiteSeenDown is what a stream has to have carried down before it proves a
-	// way in: under the white lists a connection stalls after its first tens of
-	// kilobytes, and what is written then still fits the buffers on the way.
+	// whiteSeenDown is what the client has to confirm on a stream before it
+	// proves a way in: under the white lists a connection stalls after its first
+	// tens of kilobytes. What was only written may still sit in a buffer on the way.
 	whiteSeenDown = 128 << 10
-	// whiteSeenFor is how long the last bytes from the client prove it.
-	whiteSeenFor = 30 * time.Second
+	// whiteSeenFor is how long a confirmation proves it. Short: a client that
+	// has just entered the zone is refused till then, and a flow it lost waits
+	// for it only DefaultResumeGrace.
+	whiteSeenFor = 10 * time.Second
 )
 
 // whiteSeen is when each pair was last heard at a free entrance, and each key
@@ -93,53 +95,65 @@ func (s *Server) WhiteSeen(now time.Time) (pairs []WhitePair, doors []string) {
 	return pairs, doors
 }
 
-// watchSeen wraps a POST stream's two directions to note its client in seen.
-// The front proxy has to give a free entrance's client address in X-Real-IP;
-// without it, and for the v1 keys, whose label is everyone's, nothing is noted.
-func (s *Server) watchSeen(r *http.Request, label string, down io.Writer) (io.ReadCloser, io.Writer) {
+// watchSeen wraps what comes up a stream to note its client in seen. The front
+// proxy has to give a free entrance's client address in X-Real-IP; without it,
+// and for the v1 keys, whose label is everyone's, nothing is noted.
+func (s *Server) watchSeen(r *http.Request, label string, up io.ReadCloser) io.ReadCloser {
 	if z := s.zone.Load(); z == nil || len(z.Mobile) == 0 || label == LabelV1 || s.whiteHost(r.Host, false) {
-		return r.Body, down
+		return up
 	}
-	sr := &seenReader{ReadCloser: r.Body, s: s, p: WhitePair{Label: label}}
+	sr := &seenReader{ReadCloser: up, s: s, p: WhitePair{Label: label}}
 	if !s.whiteHost(r.Host, true) {
 		sr.p.Addr = clientAddr(r.Header)
 		if !sr.p.Addr.IsValid() || s.whiteFrom(sr.p.Addr, "") == fromHome {
-			return r.Body, down
+			return up
 		}
 	}
-	return sr, &meteredWriter{down, &sr.down}
+	return sr
 }
 
-// seenReader notes the client by what comes from it: what is written to it may
-// never arrive.
+// seenReader notes a client at a free entrance by what it confirms to have got
+// on this stream, and one at an entrance metered in bonds only by any byte.
 type seenReader struct {
 	io.ReadCloser
 	s    *Server
 	p    WhitePair // no address: an entrance metered in bonds only
-	down atomic.Int64
 	last time.Time
 }
 
 func (r *seenReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
-	if n == 0 || r.p.Addr.IsValid() && r.down.Load() < whiteSeenDown {
-		return n, err
-	}
-	if now := time.Now(); now.Sub(r.last) > time.Second {
-		r.last = now
-		w := &r.s.seen
-		w.mu.Lock()
-		if w.pairs == nil {
-			w.pairs, w.doors = map[WhitePair]time.Time{}, map[string]time.Time{}
-		}
-		if r.p.Addr.IsValid() {
-			w.pairs[r.p] = now
-		} else {
-			w.doors[r.p.Label] = now
-		}
-		w.mu.Unlock()
+	if n > 0 && !r.p.Addr.IsValid() {
+		r.note()
 	}
 	return n, err
+}
+
+func (r *seenReader) note() {
+	now := time.Now()
+	if now.Sub(r.last) <= time.Second {
+		return
+	}
+	r.last = now
+	w := &r.s.seen
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pairs == nil {
+		w.pairs, w.doors = map[WhitePair]time.Time{}, map[string]time.Time{}
+	}
+	if r.p.Addr.IsValid() {
+		w.pairs[r.p] = now
+	} else {
+		w.doors[r.p.Label] = now
+	}
+}
+
+// noteGot takes the client's word that it has got n bytes on the stream whose
+// upload up is. Called by the stream's reader, only when n has grown.
+func noteGot(up io.Reader, n uint64) {
+	if r, ok := up.(*seenReader); ok && r.p.Addr.IsValid() && n >= whiteSeenDown {
+		r.note()
+	}
 }
 
 // clientAddr is the client's address by the CDN edge's word: the last

@@ -1,7 +1,11 @@
 package kilvater
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"io"
+	"net"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
@@ -35,19 +39,20 @@ func TestSplitPieceOutOfZone(t *testing.T) {
 	}
 }
 
-// A pair is noted by bytes that came from the client on a stream that carried
-// enough down, at a free entrance that gives a mobile address: not a relay's,
-// which may work in the zone too, and not at a metered one.
+// A pair is noted by what the client confirms to have got on a stream at a free
+// entrance that gives a mobile address: not a relay's, which may work in the
+// zone too, and not at a metered one. What was only sent, or came up, is no proof.
 func TestWatchSeen(t *testing.T) {
 	for _, tc := range []struct {
 		host, addr, label string
-		down              int
+		got               uint64
 		pairs, doors      int
 	}{
 		{"free.test", "100.64.0.9", "ab12", whiteSeenDown, 1, 0},
 		{"free.test", "2001:db8::1", "ab12", whiteSeenDown, 1, 0},
 		{"free.test", "100.64.0.9", "ab12", whiteSeenDown - 1, 0, 0},
 		{"free.test", "203.0.113.5", "ab12", whiteSeenDown, 0, 0}, // a relay
+		{"free.test", "127.0.0.1", "ab12", whiteSeenDown, 0, 0},
 		{"free.test", "", "ab12", whiteSeenDown, 0, 0},
 		{"free.test", "100.64.0.9", LabelV1, whiteSeenDown, 0, 0},
 		{"st7.test", "100.64.0.9", "ab12", whiteSeenDown, 0, 0},
@@ -58,17 +63,61 @@ func TestWatchSeen(t *testing.T) {
 		s.SetWhiteZone(WhiteZone{Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}})
 		r := httptest.NewRequest("POST", "https://"+tc.host+"/x", strings.NewReader("up"))
 		r.Header.Set("X-Real-IP", tc.addr)
-		up, down := s.watchSeen(r, tc.label, io.Discard)
-		down.Write(make([]byte, tc.down))
-		if p, d := s.WhiteSeen(time.Now()); len(p)+len(d) != 0 {
-			t.Errorf("%+v: noted before a byte from the client", tc)
-		}
+		up := s.watchSeen(r, tc.label, r.Body)
 		io.ReadAll(up)
+		if p, _ := s.WhiteSeen(time.Now()); len(p) != 0 {
+			t.Errorf("%+v: noted before a confirmation", tc)
+		}
+		noteGot(up, tc.got)
 		if p, d := s.WhiteSeen(time.Now()); len(p) != tc.pairs || len(d) != tc.doors {
 			t.Errorf("%+v: pairs %v doors %v", tc, p, d)
 		}
 		if p, d := s.WhiteSeen(time.Now().Add(2 * whiteSeenFor)); len(p)+len(d) != 0 {
 			t.Errorf("%+v: held after it went silent", tc)
+		}
+	}
+}
+
+// The confirmations of a resumable flow and of a bond's leg reach the note,
+// counted from where the stream began.
+func TestSeenByConfirmation(t *testing.T) {
+	watched := func(s *Server, body io.Reader) io.ReadCloser {
+		s.SetWhiteZone(WhiteZone{Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}})
+		r := httptest.NewRequest("POST", "https://free.test/x", body)
+		r.Header.Set("X-Real-IP", "100.64.0.9")
+		return s.watchSeen(r, "ab12", r.Body)
+	}
+	const n = whiteSeenDown
+	for from, want := range map[uint64]int{0: 1, 1: 0} {
+		s := &Server{Metrics: NewMetrics(nil), ResumeGrace: time.Second}
+		near, far := net.Pipe()
+		defer far.Close()
+		se := s.sess.add(sessKey{"ab12", SessionID{1}}, near, s.resumeWindow(), s.ResumeMaxBytesPerKey)
+		var up bytes.Buffer
+		WriteFrame(&up, FrameFlowAck, AckBody(n))
+		WriteFrame(&up, FrameEnd, nil)
+		gen, upDone, err := se.attach(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.serve(context.Background(), se, gen, from, upDone, watched(s, &up), io.Discard, s.Metrics.stat("ab12"))
+		if p, _ := s.WhiteSeen(time.Now()); len(p) != want {
+			t.Errorf("a flow from %d: pairs %v, want %d", from, p, want)
+		}
+	}
+	for sent, want := range map[uint64]int{n: 1, n - 1: 0} {
+		s := &Server{}
+		var up bytes.Buffer
+		var ack [24]byte
+		binary.BigEndian.PutUint64(ack[16:], sent)
+		WriteFrame(&up, FrameAck, ack[:])
+		b := NewBond()
+		body := watched(s, &up)
+		l := &bondLeg{rw: &legRW{Reader: body, Writer: io.Discard, body: body}, sent: n}
+		b.legs[l] = struct{}{}
+		b.reader(l)
+		if p, _ := s.WhiteSeen(time.Now()); len(p) != want {
+			t.Errorf("a leg that got %d: pairs %v, want %d", sent, p, want)
 		}
 	}
 }

@@ -21,7 +21,7 @@ func TestReadWhiteZone(t *testing.T) {
 	if err != nil || len(z.Mobile) != 1 || !z.Mobile[netip.MustParsePrefix("100.64.0.0/16")] || !z.RefuseHome || z.RefuseOpen {
 		t.Fatal(z, err)
 	}
-	for _, bad := range []string{"refuse home\n", "refuse all\n100.64.0.0/16\n", "100.64.0.1/16\n", "0.0.0.0/0\n", "2001:db8::/32\n", "100.64.0.0/16 1;\n"} {
+	for _, bad := range []string{"refuse home\n", "refuse open\n", "refuse all\n100.64.0.0/16\n", "100.64.0.1/16\n", "0.0.0.0/0\n", "2001:db8::/32\n", "100.64.0.0/16 1;\n"} {
 		os.WriteFile(p, []byte(bad), 0o600)
 		if _, err := readWhiteZone(p); err == nil {
 			t.Errorf("a bad file passed: %q", bad)
