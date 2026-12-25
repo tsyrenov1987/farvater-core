@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -185,15 +186,17 @@ func firstName(b []byte) (name string, whole bool) {
 		return "", false
 	}
 	if b[0] == 0x16 { // a TLS handshake record
-		_ = tls.Server(helloConn{r: bytes.NewReader(b)}, &tls.Config{
+		err := tls.Server(helloConn{r: bytes.NewReader(b)}, &tls.Config{
 			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 				name, whole = h.ServerName, true
 				return nil, net.ErrClosed // read, not answered
 			},
 		}).Handshake()
-		return name, whole
+		// Cut short, more of it may come; anything else wrong with it stays wrong.
+		cut := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		return name, whole || !cut
 	}
-	if b[0] < 'A' || b[0] > 'Z' {
+	if !httpStart(b) {
 		return "", true // no protocol that names a site
 	}
 	if !bytes.Contains(b, []byte("\r\n\r\n")) {
@@ -207,6 +210,18 @@ func firstName(b []byte) (name string, whole bool) {
 		return h, true
 	}
 	return req.Host, true
+}
+
+// httpStart reports whether b begins as an HTTP request, or as much of it as
+// has come does: SSH's banner, for one, does not.
+func httpStart(b []byte) bool {
+	for _, m := range []string{"GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "DELETE ", "PATCH ", "CONNECT "} {
+		n := min(len(m), len(b))
+		if string(b[:n]) == m[:n] {
+			return true
+		}
+	}
+	return false
 }
 
 // helloConn gives a TLS server the bytes already read and drops its answer.

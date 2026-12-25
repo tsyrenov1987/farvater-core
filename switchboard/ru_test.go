@@ -1,14 +1,17 @@
 package switchboard
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -497,11 +500,37 @@ func TestFirstName(t *testing.T) {
 		{"nothing", "", "", false},
 		{"http", "GET / HTTP/1.1\r\nHost: gosuslugi.ru:80\r\n\r\n", "gosuslugi.ru", true},
 		{"half of http", "GET / HTTP/1.1\r\nHo", "", false},
+		{"half of a method", "GE", "", false},
+		{"ssh", "SSH-2.0-OpenSSH_9.9\r\n", "", true},
+		{"a broken hello", "\x16\x03\x01\x00\x05\x01\x00\x00\x01\xff", "", true},
 		{"another protocol", "\x05\x01\x00", "", true},
 	} {
 		if name, whole := firstName([]byte(c.in)); name != c.name || whole != c.whole {
 			t.Errorf("%s: %q, %v; want %q, %v", c.what, name, whole, c.name, c.whole)
 		}
+	}
+}
+
+// On a computer the direct dial lasts as long as the handshake may: the app
+// still gets its answer, and the site goes over the paths at once.
+func TestRussianDialAsLongAsTheHandshake(t *testing.T) {
+	localhostIsRussian(t)
+	wire.SocketControl = func(string, string, syscall.RawConn) error {
+		time.Sleep(300 * time.Millisecond)
+		return errors.New("no answer")
+	}
+	t.Cleanup(func() { wire.SocketControl = nil })
+	s, _ := ruBoard(t)
+	s.handshake = 200 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // served once the time is set
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = s.serveListener(ctx, ln) }()
+	if _, status := socksTo(t, ln.Addr().String(), "localhost", 9); status != 0 {
+		t.Fatalf("reply %d, want 0 (taken over the paths)", status)
 	}
 }
 

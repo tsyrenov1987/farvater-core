@@ -163,6 +163,8 @@ type Switchboard struct {
 	order   []string
 	Skipped []string
 
+	handshake time.Duration // bounds an app's SOCKS5 handshake
+
 	// net is done once the device leaves the network a dial began on (dialCtx).
 	net atomic.Pointer[netEpoch]
 
@@ -243,7 +245,7 @@ func New(cfg Config, cat *catalogue.Catalogue) (*Switchboard, error) {
 	if l := cat.Lag; l != nil {
 		cfg.Brain.LagMs, cfg.Brain.LagFactor, cfg.Brain.LagGapMs = l.Ms, l.Factor, l.GapMs
 	}
-	s := &Switchboard{cfg: cfg, cat: cat, wires: map[string]wire.Wire{}, infos: map[string]brain.PathInfo{}, carried: map[string]*carried{}, started: time.Now(), savedAt: nowMs(), probe: probeWhite, count: probeCount, udpBack: map[string]int64{}, wantTill: map[string]int64{}, ruFailed: map[string]int64{}, letGone: make(chan struct{})}
+	s := &Switchboard{cfg: cfg, cat: cat, handshake: 10 * time.Second, wires: map[string]wire.Wire{}, infos: map[string]brain.PathInfo{}, carried: map[string]*carried{}, started: time.Now(), savedAt: nowMs(), probe: probeWhite, count: probeCount, udpBack: map[string]int64{}, wantTill: map[string]int64{}, ruFailed: map[string]int64{}, letGone: make(chan struct{})}
 	if f := labForeign; f != nil {
 		s.count = func(_ context.Context, hosts []string) int { return f(hosts) }
 	}
@@ -827,7 +829,7 @@ func serverSpeaksFirst(port int) bool {
 func (s *Switchboard) handle(ctx context.Context, c net.Conn) {
 	s.active.Add(1)
 	defer s.active.Add(-1)
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(s.handshake))
 	req, err := readSocks5(c, s.cfg.User, s.cfg.Pass)
 	if err != nil {
 		c.Close()
@@ -865,6 +867,9 @@ func (s *Switchboard) handle(ctx context.Context, c net.Conn) {
 	// and refused targets are no app's connection. Counted before the reply,
 	// so a client that has its reply already sees itself in Status.
 	s.flows.Add(1)
+	// A failed direct dial may have used up the handshake's time (on a computer
+	// it lasts as long): the reply gets its own.
+	_ = c.SetDeadline(time.Now().Add(s.handshake))
 	if err := replySocks5(c, 0); err != nil {
 		c.Close()
 		return
