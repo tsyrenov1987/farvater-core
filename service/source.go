@@ -76,6 +76,17 @@ func mirrors(source string) []string {
 	return append(out, "https://myorden.ru"+m[1], "https://joinorden.com"+m[1])
 }
 
+// unpaid says the server refused this computer because its add-on is not paid
+// (402). Only Orden answers so: a relay's own site has no such answer, so a
+// door's 402 is as final as a mirror's.
+func unpaid(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := httpCode.FindStringSubmatch(err.Error())
+	return m != nil && m[1] == "402"
+}
+
 // settled says a mirror's failure is the server's answer about the code,
 // which every other mirror would repeat (AccessCode.settled).
 func settled(err error) bool {

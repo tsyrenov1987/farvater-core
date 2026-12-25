@@ -102,6 +102,7 @@ func (s *Session) save(source string) bool {
 	}
 	s.imported = nil
 	s.prefs.Source, s.prefs.Text, s.prefs.Title, s.prefs.Paths, s.prefs.Provider = f.source, f.text, f.cat.Title, f.paths, f.provider
+	s.prefs.Unpaid = false
 	s.prefs.UpdatedMs = time.Now().UnixMilli()
 	s.writePrefs()
 	return true

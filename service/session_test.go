@@ -219,6 +219,54 @@ func TestSavedCopyThenFreshRemovesTheNote(t *testing.T) {
 	w.refreshNow(t, s, func(s *Session) bool { return !s.CurrentState().FromSaved })
 }
 
+func TestUnpaidComputerIsToldAndGoesOnPayment(t *testing.T) {
+	w := newWorld(t)
+	answer := errors.New("catalogue: HTTP 402: Orden")
+	w.fetch = func(string) error { return answer }
+	s := session(t, w, true)
+	s.prefs.Text = pathA
+	s.prefs.UpdatedMs = 1
+	s.Connect()
+	st := waitState(t, s, "on") // the saved copy goes on working
+	if !st.FromSaved || !st.Unpaid || st.UpdatedMs != 1 || len(w.fetched) != 1 {
+		t.Fatalf("%+v %v", st, w.fetched)
+	}
+	if again := New(s.dir, w.hooks(), t.Logf); !again.CurrentState().Unpaid {
+		t.Fatal("a restarted service forgot it")
+	}
+	set := func(err error) { w.mu.Lock(); answer = err; w.mu.Unlock() }
+	asked := func() int { w.mu.Lock(); defer w.mu.Unlock(); return len(w.fetched) }
+	set(errors.New("offline"))
+	n := asked()
+	w.refreshNow(t, s, func(*Session) bool { return asked() > n })
+	if !s.CurrentState().Unpaid {
+		t.Fatal("a network failure is not a payment")
+	}
+	set(nil)
+	w.refreshNow(t, s, func(s *Session) bool { return !s.CurrentState().FromSaved })
+	if st = s.CurrentState(); st.Unpaid || st.UpdatedMs <= 1 {
+		t.Fatalf("%+v", st)
+	}
+	set(errors.New("catalogue: HTTP 402")) // the add-on ends under the open tunnel
+	w.refreshNow(t, s, func(s *Session) bool { return s.CurrentState().Unpaid })
+	if s.CurrentState().State != "on" {
+		t.Fatal("the tunnel must stay")
+	}
+}
+
+func TestOtherFailuresAreNotUnpaid(t *testing.T) {
+	for _, e := range []string{"offline", "catalogue: HTTP 404", "catalogue: HTTP 403", "catalogue: HTTP 500"} {
+		w := newWorld(t)
+		w.fetch = func(string) error { return errors.New(e) }
+		s := session(t, w, true)
+		s.prefs.Text = pathA
+		s.Connect()
+		if st := waitState(t, s, "on"); st.Unpaid {
+			t.Fatalf("%s: %+v", e, st)
+		}
+	}
+}
+
 func TestRoutesOnlyAfterProof(t *testing.T) {
 	w := newWorld(t)
 	w.proofs = []Proof{{Error: "first"}, {Error: "second"}}
