@@ -220,6 +220,7 @@ func (s *settingsShaper) Read(p []byte) (int, error) {
 			// not the end: the line held waits for the rest of it.
 			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
 				in.flush()
+				s.timeTrailers(false)
 			}
 			in.err = err
 		}
@@ -237,7 +238,7 @@ func (s *settingsShaper) Read(p []byte) (int, error) {
 func (s *settingsShaper) timeTrailers(on bool) {
 	switch {
 	case on && s.trailers == nil:
-		s.trailers = time.AfterFunc(h1TrailerWait, func() { s.Conn.Close() })
+		s.trailers = time.AfterFunc(time.Duration(h1TrailerWait.Load()), func() { s.Conn.Close() })
 	case !on && s.trailers != nil:
 		s.trailers.Stop()
 		s.trailers = nil

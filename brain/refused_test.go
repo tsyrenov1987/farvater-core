@@ -53,18 +53,44 @@ func TestLeaderThatReachesNoSiteIsSwept(t *testing.T) {
 }
 
 // An app that asks only a couple of sites still gets away from a node that
-// reaches none, by the count of flows failed and the time (NoteQuiet).
+// reaches none, by the count of refusals and the time. One dead site, another
+// path's refusals or an answer between them raise no doubt.
 func TestLeaderThatReachesNoneOfAFewSitesIsSwept(t *testing.T) {
-	paths := sweepPaths()
-	br := New(DefaultConfig(), "t", paths, 7)
-	now := warm(br, paths, 1000)
-	br.Pick(now, "x", DstTLS443)
-	lead := br.Leader()
-	now += 2 * 60_000
-	for i := 0; i <= 13; i++ {
-		br.NoteQuiet(refusedBy(lead, i%3, now+int64(i)*10_000))
-	}
-	if br.SweepDue(now+130_001) == nil {
-		t.Fatalf("three sites refused for 130 s raise no doubt (%v)", br.J.Entries())
+	for _, tc := range []struct {
+		name  string
+		sites int
+		other bool // the refusals are another path's
+		heard bool // the leader answers now and then
+		want  bool
+	}{
+		{"two sites", 2, false, false, true},
+		{"three sites", 3, false, false, true},
+		{"one site", 1, false, false, false},
+		{"another path's", 2, true, false, false},
+		{"answers between", 2, false, true, false},
+	} {
+		paths := sweepPaths()
+		br := New(DefaultConfig(), "t", paths, 7)
+		now := warm(br, paths, 1000)
+		br.Pick(now, "x", DstTLS443)
+		path := br.Leader()
+		for _, p := range paths {
+			if tc.other && p.ID != br.Leader() {
+				path = p.ID
+			}
+		}
+		now += 2 * 60_000
+		for i := 0; i <= 30; i++ {
+			at := now + int64(i)*10_000
+			br.NoteQuiet(refusedBy(path, i%tc.sites, at))
+			if tc.heard && i%5 == 4 {
+				r := ok(700)
+				r.Path, r.AtMs, r.DurMs = path, at+1, 100
+				br.NoteQuiet(r)
+			}
+		}
+		if got := br.doubtAt != 0; got != tc.want {
+			t.Errorf("%s: doubt %v, want %v (%v)", tc.name, got, tc.want, br.J.Entries())
+		}
 	}
 }

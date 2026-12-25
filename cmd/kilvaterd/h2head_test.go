@@ -68,7 +68,7 @@ func TestH2HeadRoomLikeNginx(t *testing.T) {
 
 // Trailers do not hold a connection for ever, by size or by time.
 func TestH1TrailersEnd(t *testing.T) {
-	defer func(d time.Duration) { h1TrailerWait = d }(h1TrailerWait)
+	defer h1TrailerWait.Store(h1TrailerWait.Load())
 	const head = "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
 	line := "X: " + strings.Repeat("a", 995) + "\r\n"
 	for _, tc := range []struct {
@@ -81,7 +81,7 @@ func TestH1TrailersEnd(t *testing.T) {
 		{"40 KB", 40, time.Minute, true},
 		{"past their time", 1, -time.Second, true},
 	} {
-		h1TrailerWait = tc.wait
+		h1TrailerWait.Store(int64(tc.wait))
 		var h h1In
 		h.take([]byte(head))
 		for i := 0; i < tc.lines; i++ {
@@ -159,8 +159,8 @@ func TestH2CookieRoomIsPerField(t *testing.T) {
 // A visitor that falls silent inside its trailers is let go in time, and one
 // that ends them keeps its connection.
 func TestH1SilentTrailersEnd(t *testing.T) {
-	defer func(d time.Duration) { h1TrailerWait = d }(h1TrailerWait)
-	h1TrailerWait = 300 * time.Millisecond
+	defer h1TrailerWait.Store(h1TrailerWait.Load())
+	h1TrailerWait.Store(int64(300 * time.Millisecond))
 	key, _ := h2cTestKey(t)
 	addr := serveH2C(t, &kilvater.Server{
 		Verifier: kilvater.NewVerifier([]kilvater.Key{key}),

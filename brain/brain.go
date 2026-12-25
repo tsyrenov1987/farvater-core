@@ -180,6 +180,8 @@ type Brain struct {
 	quietRuns   int             // doubts nothing delivered raised in a row, none delivered between
 	refusedDst  map[string]bool // sites the leader's node could not reach since the leader last answered (noteRefused)
 	refusedRuns int             // ...and the doubts that raised in a row
+	refusedFrom int64           // when the first of refusedDst came
+	refusedN    int             // and how many refusals since
 
 	// when flows on the leader were left unanswered (NoteUnanswered), and when
 	// a path lost a sweep without delivering its probe, until it leads again

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -220,7 +221,9 @@ const (
 )
 
 // h1TrailerWait is how long a request's trailers may take in all.
-var h1TrailerWait = 2 * time.Minute
+var h1TrailerWait atomic.Int64
+
+func init() { h1TrailerWait.Store(int64(2 * time.Minute)) }
 
 // h1RefuseHeader names, in a head h1In has ended, the refusal nginx would
 // answer it with. No visitor knows the name.
@@ -477,7 +480,7 @@ func (h *h1In) headLine(line []byte) (keep bool) {
 		case err != nil:
 			h.off = true
 		case n == 0:
-			h.part, h.trailed, h.trailEnd = h1InTrailer, 0, time.Now().Add(h1TrailerWait)
+			h.part, h.trailed, h.trailEnd = h1InTrailer, 0, time.Now().Add(time.Duration(h1TrailerWait.Load()))
 		default:
 			h.left = n
 		}
