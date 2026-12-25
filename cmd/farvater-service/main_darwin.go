@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/tsyrenov1987/farvater-core/desktop"
+	"github.com/tsyrenov1987/farvater-core/selfupdate"
 	"github.com/tsyrenov1987/farvater-core/service"
 )
 
@@ -57,9 +59,16 @@ func main() {
 	case "run":
 		err = runDaemon()
 	case "install":
-		err = install()
+		// The app's path is given when the program is not run from inside it.
+		app := ""
+		if len(os.Args) > 2 {
+			app = os.Args[2]
+		}
+		err = install(app)
 	case "uninstall":
 		err = uninstall()
+	case selfupdate.RunCommand, selfupdate.RecoverCommand:
+		err = updateCommand(cmd)
 	case "version":
 		fmt.Println(service.Version)
 	default:
@@ -87,7 +96,9 @@ func runDaemon() error {
 		logf("socket: %v", err)
 		return err
 	}
-	go serve(l, s, newPeers(logf).admit, logf)
+	u := newUpdater(updatableApp(), logf)
+	go serve(l, desk{s, u}, newPeers(logf).admit, logf)
+	go u.Loop(context.Background())
 	logf("started, version %s", service.Version)
 	s.Resume()
 
@@ -168,7 +179,7 @@ func watchApp(gone chan<- struct{}) {
 	}
 }
 
-func install() error {
+func install(app string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("run as root")
 	}
@@ -195,7 +206,10 @@ func install() error {
 		}
 	}
 	_ = os.Remove(oldHelperPath)
-	if app := appBundle(exe); installedApp(app) {
+	if app == "" {
+		app = appBundle(exe)
+	}
+	if installedApp(app) {
 		if err := os.WriteFile(appFile, []byte(app+"\n"), 0o600); err != nil {
 			return err
 		}

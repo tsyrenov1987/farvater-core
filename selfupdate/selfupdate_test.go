@@ -1,0 +1,333 @@
+package selfupdate
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func signed(t *testing.T, k *ecdsa.PrivateKey, m any) string {
+	t.Helper()
+	b, _ := json.Marshal(m)
+	h := sha256.Sum256(b)
+	sig, err := ecdsa.SignASN1(rand.Reader, k, h[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b) + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func specFor(t *testing.T, k *ecdsa.PrivateKey, url string) string {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "url=" + url + ",key=" + base64.StdEncoding.EncodeToString(der)
+}
+
+func fileOf(body []byte, urls ...string) File {
+	h := sha256.Sum256(body)
+	return File{URLs: urls, Size: int64(len(body)), SHA256: hex.EncodeToString(h[:])}
+}
+
+func TestNewer(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"1.0.50", "1.0.49", true}, {"1.1", "1.0.99", true}, {"1.0.49", "1.0.49", false}, {"1.0.48", "1.0.49", false},
+		{"1.0.10", "1.0.9", true}, {"1.0", "1.0.0", false}, {"dev", "1.0.0", false}, {"1.0.50", "dev", false}, {"1.0.x", "1.0.0", false},
+	} {
+		if got := Newer(c.a, c.b); got != c.want {
+			t.Errorf("Newer(%s, %s) = %v", c.a, c.b, got)
+		}
+	}
+}
+
+func TestVerify(t *testing.T) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	good := Manifest{Version: "1.0.50", Files: map[string]File{"win": fileOf([]byte("x"), "https://a.example/x")}}
+	blob := signed(t, k, good)
+	if m, err := Verify(blob+"\n", &k.PublicKey); err != nil || m.Version != "1.0.50" {
+		t.Fatalf("%v %v", m, err)
+	}
+	evil := good
+	evil.Version = "9.9.9"
+	b, _ := json.Marshal(evil)
+	_, sig, _ := strings.Cut(blob, ".")
+	short := good
+	short.Files = map[string]File{"win": {URLs: []string{"https://a.example/x"}, Size: 1, SHA256: "abcd"}}
+	for name, s := range map[string]string{
+		"other key": signed(t, other, good), "tampered": base64.RawURLEncoding.EncodeToString(b) + "." + sig,
+		"empty": "", "no signature": base64.RawURLEncoding.EncodeToString(b) + ".", "short digest": signed(t, k, short),
+		"version": signed(t, k, Manifest{Version: "../../x"}), "a page": "<html>",
+	} {
+		if m, err := Verify(s, &k.PublicKey); err == nil {
+			t.Errorf("%s: taken: %+v", name, m)
+		}
+	}
+}
+
+type site struct {
+	manifest string
+	body     []byte
+	cut      int // bytes after which the first download breaks
+	ranges   []string
+}
+
+func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/manifest" {
+		_, _ = w.Write([]byte(s.manifest))
+		return
+	}
+	s.ranges = append(s.ranges, r.Header.Get("Range"))
+	if s.cut > 0 {
+		n := s.cut
+		s.cut = 0
+		w.Header().Set("Content-Length", "1000000")
+		_, _ = w.Write(s.body[:n])
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	http.ServeContent(w, r, "f", time.Time{}, strings.NewReader(string(s.body)))
+}
+
+func newTest(t *testing.T, version string, body []byte) (*Updater, *site, *ecdsa.PrivateKey) {
+	t.Helper()
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	s := &site{body: body}
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	s.manifest = signed(t, k, Manifest{Version: version, Files: map[string]File{"win": fileOf(body, srv.URL+"/f")}})
+	u := New(Config{Dir: filepath.Join(t.TempDir(), "update"), Version: "1.0.49", Platform: "win", App: "/app", Spec: specFor(t, k, srv.URL+"/manifest"),
+		Start: func(string, ...string) (func() error, error) { return nil, errors.New("no process here") }, Logf: t.Logf})
+	return u, s, k
+}
+
+func TestCheckDownloadsAndResumes(t *testing.T) {
+	body := []byte(strings.Repeat("0123456789", 5000))
+	u, s, _ := newTest(t, "1.0.50", body)
+	s.cut = 20000
+	if err := u.Check(context.Background()); err == nil {
+		t.Fatal("a broken download passed")
+	}
+	if st := u.Status(); st.State != Downloading || st.Version != "1.0.50" {
+		t.Fatalf("%+v", st)
+	}
+	if err := u.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := u.Status(); st.State != Ready {
+		t.Fatalf("%+v", st)
+	}
+	if len(s.ranges) != 2 || !strings.HasPrefix(s.ranges[1], "bytes=") {
+		t.Fatalf("did not go on: %q", s.ranges)
+	}
+	// What is there already is not fetched again.
+	if err := u.Check(context.Background()); err != nil || len(s.ranges) != 2 {
+		t.Fatalf("%v %q", err, s.ranges)
+	}
+}
+
+func TestCheckRefusesAnotherFile(t *testing.T) {
+	u, s, _ := newTest(t, "1.0.50", []byte("the real one"))
+	s.body = []byte("another one!")
+	if err := u.Check(context.Background()); err == nil {
+		t.Fatal("taken")
+	}
+	if left, _ := filepath.Glob(filepath.Join(u.c.Dir, "setup-*")); len(left) != 0 || u.Apply() == nil {
+		t.Fatalf("left %q", left)
+	}
+}
+
+func TestDownloadThatNeverComes(t *testing.T) {
+	u, s, _ := newTest(t, "1.0.50", []byte("the real one"))
+	s.body = []byte("another one!")
+	_ = u.Check(context.Background())
+	u.lateSince = u.lateSince.Add(-giveUp - time.Minute)
+	if err := u.Check(context.Background()); err == nil || u.Status().State != Failed {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+	s.body = []byte("the real one")
+	if err := u.Check(context.Background()); err != nil || u.Status().State != Ready {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+}
+
+func TestCheckNothingNewer(t *testing.T) {
+	for _, v := range []string{"1.0.49", "1.0.48"} {
+		u, s, _ := newTest(t, v, []byte("x"))
+		if err := u.Check(context.Background()); err != nil || u.Status().State != None || len(s.ranges) != 0 {
+			t.Fatalf("%s: %v %+v %q", v, err, u.Status(), s.ranges)
+		}
+	}
+}
+
+func TestCheckAfterFailure(t *testing.T) {
+	u, s, k := newTest(t, "1.0.50", []byte("x"))
+	if err := writeJSON(filepath.Join(u.c.Dir, resultFile), result{Version: "1.0.50", Error: "the new window"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Check(context.Background()); err != nil || u.Status().State != Failed || len(s.ranges) != 0 {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+	// The version after it is tried.
+	f := fileOf(s.body, strings.TrimSuffix(u.spec.urls[0], "/manifest")+"/f")
+	s.manifest = signed(t, k, Manifest{Version: "1.0.51", Files: map[string]File{"win": f}})
+	if err := u.Check(context.Background()); err != nil || u.Status().State != Ready {
+		t.Fatalf("%v %+v", err, u.Status())
+	}
+}
+
+func TestApplyWhoseProcessDoesNotStart(t *testing.T) {
+	u, _, _ := newTest(t, "1.0.50", []byte("x"))
+	if err := u.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if u.Apply() == nil {
+		t.Fatal("no error")
+	}
+	if _, err := os.Stat(filepath.Join(u.c.Dir, jobFile)); err == nil || u.Status().State != Ready {
+		t.Fatalf("job left, or not offered again: %+v", u.Status())
+	}
+}
+
+func TestApplyOnce(t *testing.T) {
+	u, _, _ := newTest(t, "1.0.50", []byte("x"))
+	end := make(chan struct{})
+	u.c.Start = func(string, ...string) (func() error, error) {
+		return func() error { <-end; return nil }, nil
+	}
+	if err := u.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if u.Apply() == nil {
+		t.Fatal("twice")
+	}
+	close(end)
+	for i := 0; u.Status().State != Failed; i++ {
+		if i > 200 {
+			t.Fatalf("%+v", u.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// fake is a machine whose steps may be told to fail.
+type fake struct {
+	calls                     []string
+	prepare, install, restore error
+	version                   string
+	windows                   []int
+	comes                     bool
+}
+
+func (f *fake) say(s string)                 { f.calls = append(f.calls, s) }
+func (f *fake) Prepare(string, string) error { f.say("prepare"); return f.prepare }
+func (f *fake) Windows() []int               { return f.windows }
+func (f *fake) Install(string) error         { f.say("install"); return f.install }
+func (f *fake) Open(who []int) int           { f.say("open"); return len(who) }
+func (f *fake) Ask() (string, Status, error) { return f.version, Status{Window: f.comes}, nil }
+func (f *fake) Restore() error               { f.say("restore"); return f.restore }
+func (f *fake) Clean()                       { f.say("clean") }
+
+func TestRun(t *testing.T) {
+	s, w, a := serviceWait, windowWait, askEvery
+	serviceWait, windowWait, askEvery = 30*time.Millisecond, 30*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { serviceWait, windowWait, askEvery = s, w, a })
+	boom := errors.New("boom")
+	for name, c := range map[string]struct {
+		m     fake
+		phase string
+		steps string
+		ok    bool
+		kept  bool // the job stays for the next start
+	}{
+		"works":                {fake{version: "1.0.50", windows: []int{1}, comes: true}, preparing, "prepare install open clean", true, false},
+		"nobody's window":      {fake{version: "1.0.50"}, preparing, "prepare install open clean", true, false},
+		"not prepared":         {fake{prepare: boom}, preparing, "prepare clean", false, false},
+		"installer failed":     {fake{install: boom}, preparing, "prepare install restore open clean", false, false},
+		"old service answers":  {fake{version: "1.0.49"}, preparing, "prepare install restore open clean", false, false},
+		"window does not come": {fake{version: "1.0.50", windows: []int{1}}, preparing, "prepare install open restore open clean", false, false},
+		"cut short":            {fake{}, installing, "restore open clean", false, false},
+		"cannot be taken back": {fake{install: boom, restore: boom}, preparing, "prepare install restore", false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "setup-1")
+			_ = os.WriteFile(file, []byte("x"), 0o600)
+			_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", From: "1.0.49", File: file, Want: fileOf([]byte("x"), "u"), Phase: c.phase})
+			m := c.m
+			err := Run(dir, func(string) Machine { return &m }, t.Logf)
+			if got := strings.Join(m.calls, " "); got != c.steps {
+				t.Errorf("steps %q, want %q", got, c.steps)
+			}
+			if r := readResult(dir); (err == nil) != c.ok || r == nil || r.OK != c.ok || r.Version != "1.0.50" {
+				t.Errorf("err %v, result %+v", err, r)
+			}
+			if _, err := os.Stat(filepath.Join(dir, jobFile)); (err == nil) != c.kept {
+				t.Errorf("job left: %v", err == nil)
+			}
+		})
+	}
+}
+
+func TestRunRefusesAChangedFile(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "setup-1")
+	_ = os.WriteFile(file, []byte("y"), 0o600)
+	_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", File: file, Want: fileOf([]byte("x"), "u"), Phase: preparing})
+	m := &fake{}
+	if err := Run(dir, func(string) Machine { return m }, t.Logf); err == nil || strings.Join(m.calls, " ") != "clean" {
+		t.Fatalf("%v %q", err, m.calls)
+	}
+}
+
+func TestRecover(t *testing.T) {
+	dir := t.TempDir()
+	put := func(phase string) { _ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", Phase: phase}) }
+	run := func() string {
+		m := &fake{}
+		_ = Recover(dir, func(string) Machine { return m }, t.Logf)
+		return strings.Join(m.calls, " ")
+	}
+	put(installing)
+	release, err := lock(filepath.Join(dir, lockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := run(); got != "" {
+		t.Fatalf("while another is at it: %q", got)
+	}
+	release()
+	if got := run(); got != "restore open clean" {
+		t.Fatalf("%q", got)
+	}
+	if got := run(); got != "" {
+		t.Fatalf("with no job: %q", got)
+	}
+	_ = os.Remove(filepath.Join(dir, resultFile))
+	put(preparing)
+	if got := run(); got != "clean" || readResult(dir) != nil {
+		t.Fatalf("%q %+v", got, readResult(dir))
+	}
+}

@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -21,6 +22,7 @@ import (
 	"golang.zx2c4.com/wireguard/ipc/namedpipe"
 
 	"github.com/tsyrenov1987/farvater-core/desktop"
+	"github.com/tsyrenov1987/farvater-core/selfupdate"
 	"github.com/tsyrenov1987/farvater-core/service"
 )
 
@@ -60,6 +62,8 @@ func main() {
 		err = install()
 	case "uninstall":
 		err = uninstall()
+	case selfupdate.RunCommand, selfupdate.RecoverCommand:
+		err = updateCommand(cmd)
 	case "version":
 		fmt.Println(service.Version)
 	default:
@@ -181,7 +185,9 @@ func (handler) Execute(_ []string, r <-chan svc.ChangeRequest, st chan<- svc.Sta
 		logf("pipe: %v", err)
 		return true, 2
 	}
-	go serve(l, s, newPeers(logf).admit, logf)
+	u := newUpdater(updatableApp(), logf)
+	go serve(l, desk{s, u}, newPeers(logf).admit, logf)
+	go u.Loop(context.Background())
 	logf("started, version %s", service.Version)
 	s.Resume()
 	st <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
