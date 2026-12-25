@@ -85,6 +85,29 @@ func TestWatchSeen(t *testing.T) {
 	}
 }
 
+// A door is noted by a bond's leg, and not by a stream of its own.
+func TestDoorByLegOnly(t *testing.T) {
+	join, err := AppendJoin(nil, [SessionIDLen]byte{1}, 0, NetTCP, "127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open bytes.Buffer
+	WriteFrame(&open, FrameOpen, []byte{255, 0}) // a network no one serves
+	WritePad(&open)
+	for want, first := range [][]byte{open.Bytes(), JoinFrames(join)} {
+		s := &Server{Metrics: NewMetrics(nil)}
+		s.SetWhiteHosts(WhiteHosts{"k1.test": WhiteInBond})
+		s.SetWhiteZone(WhiteZone{Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}})
+		r := httptest.NewRequest("POST", "https://k1.test/x", bytes.NewReader(first))
+		up := s.watchSeen(r, "ab12", r.Body)
+		s.frames(r.Context(), r.Host, "ab12", up, func() io.Writer { return io.Discard }, nil)
+		io.ReadAll(up) // what the leg would have read
+		if _, d := s.WhiteSeen(time.Now()); len(d) != want {
+			t.Errorf("first frame %d: doors %v, want %d", first[0], d, want)
+		}
+	}
+}
+
 // What is noted does not pile up when no one asks for it.
 func TestSeenSweeps(t *testing.T) {
 	s := &Server{}
@@ -133,7 +156,9 @@ func TestSeenByConfirmation(t *testing.T) {
 		b := NewBond()
 		body := watched(s, &up)
 		l := &bondLeg{rw: &legRW{Reader: body, Writer: io.Discard, body: body}, sent: n}
+		b.mu.Lock()
 		b.legs[l] = struct{}{}
+		b.mu.Unlock()
 		b.reader(l)
 		if p, _ := s.WhiteSeen(time.Now()); len(p) != want {
 			t.Errorf("a leg that got %d: pairs %v, want %d", sent, p, want)
