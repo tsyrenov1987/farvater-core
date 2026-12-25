@@ -65,19 +65,22 @@ func installWhiteZone(path string, srv *kilvater.Server) {
 // gone, no one is refused by it.
 const whiteOpenStale = time.Minute
 
-// readWhiteOpen reads the addresses that reach the host by themselves. A
-// missing, stale or unreadable file names no one; a line that is not an
-// address is skipped.
-func readWhiteOpen(path string, now time.Time) map[netip.Addr]bool {
-	out := map[netip.Addr]bool{}
+// readWhiteOpen reads who has a free way in: an address a line, or "key" and
+// the key's label. A missing, stale or unreadable file names no one; a line
+// that is neither is skipped.
+func readWhiteOpen(path string, now time.Time) kilvater.WhiteOpen {
+	out := kilvater.WhiteOpen{Addrs: map[netip.Addr]bool{}, Keys: map[string]bool{}}
 	st, err := os.Stat(path)
 	if err != nil || now.Sub(st.ModTime()) > whiteOpenStale {
 		return out
 	}
 	data, _ := os.ReadFile(path)
 	for line := range strings.Lines(string(data)) {
-		if a, err := netip.ParseAddr(strings.TrimSpace(line)); err == nil {
-			out[a.Unmap()] = true
+		line = strings.TrimSpace(line)
+		if label, ok := strings.CutPrefix(line, "key "); ok {
+			out.Keys[label] = true
+		} else if a, err := netip.ParseAddr(line); err == nil {
+			out.Addrs[a.Unmap()] = true
 		}
 	}
 	return out

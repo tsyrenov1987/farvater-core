@@ -385,7 +385,7 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		s.refuseOutOfZone(r)
+		s.refuseOutOfZone(r, id.Label())
 		var ka *keepalive
 		defer func() {
 			if ka != nil {

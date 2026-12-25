@@ -43,9 +43,9 @@ type Server struct {
 
 	split splitTable // live split sessions by sid (split.go)
 
-	white    atomic.Pointer[WhiteHosts]          // the metered entrances (whitemeter.go)
-	zone     atomic.Pointer[WhiteZone]           // who they are for (whitezone.go)
-	zoneOpen atomic.Pointer[map[netip.Addr]bool] // who has a free way in
+	white    atomic.Pointer[WhiteHosts] // the metered entrances (whitemeter.go)
+	zone     atomic.Pointer[WhiteZone]  // who they are for (whitezone.go)
+	zoneOpen atomic.Pointer[WhiteOpen]  // who has a free way in
 
 	// SplitKeepalive is the quiet after which a split downlink sends a PAD,
 	// by the request's Host; the entry "" is for every other host, and with
@@ -292,7 +292,7 @@ func (s *Server) tunnel(w http.ResponseWriter, r *http.Request, ks *keyStat, lab
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	s.refuseOutOfZone(r)
+	s.refuseOutOfZone(r, label)
 	answer := func() io.Writer {
 		w.WriteHeader(http.StatusOK)
 		fl.Flush()

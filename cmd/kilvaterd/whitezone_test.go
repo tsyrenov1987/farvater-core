@@ -28,14 +28,14 @@ func TestReadWhiteZone(t *testing.T) {
 
 func TestReadWhiteOpen(t *testing.T) {
 	p, now := filepath.Join(t.TempDir(), "o"), time.Now()
-	if o := readWhiteOpen(p, now); len(o) != 0 {
+	if o := readWhiteOpen(p, now); len(o.Addrs)+len(o.Keys) != 0 {
 		t.Fatal("a missing file named someone", o)
 	}
-	os.WriteFile(p, []byte("192.0.2.1\njunk\n2001:db8::1\n"), 0o600)
-	if o := readWhiteOpen(p, now); len(o) != 2 || !o[netip.MustParseAddr("192.0.2.1")] {
+	os.WriteFile(p, []byte("192.0.2.1\njunk\n2001:db8::1\nkey ab12\n"), 0o600)
+	if o := readWhiteOpen(p, now); len(o.Addrs) != 2 || !o.Addrs[netip.MustParseAddr("192.0.2.1")] || len(o.Keys) != 1 || !o.Keys["ab12"] {
 		t.Fatal(o)
 	}
-	if o := readWhiteOpen(p, now.Add(2*whiteOpenStale)); len(o) != 0 {
+	if o := readWhiteOpen(p, now.Add(2*whiteOpenStale)); len(o.Addrs)+len(o.Keys) != 0 {
 		t.Fatal("a stale file named someone", o)
 	}
 }
