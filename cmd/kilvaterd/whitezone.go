@@ -74,7 +74,10 @@ func readWhiteOpen(path string, now time.Time) kilvater.WhiteOpen {
 	if err != nil || now.Sub(st.ModTime()) > whiteOpenStale {
 		return out
 	}
-	data, _ := os.ReadFile(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("-white-open-file: %v", err)
+	}
 	for line := range strings.Lines(string(data)) {
 		line = strings.TrimSpace(line)
 		if label, ok := strings.CutPrefix(line, "key "); ok {

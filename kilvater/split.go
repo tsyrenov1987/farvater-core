@@ -324,8 +324,14 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 	// A key over its byte limit opens no new session; a running one goes on.
 	fresh := !(id.V2 && s.Metrics != nil && s.MaxBytesPerKey > 0 &&
 		s.Metrics.stat(id.Label()).windowBytes(time.Now(), s.MaxBytesWindow) >= s.MaxBytesPerKey)
-	ss, ok := s.split.get(sid, id, time.Now(), fresh, kind == splitDown)
+	// A piece ahead of or behind a downlink refused for its place would leave a
+	// session no one ends before splitIdle.
+	out := kind == splitUp && s.outOfZone(s.whiteFrom(clientAddr(r.Header), id.Label()), r.Host)
+	ss, ok := s.split.get(sid, id, time.Now(), fresh && !out, kind == splitDown)
 	if !ok {
+		if out {
+			panic(http.ErrAbortHandler)
+		}
 		s.Decoy.ServeHTTP(w, r)
 		return
 	}
@@ -371,6 +377,7 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 		// read of the session's pipe, and the stream would stay, with its
 		// place in the key's limit, for the life of the process.
 		defer context.AfterFunc(r.Context(), func() { s.split.drop(sid, ss, io.ErrClosedPipe) })()
+		s.refuseOutOfZone(r, id.Label())
 		// Verified, but this downlink was already served on this host, by a
 		// sister process or before a restart: a replay (salt.go). After the
 		// key's limits, so that a key at its limit leaves no files.
@@ -385,7 +392,6 @@ func (s *Server) serveSplit(w http.ResponseWriter, r *http.Request, id Identity,
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		s.refuseOutOfZone(r, id.Label())
 		var ka *keepalive
 		defer func() {
 			if ka != nil {

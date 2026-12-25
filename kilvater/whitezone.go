@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 )
 
 // WhiteZone tells from a client's address whether a metered entrance is for
@@ -42,7 +43,13 @@ type WhiteOpen struct {
 }
 
 // SetWhiteOpen replaces the open list. Safe while serving.
-func (s *Server) SetWhiteOpen(o WhiteOpen) { s.zoneOpen.Store(&o) }
+func (s *Server) SetWhiteOpen(o WhiteOpen) {
+	s.zoneOpen.Store(&o)
+	if s.Metrics != nil {
+		s.Metrics.whiteOpenAddrs.Store(int64(len(o.Addrs)))
+		s.Metrics.whiteOpenKeys.Store(int64(len(o.Keys)))
+	}
+}
 
 // clientAddr is the client's address by the CDN edge's word: the last
 // X-Forwarded-For entry, the one the edge itself added, or X-Real-IP.
@@ -76,6 +83,12 @@ func (s *Server) whiteFrom(a netip.Addr, label string) whiteFrom {
 	return from
 }
 
+// outOfZone tells whether a stream at host from such a place is refused.
+func (s *Server) outOfZone(from whiteFrom, host string) bool {
+	z := s.zone.Load()
+	return z != nil && (from == fromHome && z.RefuseHome || from == fromOpen && z.RefuseOpen) && s.whiteHost(host, false)
+}
+
 // refuseOutOfZone counts a stream at an always metered entrance by where it
 // came from, and aborts it, before it is answered, if that is a place such an
 // entrance is not for. A flow it carried before is not spared: the client has
@@ -85,11 +98,16 @@ func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 		return
 	}
 	from := s.whiteFrom(clientAddr(r.Header), label)
-	s.Metrics.whiteFrom[from].Add(1)
-	z := s.zone.Load()
-	if z == nil || !(from == fromHome && z.RefuseHome || from == fromOpen && z.RefuseOpen) {
-		return
+	// By entrance: a CDN that gives its own address for the client's shows
+	// here, before anyone is refused by it. whiteHost keeps the names few.
+	host := bareHost(r.Host)
+	n, ok := s.Metrics.whiteFrom.Load(host)
+	if !ok {
+		n, _ = s.Metrics.whiteFrom.LoadOrStore(host, new([len(whiteFromNames)]atomic.Int64))
 	}
-	s.Metrics.whiteOut.Add(1)
-	panic(http.ErrAbortHandler)
+	n.(*[len(whiteFromNames)]atomic.Int64)[from].Add(1)
+	if s.outOfZone(from, r.Host) {
+		s.Metrics.whiteOut.Add(1)
+		panic(http.ErrAbortHandler)
+	}
 }

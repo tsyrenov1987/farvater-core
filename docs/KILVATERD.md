@@ -300,7 +300,7 @@ came through the hosts of `-white-hosts-file`. They count frames (headers and pa
 above the payload counters, and below the CDN's bill: HTTP requests of a split uplink, the seal's 18 bytes a record,
 keepalive PADs and a stream's first frames are not in them. `kilvater_white_hosts` is the number of hosts loaded: `0` means the white counters stand still.
 `kilvater_white_blocked_keys` is the size of `-white-block-file` in force, `kilvater_white_refused_total` counts streams refused there because the key is in `-white-block-file`.
-`kilvater_white_from_total{from="mobile|home|open|unknown"}` counts the streams at the always metered hosts by where they came from, and `kilvater_white_out_of_zone_total` those refused for it (`-white-nets-file`).
+`kilvater_white_from_total{host="…",from="mobile|home|open|unknown"}` counts the streams at the always metered hosts by where they came from, and `kilvater_white_out_of_zone_total` those refused for it (`-white-nets-file`). Before a `refuse` line goes in, every host has to show `mobile` streams: a CDN that gives its own address instead of the client's would show none. `kilvater_white_open_addrs` and `_keys` are the sizes of `-white-open-file` as read.
 
 **Per-key limits** are off by default. `-max-bytes-per-key N` refuses a key's *new* streams once it has carried
 `N` payload bytes up+down; `-max-streams-per-key N` caps its concurrent streams. With `-max-bytes-window D` the byte count is per window of length `D`, starting at the key's first stream; the counts live in memory, so a restart starts every window anew. The stream cap is checked and counted in one step, so streams arriving together cannot exceed it. A refused request gets the

@@ -55,12 +55,8 @@ func TestWhiteZone(t *testing.T) {
 		}
 		text := promText(m)
 		for _, n := range []string{"unknown", "mobile", "home", "open"} {
-			want := 0
-			if n == tc.from {
-				want = 1
-			}
-			if !strings.Contains(text, fmt.Sprintf("kilvater_white_from_total{from=%q} %d\n", n, want)) {
-				t.Errorf("%s from %q: count of %s is not %d", tc.host, tc.xff, n, want)
+			if strings.Contains(text, fmt.Sprintf("kilvater_white_from_total{host=%q,from=%q} 1\n", tc.host, n)) != (n == tc.from) {
+				t.Errorf("%s from %q: the count of %s is off", tc.host, tc.xff, n)
 			}
 		}
 		if tc.refused != strings.Contains(text, "\nkilvater_white_out_of_zone_total 1\n") {

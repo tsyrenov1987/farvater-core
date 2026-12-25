@@ -250,8 +250,9 @@ func TestBondPacketWhiteBlocked(t *testing.T) {
 		if p, _, err := ps.ReadPacket(); err != nil || !strings.HasSuffix(string(p), ":ping") {
 			t.Errorf("mode %q live on %d: answer %q (%v)", mode, liveLeg, p, err)
 		}
-		// the refused leg is known for silent: the next association does not wait on it
-		if w.legUDP(0) != legSilent || w.legUDP(1) == legSilent {
+		// the refused leg is known for it, by the reset or by the silence before
+		// it: the next association does not wait on it
+		if w.resting(0) == 0 && w.legUDP(0) != legSilent || w.legUDP(1) == legSilent {
 			t.Errorf("mode %q live on %d: legs %v %v, want only the refused one silent", mode, liveLeg, w.legUDP(0), w.legUDP(1))
 		}
 		ps.Close()

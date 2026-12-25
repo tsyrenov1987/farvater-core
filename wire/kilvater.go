@@ -668,7 +668,8 @@ type streamAnswer interface {
 
 // answered waits until the server has taken the stream (KV-R3). The server
 // answers 200 as soon as the request is admitted, before it reads OPEN
-// (Server.tunnel, serveSplit), so this may be asked before the first
+// (Server.tunnel, serveSplit; not for a key on pause at a metered entrance,
+// whose answer waits for OPEN), so this may be asked before the first
 // datagram: OPEN rides with that one and is not owed for the answer.
 func (s *kilPacketSession) answered(ctx context.Context) error {
 	if a, ok := s.conn.(streamAnswer); ok {

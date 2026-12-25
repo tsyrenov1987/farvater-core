@@ -42,11 +42,16 @@ func (s *Server) whiteHost(host string, bond bool) bool {
 	if hosts == nil {
 		return false
 	}
+	when, ok := (*hosts)[bareHost(host)]
+	return ok && (when == WhiteAlways || bond)
+}
+
+// bareHost is a request's Host as -white-hosts-file writes it.
+func bareHost(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	when, ok := (*hosts)[strings.ToLower(host)]
-	return ok && (when == WhiteAlways || bond)
+	return strings.ToLower(host)
 }
 
 // SetWhiteBlocked replaces the keys (by label) that may not use the metered

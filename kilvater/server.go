@@ -323,6 +323,10 @@ func (s *Server) frames(ctx context.Context, host, label string, up io.ReadClose
 		return true
 	}
 	held := ks != nil && ks.whiteOff.Load() && s.whiteHost(host, false)
+	if held && !s.sess.anyWhite(label) && !bonds.anyWhite(label) {
+		s.Metrics.whiteRefused.Add(1) // no flow of the key may come back here: no need to ask
+		return false
+	}
 	if !held && !begin() {
 		return true
 	}
