@@ -260,7 +260,7 @@ func (b *Brain) noteRefused(r Receipt) {
 	if r.Path != b.leader || r.Dst == "" || r.AtMs-r.DurMs < max(b.leaderSince, b.switchedAt) {
 		return
 	}
-	if b.refusedDst == nil {
+	if b.refusedDst == nil || b.refusedFrom < b.switchedAt {
 		b.refusedDst, b.refusedFrom, b.refusedN = map[string]bool{}, r.AtMs, 0
 	}
 	b.refusedDst[r.Dst] = true
