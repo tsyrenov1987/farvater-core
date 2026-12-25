@@ -128,7 +128,9 @@ func TestProveDelivers(t *testing.T) {
 // A site the person asked about: its answer is told as it came, and the
 // connection proof's progress is not touched.
 func TestCheckLeavesProgressAlone(t *testing.T) {
+	var ua string
 	srv, probe := probeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		ua = r.Header.Get("User-Agent")
 		w.WriteHeader(401)
 		_, _ = w.Write([]byte("key, please"))
 	})
@@ -137,9 +139,12 @@ func TestCheckLeavesProgressAlone(t *testing.T) {
 	s.proofSize.Store(9)
 	c := &socksCarrier{t: t, user: "u", pass: "p", to: hostport(srv.URL), receipt: true, host: "example.com"}
 	var read, size atomic.Int64
-	p := fetchOver(context.Background(), c, "u", "p", probe, checkTimeout, &read, &size)
+	p := fetchOver(context.Background(), c, "u", "p", probe, checkTimeout, true, &read, &size)
 	if p.OK || p.Error != "HTTP 401" || p.Bytes != 11 || p.Rail != "reality" {
 		t.Fatalf("%+v", p)
+	}
+	if !strings.Contains(ua, "Chrome/") || strings.Contains(ua, "farvater") {
+		t.Fatalf("a site is asked as a browser asks, got %q", ua)
 	}
 	if s.proofRead.Load() != 7 || s.proofSize.Load() != 9 {
 		t.Fatalf("progress %d of %d", s.proofRead.Load(), s.proofSize.Load())

@@ -115,6 +115,8 @@ func newKilWire(s PathSpec, dial func(context.Context) (net.Conn, error)) (*kilW
 	if p := h2ProfileFor(s.Fingerprint); p != nil {
 		w.mux = newH2Mux(shapedDial(dial, p), 0, 0)
 		w.mux.tr = p.transport(0, 0)
+	} else if s.Mode == "split" {
+		w.mux = newH2Mux(shapedDial(dial, plainH2), 0, 0)
 	} else {
 		w.mux = newH2Mux(dial, 0, 0)
 	}

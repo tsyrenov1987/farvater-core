@@ -164,6 +164,9 @@ func browserHeadersAs(h http.Header, variant, fp string) {
 	browserHeaders(h, variant)
 }
 
+// PageHeaders adds the headers Chrome opens a page with.
+func PageHeaders(h http.Header) { browserHeaders(h, "navigate") }
+
 // browserHeaders adds the headers Chrome sends, for the request variant
 // "ws" (a WebSocket upgrade), "fetch" (an XHTTP/gRPC request), "navigate"
 // (opening a page) or an asset the page loads: "style", "script", "image",

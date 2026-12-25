@@ -651,14 +651,14 @@ func ProveDelivery(probeURL string, timeoutMs int) string {
 	}
 	ctx, c := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer c()
-	p := proveOnce(ctx, s, addr, su, sp, probeURL)
+	p := proveOnce(ctx, s, addr, su, sp, probeURL, asked)
 	// The catalogue's probe got no answer at all: the probe's own site may be
 	// what failed (a single target is a single point of failure), so the
 	// second one is asked before the tunnel is called broken. Only a probe
 	// the caller left to the core, and only with time left for it.
 	if !asked && !p.OK && p.Bytes == 0 && probeURL != FallbackProbeURL {
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) >= fallbackProbeMin {
-			if q := proveOnce(ctx, s, addr, su, sp, FallbackProbeURL); q.OK {
+			if q := proveOnce(ctx, s, addr, su, sp, FallbackProbeURL, false); q.OK {
 				q.Tried = switchboard.JoinProbeTries(p.Tried, q.Tried)
 				return toJSON(q)
 			}
@@ -674,7 +674,9 @@ const FallbackProbeURL = "https://www.gstatic.com/generate_204"
 const fallbackProbeMin = 3 * time.Second
 
 // proveOnce fetches probeURL through the switchboard s and says what arrived.
-func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, probeURL string) proof {
+// asPage asks as Chrome opens a page: some sites refuse anything that names
+// itself a program, and the check would call such a site closed to this address.
+func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, probeURL string, asPage bool) proof {
 	probeRead.Store(0)
 	probeSize.Store(0)
 	u, err := url.Parse(probeURL)
@@ -692,7 +694,11 @@ func proveOnce(ctx context.Context, s *switchboard.Switchboard, addr, su, sp, pr
 	var first time.Duration
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first = time.Since(start) }}
 	req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "GET", probeURL, nil)
-	req.Header.Set("User-Agent", "farvater-probe/"+switchboard.Version)
+	if asPage {
+		wire.PageHeaders(req.Header)
+	} else {
+		req.Header.Set("User-Agent", "farvater-probe/"+switchboard.Version)
+	}
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		p := proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}

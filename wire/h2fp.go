@@ -14,6 +14,8 @@ import (
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 )
 
 // A browser's HTTP/2 differs from Go's in what goes into the frames: the
@@ -49,7 +51,17 @@ type h2Profile struct {
 	// navigate), and on every other request. Headers not listed follow in
 	// the Transport's order.
 	navigate, other []string
+
+	// plain leaves the Transport's HTTP/2 as it is, Go's, but for one thing:
+	// a split request's data headers go after all the others (dataLast).
+	plain bool
 }
+
+// plainH2 is what a split path wears when its fingerprint has no profile. Go
+// writes headers in map order, so there the tag in the Cookie could come after
+// kilobytes of X-Sd- data, and a server could not tell its client from a
+// stranger until the whole head was in (OA-04, docs/AUDIT.md).
+var plainH2 = &h2Profile{plain: true}
 
 var chromeH2 = &h2Profile{
 	headerTable:   65536,
@@ -207,7 +219,7 @@ func (s *h2Shaper) Write(p []byte) (int, error) {
 		s.hdrHeld = s.hdrHeld[:0]
 		s.hdrT.Stop()
 	}
-	hold := s.preface && holdHeaders(b)
+	hold := s.preface && !s.p.plain && holdHeaders(b)
 	if !s.preface {
 		if len(b) < len(http2.ClientPreface) {
 			s.keep(b)
@@ -227,11 +239,11 @@ func (s *h2Shaper) Write(p []byte) (int, error) {
 		payload := b[9 : 9+n]
 		var err error
 		switch {
-		case typ == h2FrameSettings && flags&h2FlagAck == 0:
+		case typ == h2FrameSettings && flags&h2FlagAck == 0 && !s.p.plain:
 			out = s.settings(out, payload)
 		case typ == h2FrameHeaders || typ == h2FrameContinuation:
 			out, err = s.headers(out, typ, flags, id, payload)
-		case typ == h2FrameWindowUpdate && n == 4:
+		case typ == h2FrameWindowUpdate && n == 4 && !s.p.plain:
 			out = s.window(out, id, binary.BigEndian.Uint32(payload)&(1<<31-1))
 		default:
 			out = append(out, b[:9+n]...)
@@ -397,7 +409,9 @@ func (s *h2Shaper) headers(out []byte, typ, flags byte, id uint32, payload []byt
 		return out, err
 	}
 	var prio []byte
-	if isRequest(fields) {
+	if s.p.plain {
+		fields = dataLast(fields)
+	} else if isRequest(fields) {
 		fields = s.p.order(fields)
 		dep, weight := s.newStream(id, fields, s.blockES)
 		prio = []byte{byte(dep>>24) | 0x80, byte(dep >> 16), byte(dep >> 8), byte(dep), byte(weight - 1)}
@@ -444,6 +458,24 @@ func isRequest(fields []hpack.HeaderField) bool {
 	}
 	return false
 }
+
+// dataLast moves a split request's data headers behind the others, each group
+// keeping its own order.
+func dataLast(fields []hpack.HeaderField) []hpack.HeaderField {
+	out := make([]hpack.HeaderField, 0, len(fields))
+	var data []hpack.HeaderField
+	for _, f := range fields {
+		if strings.HasPrefix(f.Name, splitDataPrefix) {
+			data = append(data, f)
+		} else {
+			out = append(out, f)
+		}
+	}
+	return append(out, data...)
+}
+
+// splitDataPrefix is kilvater.SplitHeader as HTTP/2 writes it.
+var splitDataPrefix = strings.ToLower(kilvater.SplitHeader)
 
 // order puts a request's fields in the profile's order.
 func (p *h2Profile) order(fields []hpack.HeaderField) []hpack.HeaderField {

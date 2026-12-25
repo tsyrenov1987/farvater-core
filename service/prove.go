@@ -57,7 +57,7 @@ const fallbackProbe = "https://www.gstatic.com/generate_204"
 // proveOver fetches the probe through the switchboard, as every app's traffic
 // goes, and says what actually arrived (mobile.ProveDelivery on the phones).
 func (s *Session) proveOver(ctx context.Context, sb carrier, user, pass, probeURL string) Proof {
-	return fetchOver(ctx, sb, user, pass, probeURL, proofTimeout, &s.proofRead, &s.proofSize)
+	return fetchOver(ctx, sb, user, pass, probeURL, proofTimeout, false, &s.proofRead, &s.proofSize)
 }
 
 // checkTimeout: how long one site of the window's service check is waited for.
@@ -79,12 +79,14 @@ func (s *Session) check(probeURL string) Proof {
 		return Proof{Error: "not running"}
 	}
 	var read, size atomic.Int64
-	return fetchOver(l.run, sb, l.user, l.pass, probeURL, checkTimeout, &read, &size)
+	return fetchOver(l.run, sb, l.user, l.pass, probeURL, checkTimeout, true, &read, &size)
 }
 
 // fetchOver fetches probeURL through the switchboard and says what arrived,
-// counting the body into read and its announced length into size.
-func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, timeout time.Duration, read, size *atomic.Int64) Proof {
+// counting the body into read and its announced length into size. asPage asks
+// as Chrome opens a page: some sites refuse anything that names itself a
+// program, and the check would call such a site closed to this address.
+func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, timeout time.Duration, asPage bool, read, size *atomic.Int64) Proof {
 	read.Store(0)
 	size.Store(0)
 	u, err := url.Parse(probeURL)
@@ -116,7 +118,11 @@ func fetchOver(ctx context.Context, sb carrier, user, pass, probeURL string, tim
 	var first atomic.Int64
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.Store(time.Since(start).Milliseconds()) }}
 	req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "GET", probeURL, nil)
-	req.Header.Set("User-Agent", "farvater-probe/"+Version)
+	if asPage {
+		wire.PageHeaders(req.Header)
+	} else {
+		req.Header.Set("User-Agent", "farvater-probe/"+Version)
+	}
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		p := Proof{Ms: time.Since(start).Milliseconds(), Error: err.Error()}
