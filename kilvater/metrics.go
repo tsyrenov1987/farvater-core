@@ -461,6 +461,9 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		keys, addrs := m.whiteCrowd.sizes(i)
 		fmt.Fprintf(w, "kilvater_white_from_keys{from=%q} %d\nkilvater_white_from_addrs{from=%q} %d\n", from, keys, from, addrs)
 	}
+	for p, keys := range m.whiteCrowd.netKeys() {
+		fmt.Fprintf(w, "kilvater_white_home_net_keys{net=%q} %d\n", p, keys)
+	}
 
 	fmt.Fprintf(w, "# HELP kilvater_dial_fail_reasons_total targets the server could not reach, by reason\n# TYPE kilvater_dial_fail_reasons_total counter\n")
 	for i, n := range dialFailNames {

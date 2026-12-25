@@ -48,6 +48,41 @@ type whiteCrowd struct {
 	mu    sync.Mutex
 	keys  [len(whiteFromNames)]map[string]struct{}
 	addrs [len(whiteFromNames)]map[netip.Addr]struct{}
+	// The keys from home that no free entrance served at that address then, by
+	// network: a carrier missing in WhiteZone.Mobile shows here.
+	nets map[netip.Prefix]map[string]struct{}
+}
+
+const whiteNetsMax = 3000
+
+func (c *whiteCrowd) addNet(label string, a netip.Addr) {
+	p, err := a.Prefix(16)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nets[p] == nil {
+		if len(c.nets) >= whiteNetsMax {
+			return
+		}
+		if c.nets == nil {
+			c.nets = map[netip.Prefix]map[string]struct{}{}
+		}
+		c.nets[p] = map[string]struct{}{}
+	}
+	c.nets[p][label] = struct{}{}
+}
+
+// netKeys returns how many keys addNet had from each network.
+func (c *whiteCrowd) netKeys() map[netip.Prefix]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[netip.Prefix]int, len(c.nets))
+	for p, keys := range c.nets {
+		out[p] = len(keys)
+	}
+	return out
 }
 
 const whiteCrowdMax = 50000 // of each
@@ -145,7 +180,7 @@ func (s *Server) watchSeen(r *http.Request, label string, up io.ReadCloser) io.R
 	sr := &seenReader{ReadCloser: up, s: s, p: WhitePair{Label: label}}
 	if !s.whiteHost(r.Host, true) {
 		sr.p.Addr = parseAddr(r.Header.Get("X-Real-IP"))
-		if !sr.p.Addr.IsValid() || z.notClient(sr.p.Addr) || s.whiteFrom(sr.p.Addr, "") == fromHome {
+		if !sr.p.Addr.IsValid() || z.notClient(sr.p.Addr) {
 			return up
 		}
 	}
@@ -251,6 +286,9 @@ func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 	addr := edgeClient(r.Header)
 	from := s.whiteFrom(addr, label)
 	s.Metrics.whiteCrowd.add(from, label, addr)
+	if open := s.zoneOpen.Load(); from == fromHome && (open == nil || !(*open)[WhitePair{label, addr}]) {
+		s.Metrics.whiteCrowd.addNet(label, addr)
+	}
 	// By entrance: a CDN that gives its own address for the client's shows
 	// here, before anyone is refused by it. whiteHost keeps the names few.
 	host := bareHost(r.Host)

@@ -40,7 +40,7 @@ func TestSplitPieceOutOfZone(t *testing.T) {
 }
 
 // A pair is noted by what the client confirms to have got on a stream at a free
-// entrance that gives a mobile address: not a relay's, which may work in the
+// entrance that gives the client's address: not a relay's, which may work in the
 // zone too, and not at a metered one. What was only sent, or came up, is no proof.
 func TestWatchSeen(t *testing.T) {
 	for _, tc := range []struct {
@@ -51,7 +51,7 @@ func TestWatchSeen(t *testing.T) {
 		{"free.test", "100.64.0.9", "ab12", whiteSeenDown, 1, 0},
 		{"free.test", "2001:db8::1", "ab12", whiteSeenDown, 1, 0},
 		{"free.test", "100.64.0.9", "ab12", whiteSeenDown - 1, 0, 0},
-		{"free.test", "203.0.113.5", "ab12", whiteSeenDown, 0, 0}, // a relay
+		{"free.test", "203.0.113.5", "ab12", whiteSeenDown, 1, 0}, // home: never "open", but told in the networks
 		{"free.test", "2001:db8::5", "ab12", whiteSeenDown, 0, 0}, // a relay of ours
 		{"free.test", "::1", "ab12", whiteSeenDown, 0, 0},
 		{"free.test", "127.0.0.1", "ab12", whiteSeenDown, 0, 0},

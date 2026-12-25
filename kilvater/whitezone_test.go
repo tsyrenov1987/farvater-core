@@ -71,6 +71,11 @@ func TestWhiteZone(t *testing.T) {
 		if tc.from != "" && !strings.Contains(text, fmt.Sprintf("kilvater_white_from_keys{from=%q} 1\n", tc.from)) {
 			t.Errorf("%s from %q: the key is not counted", tc.host, tc.xff)
 		}
+		// 192.0.2.9 has a free way in, 192.0.2.1 has none.
+		if strings.Contains(text, "kilvater_white_home_net_keys{net=\"192.0.0.0/16\"} 1\n") != (tc.from == "home" && tc.xff == "192.0.2.1") ||
+			strings.Contains(text, tc.xff+"\"") && tc.xff != "" {
+			t.Errorf("%s from %q: the networks of home are off", tc.host, tc.xff)
+		}
 		if tc.refused != strings.Contains(text, fmt.Sprintf("\nkilvater_white_out_of_zone_total{from=%q} 1\n", tc.from)) {
 			t.Errorf("%s from %q: the refusal count is off", tc.host, tc.xff)
 		}
