@@ -18,7 +18,6 @@ import (
 // entrances and an address it cannot tell are never refused.
 func TestWhiteZone(t *testing.T) {
 	mobile := map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}
-	open := map[netip.Addr]bool{netip.MustParseAddr("100.64.0.9"): true, netip.MustParseAddr("192.0.2.9"): true, netip.MustParseAddr("2001:db8::9"): true}
 	count := kilvater.WhiteZone{Mobile: mobile}
 	home := kilvater.WhiteZone{Mobile: mobile, RefuseHome: true}
 	both := kilvater.WhiteZone{Mobile: mobile, RefuseHome: true, RefuseOpen: true}
@@ -49,7 +48,11 @@ func TestWhiteZone(t *testing.T) {
 		srv, m, id, k := v2Server(t, "sub-z")
 		srv.SetWhiteHosts(kilvater.WhiteHosts{"st7.test": kilvater.WhiteAlways, "k1.test": kilvater.WhiteInBond})
 		srv.SetWhiteZone(tc.zone)
-		srv.SetWhiteOpen(kilvater.WhiteOpen{Addrs: open, Keys: map[string]bool{kilvater.Identity{V2: true, KeyID: id}.Label(): true}})
+		open := map[kilvater.WhitePair]bool{}
+		for _, a := range []string{"100.64.0.9", "192.0.2.9", "2001:db8::9"} {
+			open[kilvater.WhitePair{Label: kilvater.Identity{V2: true, KeyID: id}.Label(), Addr: netip.MustParseAddr(a)}] = true
+		}
+		srv.SetWhiteOpen(open)
 		if got := zoneRefuses(t, srv, id, k, tc.host, tc.xff); got != tc.refused {
 			t.Errorf("%s from %q, home=%v open=%v: refused=%v", tc.host, tc.xff, tc.zone.RefuseHome, tc.zone.RefuseOpen, got)
 		}
@@ -65,29 +68,18 @@ func TestWhiteZone(t *testing.T) {
 	}
 }
 
-// An address in the open list is not enough: carriers share one among many, and
-// only the key served by a free entrance too is out of the zone.
-func TestWhiteZoneOpenNeedsKey(t *testing.T) {
-	addr := netip.MustParseAddr("100.64.0.9")
-	for _, o := range []kilvater.WhiteOpen{
-		{Addrs: map[netip.Addr]bool{addr: true}, Keys: map[string]bool{"other": true}},
-		{Addrs: map[netip.Addr]bool{addr: true}},
-		{},
-	} {
-		srv, _, id, k := v2Server(t, "sub-z")
-		srv.SetWhiteHosts(kilvater.WhiteHosts{"st7.test": kilvater.WhiteAlways})
-		srv.SetWhiteZone(kilvater.WhiteZone{RefuseOpen: true})
-		srv.SetWhiteOpen(o)
-		if zoneRefuses(t, srv, id, k, "st7.test", addr.String()) {
-			t.Errorf("refused with %v", o)
-		}
-	}
+// Subscribers of a carrier share an address, and a key's devices may be in
+// different places: a stranger at the client's address and the client's other
+// device at another one, both open, together do not refuse it in the zone.
+func TestWhiteZoneOpenIsAPair(t *testing.T) {
+	addr, other := netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("100.64.0.10")
 	srv, _, id, k := v2Server(t, "sub-z")
+	label := kilvater.Identity{V2: true, KeyID: id}.Label()
 	srv.SetWhiteHosts(kilvater.WhiteHosts{"st7.test": kilvater.WhiteAlways})
 	srv.SetWhiteZone(kilvater.WhiteZone{RefuseOpen: true})
-	srv.SetWhiteOpen(kilvater.WhiteOpen{Keys: map[string]bool{kilvater.Identity{V2: true, KeyID: id}.Label(): true}})
+	srv.SetWhiteOpen(map[kilvater.WhitePair]bool{{Label: "stranger", Addr: addr}: true, {Label: label, Addr: other}: true})
 	if zoneRefuses(t, srv, id, k, "st7.test", addr.String()) {
-		t.Error("refused by the key alone")
+		t.Error("refused by an address and a key that are not one client")
 	}
 }
 

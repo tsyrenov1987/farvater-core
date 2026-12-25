@@ -1,21 +1,24 @@
 package kilvater
 
 import (
+	"io"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // WhiteZone tells from a client's address whether a metered entrance is for
 // it. The entrances are paid for the mobile networks under the white lists:
 // there no packet reaches a foreign server, so an address that is not a mobile
-// carrier's, or one that reaches this server by itself while its key is served
-// by a free entrance, has a free way in.
+// carrier's, or one from which the same key is served by a free entrance, has a
+// free way in.
 type WhiteZone struct {
 	Mobile     map[netip.Prefix]bool // the carriers' networks; empty: no address is told apart
 	RefuseHome bool                  // refuse an address outside Mobile, not only count it
-	RefuseOpen bool                  // refuse an address and key in the open list, not only count it
+	RefuseOpen bool                  // refuse a key at an address in the open list, not only count it
 }
 
 // whiteFrom is where a stream at a metered entrance came from.
@@ -33,22 +36,110 @@ var whiteFromNames = [...]string{"unknown", "mobile", "home", "open"}
 // SetWhiteZone replaces the networks and what is refused. Safe while serving.
 func (s *Server) SetWhiteZone(z WhiteZone) { s.zone.Store(&z) }
 
-// WhiteOpen is who has a free way in now: the addresses that reach this server
-// by themselves, and the keys (by label) that free entrances serve. A stream is
-// out of the zone when both name it: subscribers of a carrier share an address,
-// and a key's devices may be in different places.
-type WhiteOpen struct {
-	Addrs map[netip.Addr]bool
-	Keys  map[string]bool
+// WhitePair is a key (by label) at an address.
+type WhitePair struct {
+	Label string
+	Addr  netip.Addr
 }
 
-// SetWhiteOpen replaces the open list. Safe while serving.
-func (s *Server) SetWhiteOpen(o WhiteOpen) {
-	s.zoneOpen.Store(&o)
+// SetWhiteOpen replaces who has a free way in now: the pairs that free
+// entrances serve (WhiteSeen, of every process of the host). The pair, not the
+// address and the key each by itself: subscribers of a carrier share an address,
+// and a key's devices may be in different places. Safe while serving.
+func (s *Server) SetWhiteOpen(open map[WhitePair]bool) {
+	s.zoneOpen.Store(&open)
 	if s.Metrics != nil {
-		s.Metrics.whiteOpenAddrs.Store(int64(len(o.Addrs)))
-		s.Metrics.whiteOpenKeys.Store(int64(len(o.Keys)))
+		s.Metrics.whiteOpen.Store(int64(len(open)))
 	}
+}
+
+const (
+	// whiteSeenDown is what a stream has to have carried down before it proves a
+	// way in: under the white lists a connection stalls after its first tens of
+	// kilobytes, and what is written then still fits the buffers on the way.
+	whiteSeenDown = 128 << 10
+	// whiteSeenFor is how long the last bytes from the client prove it.
+	whiteSeenFor = 30 * time.Second
+)
+
+// whiteSeen is when each pair was last heard at a free entrance, and each key
+// at one metered in bonds only, whose edge has to filter by itself.
+type whiteSeen struct {
+	mu    sync.Mutex
+	pairs map[WhitePair]time.Time
+	doors map[string]time.Time
+}
+
+// WhiteSeen returns the pairs that free entrances of this process serve now,
+// and the keys now at the entrances metered in bonds only.
+func (s *Server) WhiteSeen(now time.Time) (pairs []WhitePair, doors []string) {
+	w := &s.seen
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for p, at := range w.pairs {
+		if now.Sub(at) > whiteSeenFor {
+			delete(w.pairs, p)
+			continue
+		}
+		pairs = append(pairs, p)
+	}
+	for l, at := range w.doors {
+		if now.Sub(at) > whiteSeenFor {
+			delete(w.doors, l)
+			continue
+		}
+		doors = append(doors, l)
+	}
+	return pairs, doors
+}
+
+// watchSeen wraps a POST stream's two directions to note its client in seen.
+// The front proxy has to give a free entrance's client address in X-Real-IP;
+// without it, and for the v1 keys, whose label is everyone's, nothing is noted.
+func (s *Server) watchSeen(r *http.Request, label string, down io.Writer) (io.ReadCloser, io.Writer) {
+	if z := s.zone.Load(); z == nil || len(z.Mobile) == 0 || label == LabelV1 || s.whiteHost(r.Host, false) {
+		return r.Body, down
+	}
+	sr := &seenReader{ReadCloser: r.Body, s: s, p: WhitePair{Label: label}}
+	if !s.whiteHost(r.Host, true) {
+		sr.p.Addr = clientAddr(r.Header)
+		if !sr.p.Addr.IsValid() || s.whiteFrom(sr.p.Addr, "") == fromHome {
+			return r.Body, down
+		}
+	}
+	return sr, &meteredWriter{down, &sr.down}
+}
+
+// seenReader notes the client by what comes from it: what is written to it may
+// never arrive.
+type seenReader struct {
+	io.ReadCloser
+	s    *Server
+	p    WhitePair // no address: an entrance metered in bonds only
+	down atomic.Int64
+	last time.Time
+}
+
+func (r *seenReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n == 0 || r.p.Addr.IsValid() && r.down.Load() < whiteSeenDown {
+		return n, err
+	}
+	if now := time.Now(); now.Sub(r.last) > time.Second {
+		r.last = now
+		w := &r.s.seen
+		w.mu.Lock()
+		if w.pairs == nil {
+			w.pairs, w.doors = map[WhitePair]time.Time{}, map[string]time.Time{}
+		}
+		if r.p.Addr.IsValid() {
+			w.pairs[r.p] = now
+		} else {
+			w.doors[r.p.Label] = now
+		}
+		w.mu.Unlock()
+	}
+	return n, err
 }
 
 // clientAddr is the client's address by the CDN edge's word: the last
@@ -77,7 +168,7 @@ func (s *Server) whiteFrom(a netip.Addr, label string) whiteFrom {
 			}
 		}
 	}
-	if open := s.zoneOpen.Load(); from != fromHome && open != nil && open.Addrs[a] && open.Keys[label] {
+	if open := s.zoneOpen.Load(); from != fromHome && open != nil && (*open)[WhitePair{label, a}] {
 		return fromOpen
 	}
 	return from

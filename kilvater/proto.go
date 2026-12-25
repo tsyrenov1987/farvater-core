@@ -312,8 +312,11 @@ func (id Identity) Label() string {
 	if id.V2 {
 		return id.KeyID.String()
 	}
-	return "v1"
+	return LabelV1
 }
+
+// LabelV1 is the one label of every v1 client.
+const LabelV1 = "v1"
 
 const maxMasterHits = 4
 

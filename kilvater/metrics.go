@@ -50,25 +50,25 @@ type Metrics struct {
 
 	bond bondMetrics
 
-	connsTotal                    atomic.Int64
-	connsOpen                     atomic.Int64
-	handshakeFail                 atomic.Int64
-	streamsTotal                  atomic.Int64
-	streamsOpen                   atomic.Int64
-	authFailures                  atomic.Int64
-	limitRejects                  atomic.Int64
-	openTimeouts                  atomic.Int64
-	dialFails                     atomic.Int64
-	dialWhy                       [len(dialFailNames)]atomic.Int64
-	dialForbidden                 atomic.Int64
-	upBytes                       atomic.Int64
-	downBytes                     atomic.Int64
-	whiteHosts                    atomic.Int64
-	whiteBlocked                  atomic.Int64
-	whiteRefused                  atomic.Int64
-	whiteOut                      atomic.Int64
-	whiteFrom                     sync.Map // host → *[len(whiteFromNames)]atomic.Int64
-	whiteOpenAddrs, whiteOpenKeys atomic.Int64
+	connsTotal    atomic.Int64
+	connsOpen     atomic.Int64
+	handshakeFail atomic.Int64
+	streamsTotal  atomic.Int64
+	streamsOpen   atomic.Int64
+	authFailures  atomic.Int64
+	limitRejects  atomic.Int64
+	openTimeouts  atomic.Int64
+	dialFails     atomic.Int64
+	dialWhy       [len(dialFailNames)]atomic.Int64
+	dialForbidden atomic.Int64
+	upBytes       atomic.Int64
+	downBytes     atomic.Int64
+	whiteHosts    atomic.Int64
+	whiteBlocked  atomic.Int64
+	whiteRefused  atomic.Int64
+	whiteOut      atomic.Int64
+	whiteFrom     sync.Map // host → *[len(whiteFromNames)]atomic.Int64
+	whiteOpen     atomic.Int64
 
 	verifier *Verifier
 }
@@ -440,9 +440,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_white_hosts", "gauge", "metered CDN entrances loaded; 0 means kilvater_key_white_* counts nothing", m.whiteHosts.Load()},
 		{"kilvater_white_blocked_keys", "gauge", "keys loaded from -white-block-file", m.whiteBlocked.Load()},
 		{"kilvater_white_refused_total", "counter", "streams refused at a metered entrance: the key is in -white-block-file", m.whiteRefused.Load()},
-		{"kilvater_white_open_addrs", "gauge", "addresses in -white-open-file; 0 with addresses at work means it is not read", m.whiteOpenAddrs.Load()},
-		{"kilvater_white_open_keys", "gauge", "keys in -white-open-file", m.whiteOpenKeys.Load()},
-		{"kilvater_white_out_of_zone_total", "counter", "streams refused at a metered entrance: the address is not a mobile one or has a free way in", m.whiteOut.Load()},
+		{"kilvater_white_open_pairs", "gauge", "keys, by address, that free entrances of the host serve now, as read from -white-open-dir", m.whiteOpen.Load()},
+		{"kilvater_white_out_of_zone_total", "counter", "streams refused at a metered entrance: the address is not a mobile one or the key has a free way in from it", m.whiteOut.Load()},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", s.name, s.help, s.name, s.typ, s.name, s.val)
 	}

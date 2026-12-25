@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -61,30 +62,66 @@ func installWhiteZone(path string, srv *kilvater.Server) {
 	})
 }
 
-// whiteOpenStale is how long the open list holds without a new write: its job
-// gone, no one is refused by it.
-const whiteOpenStale = time.Minute
+// whiteOpenStale is how long a process's file holds without a new write.
+const whiteOpenStale = 20 * time.Second
 
-// readWhiteOpen reads who has a free way in: an address a line, or "key" and
-// the key's label. A missing, stale or unreadable file names no one; a line
-// that is neither is skipped.
-func readWhiteOpen(path string, now time.Time) kilvater.WhiteOpen {
-	out := kilvater.WhiteOpen{Addrs: map[netip.Addr]bool{}, Keys: map[string]bool{}}
-	st, err := os.Stat(path)
-	if err != nil || now.Sub(st.ModTime()) > whiteOpenStale {
-		return out
+// shareWhiteOpen keeps dir/<name> with whom the free entrances of this process
+// serve now, and the server with what every process of the host has written
+// there: one entrance's streams and another's may be served by two processes.
+func shareWhiteOpen(dir, name string, srv *kilvater.Server) {
+	failed := false
+	for ; ; time.Sleep(5 * time.Second) {
+		now := time.Now()
+		err := writeWhiteOpen(dir, name, srv, now)
+		open, rerr := readWhiteOpen(dir, now)
+		srv.SetWhiteOpen(open)
+		if err = errors.Join(err, rerr); err != nil && !failed {
+			log.Printf("-white-open-dir: %v", err)
+		}
+		failed = err != nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		log.Printf("-white-open-file: %v", err)
+}
+
+func writeWhiteOpen(dir, name string, srv *kilvater.Server, now time.Time) error {
+	pairs, doors := srv.WhiteSeen(now)
+	var b strings.Builder
+	for _, p := range pairs {
+		fmt.Fprintf(&b, "pair %s %s\n", p.Label, p.Addr)
 	}
-	for line := range strings.Lines(string(data)) {
-		line = strings.TrimSpace(line)
-		if label, ok := strings.CutPrefix(line, "key "); ok {
-			out.Keys[label] = true
-		} else if a, err := netip.ParseAddr(line); err == nil {
-			out.Addrs[a.Unmap()] = true
+	for _, l := range doors {
+		fmt.Fprintf(&b, "door %s\n", l)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "."+name)
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, name))
+}
+
+// readWhiteOpen reads the pairs of every fresh file in dir. A file that cannot
+// be read, and a line that is no pair, name no one.
+func readWhiteOpen(dir string, now time.Time) (map[kilvater.WhitePair]bool, error) {
+	out := map[kilvater.WhitePair]bool{}
+	files, err := os.ReadDir(dir)
+	for _, f := range files {
+		st, serr := f.Info()
+		if strings.HasPrefix(f.Name(), ".") || serr != nil || now.Sub(st.ModTime()) > whiteOpenStale {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(dir, f.Name()))
+		err = errors.Join(err, rerr)
+		for line := range strings.Lines(string(data)) {
+			w := strings.Fields(line)
+			if len(w) != 3 || w[0] != "pair" {
+				continue
+			}
+			if a, perr := netip.ParseAddr(w[2]); perr == nil {
+				out[kilvater.WhitePair{Label: w[1], Addr: a}] = true
+			}
 		}
 	}
-	return out
+	return out, err
 }

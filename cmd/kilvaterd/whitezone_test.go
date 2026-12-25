@@ -1,11 +1,14 @@
 package main
 
 import (
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 )
 
 func TestReadWhiteZone(t *testing.T) {
@@ -27,15 +30,20 @@ func TestReadWhiteZone(t *testing.T) {
 }
 
 func TestReadWhiteOpen(t *testing.T) {
-	p, now := filepath.Join(t.TempDir(), "o"), time.Now()
-	if o := readWhiteOpen(p, now); len(o.Addrs)+len(o.Keys) != 0 {
-		t.Fatal("a missing file named someone", o)
+	dir, now := filepath.Join(t.TempDir(), "o"), time.Now()
+	if o, _ := readWhiteOpen(dir, now); len(o) != 0 {
+		t.Fatal("a missing directory named someone", o)
 	}
-	os.WriteFile(p, []byte("192.0.2.1\njunk\n2001:db8::1\nkey ab12\n"), 0o600)
-	if o := readWhiteOpen(p, now); len(o.Addrs) != 2 || !o.Addrs[netip.MustParseAddr("192.0.2.1")] || len(o.Keys) != 1 || !o.Keys["ab12"] {
-		t.Fatal(o)
+	if err := writeWhiteOpen(dir, "a", &kilvater.Server{}, now); err != nil {
+		t.Fatal(err)
 	}
-	if o := readWhiteOpen(p, now.Add(2*whiteOpenStale)); len(o.Addrs)+len(o.Keys) != 0 {
+	os.WriteFile(filepath.Join(dir, "b"), []byte("pair ab12 192.0.2.1\njunk\npair ab12\npair ab12 x\ndoor cd34\npair cd34 2001:db8::1\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, ".c"), []byte("pair half 192.0.2.1\n"), 0o600)
+	want := map[kilvater.WhitePair]bool{{Label: "ab12", Addr: netip.MustParseAddr("192.0.2.1")}: true, {Label: "cd34", Addr: netip.MustParseAddr("2001:db8::1")}: true}
+	if o, err := readWhiteOpen(dir, now); err != nil || !maps.Equal(o, want) {
+		t.Fatal(o, err)
+	}
+	if o, _ := readWhiteOpen(dir, now.Add(2*whiteOpenStale)); len(o) != 0 {
 		t.Fatal("a stale file named someone", o)
 	}
 }
