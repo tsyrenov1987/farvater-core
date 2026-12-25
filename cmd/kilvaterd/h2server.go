@@ -108,13 +108,14 @@ func (l *shapedListener) Accept() (net.Conn, error) {
 // value already comes out right from nginxH2Server's MaxUploadBufferPerConnection.
 type settingsShaper struct {
 	net.Conn
-	mu   sync.Mutex
-	done bool
-	buf  []byte
-	hdr  headerShaper
-	h1   *h1Shaper // set once the first write shows HTTP/1.1 (h1shape.go)
-	h1q  []h1Asked // requests announced before that
-	in   h1In      // what the visitor sends, followed while it is HTTP/1.1; Read's alone
+	trailers *time.Timer // running while Read is inside a request's trailers
+	mu       sync.Mutex
+	done     bool
+	buf      []byte
+	hdr      headerShaper
+	h1       *h1Shaper // set once the first write shows HTTP/1.1 (h1shape.go)
+	h1q      []h1Asked // requests announced before that
+	in       h1In      // what the visitor sends, followed while it is HTTP/1.1; Read's alone
 
 	refused atomic.Bool // in has refused a head or broken a line: Close lingers
 	shut    atomic.Bool // CloseWrite has been called
@@ -210,6 +211,7 @@ func (s *settingsShaper) Read(p []byte) (int, error) {
 		}
 		n, err := s.Conn.Read(p)
 		in.take(p[:n])
+		s.timeTrailers(in.part == h1InTrailer && !in.off && !in.dead)
 		if in.dead || in.broke {
 			s.refused.Store(true) // an answer that closes the connection, as nginx's
 		}
@@ -227,6 +229,19 @@ func (s *settingsShaper) Read(p []byte) (int, error) {
 		in.out = nil
 	}
 	return n, nil
+}
+
+// timeTrailers ends the connection if the trailers it is in do not end in
+// h1TrailerWait: take judges the time only when bytes come. The deadline is
+// net/http's to set, so a timer of its own does it.
+func (s *settingsShaper) timeTrailers(on bool) {
+	switch {
+	case on && s.trailers == nil:
+		s.trailers = time.AfterFunc(h1TrailerWait, func() { s.Conn.Close() })
+	case !on && s.trailers != nil:
+		s.trailers.Stop()
+		s.trailers = nil
+	}
 }
 
 // h1Request notes an HTTP/1.1 request the handler is about to answer.

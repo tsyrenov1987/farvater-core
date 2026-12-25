@@ -51,3 +51,20 @@ func TestLeaderThatReachesNoSiteIsSwept(t *testing.T) {
 		t.Fatalf("leader %s, want %s, the path that delivered", br.Leader(), fast)
 	}
 }
+
+// An app that asks only a couple of sites still gets away from a node that
+// reaches none, by the count of flows failed and the time (NoteQuiet).
+func TestLeaderThatReachesNoneOfAFewSitesIsSwept(t *testing.T) {
+	paths := sweepPaths()
+	br := New(DefaultConfig(), "t", paths, 7)
+	now := warm(br, paths, 1000)
+	br.Pick(now, "x", DstTLS443)
+	lead := br.Leader()
+	now += 2 * 60_000
+	for i := 0; i <= 13; i++ {
+		br.NoteQuiet(refusedBy(lead, i%3, now+int64(i)*10_000))
+	}
+	if br.SweepDue(now+130_001) == nil {
+		t.Fatalf("three sites refused for 130 s raise no doubt (%v)", br.J.Entries())
+	}
+}

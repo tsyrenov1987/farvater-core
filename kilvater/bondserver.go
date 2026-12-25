@@ -262,6 +262,9 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	wg.Add(2)
 	downEnded := make(chan struct{})  // the target's side has ended
 	upMoved := make(chan struct{}, 1) // the client has sent payload
+	// A reset is told once: the write that meets it takes it, and the read
+	// beside it then sees a plain end.
+	var upBroke atomic.Bool
 	// Once the target has ended its side and the client's reader has taken
 	// all of it, the client has a while to end its own, counted from its last
 	// payload; one that never does would hold the bond, its legs and their
@@ -314,7 +317,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 				ks.addDown(ctx, n)
 			}
 			if err != nil {
-				if err == io.EOF {
+				if err == io.EOF && !upBroke.Load() {
 					b.CloseWrite()
 				} else {
 					b.CloseWriteReset()
@@ -340,6 +343,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 					// The target is gone; what it said before that is still
 					// on its way to the client, and its reader above tells
 					// the client of the end.
+					upBroke.Store(true)
 					io.Copy(io.Discard, b)
 					return
 				}

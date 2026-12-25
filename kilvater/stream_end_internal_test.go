@@ -334,3 +334,32 @@ func TestResumeTailsPerKey(t *testing.T) {
 		t.Fatalf("the key's counts are kept: %v", tab.keys)
 	}
 }
+
+// A target that ends its own side while the upload's tail is still queued goes
+// on reading: the tail reaches it whole, whichever of the two comes first.
+func TestResumeTailOutlivesTargetsEnd(t *testing.T) {
+	for _, first := range []string{"client", "target"} {
+		var tab sessions
+		remote, peer := newHalfPipe()
+		se := tab.add(sessKey{label: "k", sid: SessionID{1}}, remote, 1<<20, 0)
+		for i := 0; i < 4; i++ {
+			if err := se.enqueue(make([]byte, 16<<10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if first == "client" {
+			se.finish()
+			time.Sleep(20 * time.Millisecond)
+			peer.CloseWrite()
+		} else {
+			peer.CloseWrite()
+			time.Sleep(20 * time.Millisecond)
+			se.finish()
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got, _ := io.ReadAll(peer); len(got) != 64<<10 {
+			t.Errorf("%s ended first: the target got %d bytes of %d", first, len(got), 64<<10)
+		}
+		peer.Close()
+	}
+}

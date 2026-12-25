@@ -443,8 +443,7 @@ func (se *session) readRemote() {
 			if err == nil {
 				se.discardRemote(p)
 			} else {
-				se.remote.Close()
-				se.tailDone()
+				se.targetEnded(err)
 			}
 			return
 		}
@@ -470,11 +469,22 @@ func (se *session) readRemote() {
 func (se *session) discardRemote(p []byte) {
 	for {
 		if _, err := se.remote.Read(p); err != nil {
-			se.remote.Close()
-			se.tailDone()
+			se.targetEnded(err)
 			return
 		}
 	}
+}
+
+// targetEnded closes the connection of a flow that is over once its target has
+// ended. A target that only ended its own side may still be reading: the
+// upload's tail goes out first.
+func (se *session) targetEnded(err error) {
+	if err == io.EOF {
+		se.dropWhenDrained()
+		return
+	}
+	se.remote.Close()
+	se.tailDone()
 }
 
 // drainWait is how long a flow the client has ended may take to give the

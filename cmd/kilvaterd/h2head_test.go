@@ -155,3 +155,29 @@ func TestH2CookieRoomIsPerField(t *testing.T) {
 		t.Fatal("two cookies of 7000 fit nginx's room")
 	}
 }
+
+// A visitor that falls silent inside its trailers is let go in time, and one
+// that ends them keeps its connection.
+func TestH1SilentTrailersEnd(t *testing.T) {
+	defer func(d time.Duration) { h1TrailerWait = d }(h1TrailerWait)
+	h1TrailerWait = 300 * time.Millisecond
+	key, _ := h2cTestKey(t)
+	addr := serveH2C(t, &kilvater.Server{
+		Verifier: kilvater.NewVerifier([]kilvater.Key{key}),
+		Decoy:    newNginxDecoy(&nginxFiles{root: http.Dir(t.TempDir()), scheme: "https"}),
+	})
+	for end, open := range map[string]bool{"X: a\r\n": false, "X: a\r\n\r\n": true} {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		io.WriteString(c, "POST /a.css HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"+end)
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = io.Copy(io.Discard, c)
+		ne, ok := err.(net.Error)
+		if still := ok && ne.Timeout(); still != open {
+			t.Errorf("after %q: still open %v (%v), want %v", end, still, err, open)
+		}
+	}
+}
