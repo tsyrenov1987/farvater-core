@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tsyrenov1987/farvater-core/brain"
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 	"github.com/tsyrenov1987/farvater-core/wire"
 )
 
@@ -169,7 +170,8 @@ func (a *attempt) runReceipt(f *flow, preludeLen int, out wire.Outcome, err erro
 	case brain.EndWireReset, brain.EndTimeout, brain.EndStallAbandon:
 		r.DownAtFail = r.Down
 	}
-	r.DstRefused = errors.Is(err, wire.ErrTargetUnreachable)
+	r.DstRefused = errors.Is(err, wire.ErrTargetUnreachable) ||
+		errors.Is(err, kilvater.ErrTargetReset) && r.Down == 0 // it reset the flow instead of answering
 	return r
 }
 

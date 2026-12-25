@@ -199,6 +199,10 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 	sb.b.RunLegSpare(&legRW{Reader: up, Writer: down, body: up}, true, route, flags&JoinSpare != 0)
 }
 
+// bondTailWait is how long the target may take over the client's last bytes
+// once the client has closed the bond.
+const bondTailWait = 10 * time.Second
+
 // bondTarget dials the bond's target and pumps it to and from the bond until
 // both directions end, then drops the bond.
 func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
@@ -231,13 +235,31 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	// ctx ends with the bond: a pump held by the key's rate lets go then.
 	ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
-	go func() { <-b.quit; cancel(); remote.Close() }() // the bond ended: free the target
+	upDone := make(chan struct{})   // the client's side has ended
+	downDone := make(chan struct{}) // nothing more is read from the target
+	var written atomic.Uint64       // the client's bytes the target has taken
+	go func() {                     // the bond ended: free the target
+		<-b.quit
+		cancel()
+		if b.closedErr() == errBondClosed && written.Load() < b.Received() {
+			// The client closed it after its last bytes: those taken in
+			// still go to the target, as a closed socket's would.
+			t := time.NewTimer(bondTailWait)
+			defer t.Stop()
+			for _, done := range []<-chan struct{}{upDone, downDone} {
+				select {
+				case <-done:
+				case <-t.C:
+				}
+			}
+		}
+		remote.Close()
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	downEnded := make(chan struct{})  // the target's side has ended
 	upMoved := make(chan struct{}, 1) // the client has sent payload
-	upDone := make(chan struct{})     // the client's side has ended
 	// Once the target has ended its side and the client's reader has taken
 	// all of it, the client has a while to end its own, counted from its last
 	// payload; one that never does would hold the bond, its legs and their
@@ -276,18 +298,25 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	}()
 	go func() { // target -> client
 		defer wg.Done()
+		defer close(downDone)
 		p := make([]byte, 32*1024)
 		for {
 			n, err := remote.Read(p)
 			if n > 0 {
 				if _, werr := b.Write(p[:n]); werr != nil {
-					remote.Close()
+					// The bond is over and its target is closed above. Until
+					// then it is read, so that it goes on taking the tail.
+					io.Copy(io.Discard, remote)
 					return
 				}
 				ks.addDown(ctx, n)
 			}
 			if err != nil {
-				b.CloseWrite()
+				if err == io.EOF {
+					b.CloseWrite()
+				} else {
+					b.CloseWriteReset()
+				}
 				close(downEnded)
 				return
 			}
@@ -306,9 +335,13 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 				}
 				ks.noteTorrent(p[:n])
 				if _, werr := remote.Write(p[:n]); werr != nil {
-					b.Abort(1, werr)
+					// The target is gone; what it said before that is still
+					// on its way to the client, and its reader above tells
+					// the client of the end.
+					io.Copy(io.Discard, b)
 					return
 				}
+				written.Add(uint64(n))
 				ks.addUp(ctx, n)
 				select { // the wait runs from when the target took it
 				case upMoved <- struct{}{}:
@@ -326,7 +359,9 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 		}
 	}()
 	wg.Wait()
-	b.Drain(10 * time.Second)
+	if !b.Drain(10 * time.Second) {
+		b.Abort(CloseReset, errBondClosed) // the tail did not get through
+	}
 	b.Close()
 	s.Metrics.bondEnd(b.Stats())
 }

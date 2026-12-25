@@ -213,8 +213,15 @@ func (b *Brain) NoteQuiet(r Receipt) {
 		return
 	}
 	now := r.AtMs
+	if r.Path == b.leader && r.FirstByte() {
+		b.refusedDst, b.refusedRuns = nil, 0
+	}
 	if r.Delivered() {
 		b.quietFrom, b.quietFails, b.quietRuns = 0, 0, 0
+		return
+	}
+	if r.DstRefused {
+		b.noteRefused(r)
 		return
 	}
 	if r.Sig() == SigNone || b.blockedAt != 0 && now >= b.blockedAt-BlockSlackMs || now-r.DurMs < b.switchedAt {
@@ -232,6 +239,38 @@ func (b *Brain) NoteQuiet(r Receipt) {
 	b.quietRuns++
 	b.J.Add(now, "lead_quiet", fmt.Sprintf("%d flows failed, none delivered for %d s", b.quietFails, (now-b.quietFrom)/1000), b.leader)
 	b.quietFrom, b.quietFails = 0, 0
+}
+
+// RefusedDsts: how many different sites the leader's node says it cannot reach,
+// with not one answer from the leader between, before the leader is in doubt.
+// Each doubt in a row doubles it, up to RefusedDsts<<RefusedMaxRuns.
+const (
+	RefusedDsts    = 4
+	RefusedMaxRuns = 3
+)
+
+// noteRefused takes a flow whose node said it could not reach the site. One
+// such answer is the site's fault and never the path's (drop_dst). But a node
+// that has lost its own way out (its DNS, its exit) says so of every site, and
+// with each answer dropped it would lead for ever. RefusedDsts sites in a row
+// put the leader in doubt, no more: a sweep asks every path for the same
+// probe, and only a path that delivers it takes the lead (AG-007).
+func (b *Brain) noteRefused(r Receipt) {
+	if r.Path != b.leader || r.Dst == "" || r.AtMs-r.DurMs < max(b.leaderSince, b.switchedAt) {
+		return
+	}
+	if b.refusedDst == nil {
+		b.refusedDst = map[string]bool{}
+	}
+	b.refusedDst[r.Dst] = true
+	n := len(b.refusedDst)
+	if n < RefusedDsts<<min(b.refusedRuns, RefusedMaxRuns) {
+		return
+	}
+	b.doubtAt = r.AtMs
+	b.refusedDst = nil
+	b.refusedRuns++
+	b.J.Add(r.AtMs, "lead_refused", fmt.Sprintf("the node could not reach %d sites in a row, and none answered", n), b.leader)
 }
 
 // unheardSince counts the flows on the leader left unanswered since it took

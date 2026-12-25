@@ -293,6 +293,9 @@ func (s *settingsShaper) Write(p []byte) (int, error) {
 	}
 	rest, err := s.hdr.frames(s.buf[9+n:]) // anything coalesced after it
 	if err != nil {
+		if err == errHeadTooLarge {
+			s.goAway(append(out, rest...))
+		}
 		return 0, err
 	}
 	out = append(out, rest...)
@@ -309,6 +312,9 @@ func (s *settingsShaper) Write(p []byte) (int, error) {
 func (s *settingsShaper) writeFrames(p []byte) (int, error) {
 	out, err := s.hdr.frames(p)
 	if err != nil {
+		if err == errHeadTooLarge {
+			s.goAway(out)
+		}
 		return 0, err
 	}
 	if len(out) > 0 {
@@ -317,6 +323,13 @@ func (s *settingsShaper) writeFrames(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// goAway sends out, which ends in a GOAWAY; the caller's error has the server
+// close the connection, which then lingers so that the GOAWAY arrives.
+func (s *settingsShaper) goAway(out []byte) {
+	s.refused.Store(true)
+	s.Conn.Write(out)
 }
 
 // writeOut sends out, what n bytes of the server's became; called with s.mu
@@ -381,12 +394,17 @@ const (
 	h2FrameHeaders      = 0x1
 	h2FrameContinuation = 0x9
 	h2FramePushPromise  = 5
+	h2FrameGoAway       = 0x7
 	h2FlagEndStream     = 0x1
 	h2FlagEndHeaders    = 0x4
 	h2FlagPadded        = 0x8
 	h2FlagPriority      = 0x20
 	h2MaxHeaderFrame    = 16384
 )
+
+// errHeadTooLarge ends a connection after the GOAWAY for a request head past
+// nginx's room (rewrite).
+var errHeadTooLarge = errors.New("kilvaterd: a request head too large")
 
 var errHeaderShape = errors.New("kilvaterd: a header frame the shaper cannot rewrite")
 
@@ -454,7 +472,7 @@ func (h *headerShaper) frames(p []byte) ([]byte, error) {
 		}
 		var err error
 		if out, err = h.rewrite(out); err != nil {
-			return nil, err
+			return out, err // out is what goes before errHeadTooLarge
 		}
 		h.block, h.open = h.block[:0], false
 	}
@@ -511,6 +529,13 @@ func (h *headerShaper) rewrite(out []byte) ([]byte, error) {
 	fields, err := h.dec.DecodeFull(b)
 	if err != nil {
 		return nil, err
+	}
+	if len(fields) > 0 && fields[0].Name == ":status" && fields[0].Value == "431" {
+		// A request head past the room, by the decoy's count or x/net's own.
+		// nginx answers none of it: it ends the connection.
+		out = append(out, 0, 0, 8, h2FrameGoAway, 0, 0, 0, 0, 0)
+		out = append(out, h.head[1:5]...) // the last stream it has taken
+		return binary.BigEndian.AppendUint32(out, uint32(http2.ErrCodeEnhanceYourCalm)), errHeadTooLarge
 	}
 	var enc []byte
 	if lead > 0 {

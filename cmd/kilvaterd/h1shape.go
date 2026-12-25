@@ -165,32 +165,34 @@ func (h *h1Shaper) frames(p []byte) []byte {
 // ends the following: the rest of the connection passes as it is, as HTTP/2
 // does from its preface on.
 type h1In struct {
-	off     bool   // all passes
-	dead    bool   // a head was refused: nothing more is read
-	broke   bool   // a line was handed on broken, or held for a refusal of Go's own
-	long    bool   // a line too long is passing to its end
-	drop    bool   // … and is not handed on
-	hosted  bool   // the head being read has had a Host line
-	split   bool   // … and a split piece's header (kilvater.SplitHeader)
-	over    bool   // … and more than nginx's room, which only a key excuses (h1OverHeader)
-	size    int    // bytes of the head's lines after its request line
-	used    int    // bytes of the head in nginx's buffer in use
-	large   int    // nginx's large header buffers taken for the head
-	part    int    // h1InHead, or where in a chunked body
-	begun   bool   // the first line that is not empty has been seen
-	blank   bool   // … and empty lines came before it
-	mid     bool   // inside a head: its request line has been seen
-	v11     bool   // … and said HTTP/1.1
-	expect  bool   // the head being read has had an Expect line
-	coded   bool   // … and a Transfer-Encoding
-	chunked bool   // … that said chunked
-	sized   bool   // … and a Content-Length
-	length  int64  // … and this Content-Length
-	left    int64  // bytes of a body still to pass
-	line    []byte // the head line being gathered
-	late    []byte // lines of the head nginx judges only at its end, held to it
-	out     []byte // read and not yet handed on
-	err     error  // what the connection said after out
+	off      bool      // all passes
+	dead     bool      // a head was refused: nothing more is read
+	broke    bool      // a line was handed on broken, or held for a refusal of Go's own
+	long     bool      // a line too long is passing to its end
+	drop     bool      // … and is not handed on
+	hosted   bool      // the head being read has had a Host line
+	split    bool      // … and a split piece's header (kilvater.SplitHeader)
+	over     bool      // … and more than nginx's room, which only a key excuses (h1OverHeader)
+	size     int       // bytes of the head's lines after its request line
+	used     int       // bytes of the head in nginx's buffer in use
+	large    int       // nginx's large header buffers taken for the head
+	part     int       // h1InHead, or where in a chunked body
+	begun    bool      // the first line that is not empty has been seen
+	blank    bool      // … and empty lines came before it
+	mid      bool      // inside a head: its request line has been seen
+	v11      bool      // … and said HTTP/1.1
+	expect   bool      // the head being read has had an Expect line
+	coded    bool      // … and a Transfer-Encoding
+	chunked  bool      // … that said chunked
+	sized    bool      // … and a Content-Length
+	length   int64     // … and this Content-Length
+	left     int64     // bytes of a body still to pass
+	trailed  int       // bytes of trailers so far
+	trailEnd time.Time // when they must have ended
+	line     []byte    // the head line being gathered
+	late     []byte    // lines of the head nginx judges only at its end, held to it
+	out      []byte    // read and not yet handed on
+	err      error     // what the connection said after out
 }
 
 // What the line being gathered is part of.
@@ -212,7 +214,13 @@ const (
 	// the CDNs in front add a few lines of their own. Past this it is no
 	// tunnel's and is refused at once, as nginx would have long before.
 	h1SplitHead = 80 << 10
+	// Trailers are dropped as nginx drops them, but not for ever: no client
+	// sends any, and a visitor without a key would hold the connection.
+	h1TrailerMax = 32 << 10
 )
+
+// h1TrailerWait is how long a request's trailers may take in all.
+var h1TrailerWait = 2 * time.Minute
 
 // h1RefuseHeader names, in a head h1In has ended, the refusal nginx would
 // answer it with. No visitor knows the name.
@@ -329,6 +337,10 @@ func (h *h1In) take(p []byte) {
 			h.out = append(h.out, p...)
 			return
 		}
+		if h.part == h1InTrailer && (h.trailed > h1TrailerMax || time.Now().After(h.trailEnd)) {
+			h.line, h.dead = nil, true
+			return
+		}
 		if h.left > 0 {
 			n := int(min(h.left, int64(len(p))))
 			h.out, p = append(h.out, p[:n]...), p[n:]
@@ -336,6 +348,11 @@ func (h *h1In) take(p []byte) {
 			continue
 		}
 		i := bytes.IndexByte(p, '\n')
+		if h.part == h1InTrailer {
+			if h.trailed += len(p); i >= 0 {
+				h.trailed -= len(p) - i - 1
+			}
+		}
 		if h.long {
 			if i < 0 {
 				i = len(p) - 1
@@ -460,7 +477,7 @@ func (h *h1In) headLine(line []byte) (keep bool) {
 		case err != nil:
 			h.off = true
 		case n == 0:
-			h.part = h1InTrailer
+			h.part, h.trailed, h.trailEnd = h1InTrailer, 0, time.Now().Add(h1TrailerWait)
 		default:
 			h.left = n
 		}
@@ -744,6 +761,9 @@ func serveH2CAs(httpSrv *http.Server, h http.Handler, h2s *http2.Server) {
 	// "OPTIONS *" comes to the handler below and not to net/http's own
 	// answer, which is 200 and closes nothing.
 	httpSrv.DisableGeneralOptionsHandler = true
+	// x/net's room for an HTTP/2 head too (its default is 1 MB): past any
+	// tunnel request's, whose largest is a split piece's.
+	httpSrv.MaxHeaderBytes = h1SplitHead
 	httpSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := r.Context().Value(shaperKey{}).(*settingsShaper)
 		switch {

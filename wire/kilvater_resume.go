@@ -343,6 +343,9 @@ func (r *kilResume) Read(p []byte) (int, error) {
 				r.unsupportedLocked()
 			}
 			r.mu.Unlock()
+			if len(body) > 0 && body[0] == kilvater.CloseReset {
+				return 0, kilvater.ErrTargetReset
+			}
 			if !r.got && len(body) > 0 && body[0] != kilvater.CloseOK {
 				r.refused = true
 			}

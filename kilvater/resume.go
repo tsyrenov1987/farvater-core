@@ -280,6 +280,7 @@ type session struct {
 	cond    *sync.Cond
 	down    AckBuf // read from the target, not yet confirmed by the client
 	downEOF bool   // the target finished (or failed): nothing more will come
+	downEnd byte   // the CLOSE code that says how: CloseOK or CloseReset
 	gen     uint64 // which attachment is current; 0 is none yet
 	on      bool   // a stream is attached
 	closed  bool
@@ -307,6 +308,7 @@ type session struct {
 	qLen    int
 	qMax    int
 	qDead   bool
+	qLast   bool   // the flow is over: what is queued goes out, then the target is let go
 	written uint64 // DATA bytes the target has taken; counts like up
 }
 
@@ -343,11 +345,21 @@ func (t *sessions) add(key sessKey, remote net.Conn, window int, budget int64) *
 func (se *session) writeRemote() {
 	for {
 		se.qMu.Lock()
-		for !se.qDead && len(se.q) == 0 {
+		for !se.qDead && !se.qLast && len(se.q) == 0 {
 			se.qCond.Wait()
 		}
 		if se.qDead {
 			se.qMu.Unlock()
+			return
+		}
+		if len(se.q) == 0 { // qLast, and all of it is written
+			se.qDead = true
+			se.qCond.Broadcast()
+			se.qMu.Unlock()
+			// A close with the target's bytes unread would be a reset, which
+			// can take the upload's tail with it: its side is ended first and
+			// readRemote reads on until the target ends or the wait is over.
+			closeWrite(se.remote)
 			return
 		}
 		p := se.q[0]
@@ -366,6 +378,7 @@ func (se *session) writeRemote() {
 		se.qMu.Unlock()
 		if err != nil {
 			se.close()
+			se.drop() // a flow already over was only waiting for this
 			return
 		}
 	}
@@ -376,10 +389,10 @@ func (se *session) writeRemote() {
 func (se *session) enqueue(p []byte) error {
 	se.qMu.Lock()
 	defer se.qMu.Unlock()
-	for !se.qDead && p != nil && se.qLen > 0 && se.qLen+len(p) > se.qMax {
+	for !se.qDead && !se.qLast && p != nil && se.qLen > 0 && se.qLen+len(p) > se.qMax {
 		se.qCond.Wait()
 	}
-	if se.qDead {
+	if se.qDead || se.qLast {
 		return errSessionGone
 	}
 	se.q = append(se.q, p)
@@ -411,6 +424,7 @@ func (se *session) readRemote() {
 		over := se.budget > 0 && se.down.Len() > 0 && se.use.held.Load() >= se.budget
 		se.mu.Unlock()
 		if closed {
+			se.discardRemote(p)
 			return
 		}
 		if over {
@@ -421,6 +435,11 @@ func (se *session) readRemote() {
 		se.mu.Lock()
 		if se.closed {
 			se.mu.Unlock()
+			if err == nil {
+				se.discardRemote(p)
+			} else {
+				se.remote.Close()
+			}
 			return
 		}
 		if n > 0 {
@@ -428,7 +447,7 @@ func (se *session) readRemote() {
 			se.heldAdd(int64(n))
 		}
 		if err != nil {
-			se.downEOF = true
+			se.downEOF, se.downEnd = true, endCode(err)
 		}
 		se.cond.Broadcast()
 		se.mu.Unlock()
@@ -438,8 +457,32 @@ func (se *session) readRemote() {
 	}
 }
 
-// close ends the session: the target's connection, and everything held.
-func (se *session) close() {
+// discardRemote reads what the target still sends to a flow that is over and
+// drops it, so a target busy writing goes on reading the upload's tail. It
+// returns, and closes the connection, when the connection ends or is closed
+// (finish has set a time for that).
+func (se *session) discardRemote(p []byte) {
+	for {
+		if _, err := se.remote.Read(p); err != nil {
+			se.remote.Close()
+			return
+		}
+	}
+}
+
+// drainWait is how long a flow the client has ended may take to give the
+// target the bytes the client sent before that.
+var drainWait = 30 * time.Second
+
+// close ends the session at once: the target's connection, and everything held.
+func (se *session) close() { se.end(false) }
+
+// finish ends the session as the client's END asks: nothing is kept for a
+// return, but the client's bytes already taken still go to the target, as a
+// closed socket's would.
+func (se *session) finish() { se.end(true) }
+
+func (se *session) end(drain bool) {
 	se.mu.Lock()
 	if se.closed {
 		se.mu.Unlock()
@@ -457,11 +500,26 @@ func (se *session) close() {
 	se.cond.Broadcast()
 	se.mu.Unlock()
 	se.qMu.Lock()
-	se.qDead = true
-	se.q = nil
+	drain = drain && se.qLen > 0 && !se.qDead
+	if drain {
+		se.qLast = true
+	} else {
+		se.qDead = true
+		se.q = nil
+	}
 	se.qCond.Broadcast()
 	se.qMu.Unlock()
-	se.remote.Close()
+	if drain {
+		se.mu.Lock()
+		eof := se.downEOF
+		se.mu.Unlock()
+		time.AfterFunc(drainWait, se.drop)
+		if eof { // readRemote has left: nobody else sees the end of it
+			go se.dropWhenDrained()
+		}
+	} else {
+		se.remote.Close()
+	}
 	se.tab.mu.Lock()
 	if se.tab.m[se.key] == se {
 		delete(se.tab.m, se.key)
@@ -470,6 +528,25 @@ func (se *session) close() {
 		delete(se.tab.keys, se.key.label)
 	}
 	se.tab.mu.Unlock()
+}
+
+// drop lets go of the target and of what is still queued for it.
+func (se *session) drop() {
+	se.qMu.Lock()
+	se.qDead, se.q = true, nil
+	se.qCond.Broadcast()
+	se.qMu.Unlock()
+	se.remote.Close()
+}
+
+// dropWhenDrained closes the target's connection once the queue is out.
+func (se *session) dropWhenDrained() {
+	se.qMu.Lock()
+	for !se.qDead {
+		se.qCond.Wait()
+	}
+	se.qMu.Unlock()
+	se.remote.Close()
 }
 
 var errSessionGone = errors.New("kilvater: session gone")
@@ -591,24 +668,21 @@ func (s *Server) serve(ctx context.Context, se *session, gen, sent uint64, upDon
 	stop := make(chan struct{}) // closed when the upstream side is done
 	wdone := make(chan struct{})
 	downClosed := make(chan struct{}) // the flow's end and CLOSE went out
+	upMoved := make(chan struct{}, 1) // the client has sent payload
 	cut := false                      // set before the cut, read after stop
 	go func() {
 		select {
 		case <-downClosed:
 			// As in tcp: a client that does not end its side after the
 			// CLOSE would hold the stream as long as its connection lives.
-			if c, ok := up.(io.Closer); ok {
-				t := time.NewTimer(time.Duration(closeEndWait.Load()))
-				defer t.Stop()
-				select {
-				case <-t.C:
-					se.mu.Lock()
-					cut = true
-					se.mu.Unlock()
-					c.Close()
-				case <-stop:
-				}
-			}
+			// The wait runs from its last payload: the target may end its
+			// side first and go on reading.
+			cutUpAfter(func() {
+				se.mu.Lock()
+				cut = true
+				se.mu.Unlock()
+				closeBody(up)
+			}, time.Duration(closeEndWait.Load()), upMoved, stop)
 		case <-stop:
 		}
 	}()
@@ -639,9 +713,10 @@ func (s *Server) serve(ctx context.Context, se *session, gen, sent uint64, upDon
 				return
 			}
 			if len(rest) == 0 { // downEOF, and the client has been sent it all
+				code := se.downEnd
 				se.mu.Unlock()
 				sh.Close() // stop idle PAD so CLOSE is the last frame
-				down.Write(CloseFrames(CloseOK))
+				down.Write(CloseFrames(code))
 				close(downClosed)
 				return
 			}
@@ -649,13 +724,13 @@ func (s *Server) serve(ctx context.Context, se *session, gen, sent uint64, upDon
 				rest = rest[:32<<10]
 			}
 			chunk = append(chunk[:0], rest...)
-			last := se.downEOF && sent+uint64(len(chunk)) == se.down.End()
+			last, code := se.downEOF && sent+uint64(len(chunk)) == se.down.End(), se.downEnd
 			se.mu.Unlock()
 			if last {
 				// The target is done and this is the rest of it: the CLOSE
 				// goes out in the same record as the last bytes (KS-009).
 				sh.Close()
-				if sh.WriteDataThen(chunk, CloseFrames(CloseOK)) == nil {
+				if sh.WriteDataThen(chunk, CloseFrames(code)) == nil {
 					ks.addDown(ctx, len(chunk))
 				}
 				close(downClosed)
@@ -722,6 +797,7 @@ loop:
 				break loop
 			}
 			ks.addUp(ctx, len(body))
+			noteMoved(upMoved)
 		case FrameFlowAck:
 			if off, ok := ParseAck(body); ok {
 				se.ack(off)
@@ -742,7 +818,7 @@ loop:
 	}
 	se.mu.Unlock()
 	if ended {
-		se.close()
+		se.finish()
 	}
 	close(stop)
 	se.mu.Lock()

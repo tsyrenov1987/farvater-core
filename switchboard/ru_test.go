@@ -537,7 +537,7 @@ func TestRussianDialAsLongAsTheHandshake(t *testing.T) {
 // An app that asked a DNS of its own gives the portal's address: the site is
 // known by the first message, in pieces too, and still never goes over a path.
 func TestDirectOnlyByAddress(t *testing.T) {
-	const portal = "213.59.254.7"
+	const portal = "217.107.108.114" // dom.gosuslugi.ru, not in directOnlyNets: only the name tells
 	for _, name := range []string{"www.gosuslugi.ru", "yandex.ru"} {
 		var mu sync.Mutex
 		var log []string

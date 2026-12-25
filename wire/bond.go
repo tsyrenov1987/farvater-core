@@ -1220,6 +1220,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					st, err = s.w.legs[i].openTunnel(ctx)
 				}
 				accepted := false
+				opened := time.Now()
 				lc := s.w.count(i)
 				if err != nil && lc != nil && ctx.Err() == nil {
 					lc.cause("open:"+kilvater.ErrClass(err), 1)
@@ -1268,6 +1269,16 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 						lc.fails.Add(1)
 					}
 					fails++
+					if i == s.firstLeg && create && err == nil && b.Answered() && time.Since(opened) >= bondRestJoin {
+						// The first leg took the flow and said nothing, another
+						// carried it. A short flow is over before the tries below
+						// run out: unrested, the leg would start, and hold up,
+						// every flow after this one as well (AG-008).
+						s.w.rested(i, false)
+						if ctx.Err() != nil || b.Done() {
+							return
+						}
+					}
 					switch {
 					case create && fails > tn.tries: // never got in: a refused key, a server without bonds
 						if ctx.Err() == nil && !b.Done() {

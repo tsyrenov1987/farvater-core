@@ -233,7 +233,9 @@ func bondRecord(mode PadMode, early *int, typ byte, body []byte) []byte {
 	return b
 }
 
-// finFrameLen is a FIN frame: its header and the offset.
+// finFrameLen is a FIN frame: its header and the offset. A FIN after which
+// the source broke off (CloseWriteReset) has one byte more, the CLOSE code; an
+// end that does not know of it reads the offset alone and sees a plain FIN.
 const finFrameLen = 4 + 8
 
 // appendFin puts a FIN's record after the SEQ in rec, the two leaving as one
@@ -241,8 +243,9 @@ const finFrameLen = 4 + 8
 // cut to what is left, or dropped when not even its header fits (KV-R5); the
 // writer joins the two only when the FIN itself fits.
 func appendFin(rec, fin []byte) []byte {
-	if room := bondRecMax - len(rec) - finFrameLen; len(fin) > finFrameLen+room {
-		fin = fin[:finFrameLen]
+	n := 4 + int(binary.BigEndian.Uint16(fin[2:])) // the FIN itself, without its PAD
+	if room := bondRecMax - len(rec) - n; len(fin) > n+room {
+		fin = fin[:n]
 		if room >= 4 {
 			fin = AppendFrame(fin, FramePad, make([]byte, room-4))
 		}
@@ -284,6 +287,7 @@ type Bond struct {
 	progress time.Time
 	finSet   bool
 	finOff   uint64
+	finCode  byte // how the source ended: CloseOK or CloseReset
 
 	// receiving
 	rcvNext    uint64
@@ -293,6 +297,7 @@ type Bond struct {
 	read       uint64
 	peerFinSet bool
 	peerFin    uint64
+	peerReset  bool   // the far end's source broke off at peerFin
 	ackRcv     uint64 // what the last ACK said
 	ackRead    uint64
 	lastRx     *bondLeg
@@ -541,27 +546,56 @@ func (b *Bond) Write(p []byte) (int, error) {
 }
 
 // CloseWrite ends the sending direction once what was written is out.
-func (b *Bond) CloseWrite() error {
+func (b *Bond) CloseWrite() error { b.fin(CloseOK); return nil }
+
+// CloseWriteReset is CloseWrite for a source that broke off: the far end's
+// Read returns ErrTargetReset after the last byte, not a clean end.
+func (b *Bond) CloseWriteReset() { b.fin(CloseReset) }
+
+func (b *Bond) fin(code byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.finSet {
-		b.finSet, b.finOff = true, b.nextOff
+		b.finSet, b.finOff, b.finCode = true, b.nextOff, code
 		b.cond.Broadcast()
 	}
-	return nil
 }
 
-// Read returns the far end's bytes in order; io.EOF once its FIN is reached.
+// finBodyLocked is the body of this end's FIN.
+func (b *Bond) finBodyLocked() []byte {
+	body := binary.BigEndian.AppendUint64(nil, b.finOff)
+	if b.finCode != CloseOK {
+		body = append(body, b.finCode)
+	}
+	return body
+}
+
+// Received is how many of the far end's bytes have come in, in order.
+func (b *Bond) Received() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rcvNext
+}
+
+// Read returns the far end's bytes in order; io.EOF once its FIN is reached,
+// ErrTargetReset if its source broke off there. A bond the far end closed with
+// bytes known to be missing ends in io.ErrUnexpectedEOF.
 func (b *Bond) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for len(b.ready) == 0 {
 		if b.peerFinSet && b.read >= b.peerFin {
+			if b.peerReset {
+				return 0, ErrTargetReset
+			}
 			return 0, io.EOF
 		}
 		if b.closed {
 			if b.err != nil {
 				return 0, b.err
+			}
+			if b.peerFinSet || b.oooBytes > 0 { // short of its FIN, or a hole
+				return 0, io.ErrUnexpectedEOF
 			}
 			return 0, io.EOF
 		}
@@ -922,6 +956,7 @@ func (b *Bond) reader(l *bondLeg) {
 			b.kickLocked()
 			if !b.peerFinSet {
 				b.peerFinSet, b.peerFin = true, binary.BigEndian.Uint64(body)
+				b.peerReset = len(body) > 8 && body[8] == CloseReset
 				b.ackForce = true
 				b.lastRx = l
 				b.wantAckLocked()
@@ -984,6 +1019,7 @@ func (b *Bond) recv(l *bondLeg, off uint64, data []byte) {
 	}
 	b.ooo[off] = append([]byte(nil), data...)
 	b.oooBytes += len(data)
+	moved := false
 	for {
 		c, ok := b.ooo[b.rcvNext]
 		if !ok {
@@ -993,6 +1029,17 @@ func (b *Bond) recv(l *bondLeg, off uint64, data []byte) {
 		b.oooBytes -= len(c)
 		b.ready = append(b.ready, c)
 		b.rcvNext += uint64(len(c))
+		moved = true
+	}
+	if moved && len(b.ooo) > 0 {
+		// A chunk that ran past the start of one waiting leaves it behind
+		// rcvNext, where nothing would take it and it would fill the window.
+		for o, c := range b.ooo {
+			if o < b.rcvNext {
+				delete(b.ooo, o)
+				b.oooBytes -= len(c)
+			}
+		}
 	}
 	if b.oooBytes > b.oooMax {
 		b.oooMax = b.oooBytes
@@ -1262,7 +1309,7 @@ func (l *bondLeg) mark(c *bondChunkT, now time.Time) {
 func (b *Bond) writer(l *bondLeg) {
 	defer l.rw.Close()
 	var ackBody [24]byte
-	var finBody [8]byte
+	var finBody []byte
 	for {
 		b.mu.Lock()
 		var typ byte
@@ -1300,7 +1347,7 @@ func (b *Bond) writer(l *bondLeg) {
 				l.busy = true
 				typ, body = FrameSeq, c.body
 				if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 && c.end() == b.finOff &&
-					4+len(c.body)+finFrameLen <= bondRecMax {
+					4+len(c.body)+4+len(b.finBodyLocked()) <= bondRecMax {
 					// The end is known already: the last bytes and the FIN
 					// leave as one record, as a stream's do with its CLOSE
 					// (KS-009). A source that says it is done only after
@@ -1309,7 +1356,7 @@ func (b *Bond) writer(l *bondLeg) {
 					// FIN: past bondRecMax a sealed leg would cut a few
 					// bytes off into a record of their own (KV-R5).
 					l.finSent, fin = true, true
-					binary.BigEndian.PutUint64(finBody[:], b.finOff)
+					finBody = b.finBodyLocked()
 				} else if len(b.pending) > 0 && l.early == 0 && padInline(l.pad) {
 					padAfter = inlinePadSize(l.pad)
 				}
@@ -1317,8 +1364,8 @@ func (b *Bond) writer(l *bondLeg) {
 			}
 			if b.finSet && !l.finSent && len(b.pending) == 0 && len(b.retx) == 0 {
 				l.finSent = true
-				binary.BigEndian.PutUint64(finBody[:], b.finOff)
-				typ, body = FrameFin, finBody[:]
+				finBody = b.finBodyLocked()
+				typ, body = FrameFin, finBody
 				break
 			}
 			if l.padDue {
@@ -1336,7 +1383,7 @@ func (b *Bond) writer(l *bondLeg) {
 		b.mu.Unlock()
 		rec := bondRecord(l.pad, &l.early, typ, body)
 		if fin {
-			rec = appendFin(rec, bondRecord(l.pad, &l.early, FrameFin, finBody[:]))
+			rec = appendFin(rec, bondRecord(l.pad, &l.early, FrameFin, finBody))
 		}
 		_, err := l.rw.Write(rec)
 		if err == nil && padAfter > 0 {

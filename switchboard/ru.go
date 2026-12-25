@@ -95,7 +95,27 @@ var directOnly = []string{
 	"gu-st.ru", // the portal's static files
 }
 
+// directOnlyNets are the portal's own addresses, for an app that asked a DNS of
+// its own and gives an address: over UDP, or before its first message has come,
+// nothing else names the site. 109.207.0.0/20 is registered as "Electronic
+// government of the Russian Federation" (RIPE NCC, AS196747); the other two are
+// gosuslugi.ru's A records in Rostelecom's common range (25.12.2026).
+var directOnlyNets = []netip.Prefix{
+	netip.MustParsePrefix("109.207.0.0/20"),
+	netip.MustParsePrefix("213.59.253.7/32"),
+	netip.MustParsePrefix("213.59.254.7/32"),
+}
+
 func isDirectOnly(host string) bool {
+	if a, err := netip.ParseAddr(host); err == nil {
+		a = a.Unmap()
+		for _, p := range directOnlyNets {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
 	return matchName(directOnly, strings.TrimSuffix(strings.ToLower(host), "."))
 }
 
@@ -212,10 +232,15 @@ func firstName(b []byte) (name string, whole bool) {
 	return req.Host, true
 }
 
+// namesSite reports whether an app's first bytes, on whatever port, begin a
+// protocol that names its site.
+func namesSite(b []byte) bool { return len(b) > 0 && (b[0] == 0x16 || httpStart(b)) }
+
 // httpStart reports whether b begins as an HTTP request, or as much of it as
 // has come does: SSH's banner, for one, does not.
 func httpStart(b []byte) bool {
-	for _, m := range []string{"GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "DELETE ", "PATCH ", "CONNECT "} {
+	for _, m := range []string{"GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "DELETE ", "PATCH ", "CONNECT ",
+		"TRACE ", "PROPFIND ", "PROPPATCH ", "REPORT ", "MKCOL ", "COPY ", "MOVE ", "LOCK ", "UNLOCK "} {
 		n := min(len(m), len(b))
 		if string(b[:n]) == m[:n] {
 			return true

@@ -171,13 +171,15 @@ type Brain struct {
 	doubtAt     int64            // when the leader last tripped or stalled out
 	sweptAt     int64            // when the last sweep began
 	sw          *sweepRun
-	slowAt      []int64 // when flows on the leader were found held back (NoteSlow)
-	raceLost    int     // connect races the leader lost in a row (NoteRace)
-	raceDoubt   int64   // when they reached two; 0 once it wins one
-	askedAt     int64   // the leader's first flow it has not answered since; 0: none
-	quietFrom   int64   // the first flow failed since one was last delivered (noteQuiet); 0: none
-	quietFails  int     // ...and the flows failed since
-	quietRuns   int     // doubts nothing delivered raised in a row, none delivered between
+	slowAt      []int64         // when flows on the leader were found held back (NoteSlow)
+	raceLost    int             // connect races the leader lost in a row (NoteRace)
+	raceDoubt   int64           // when they reached two; 0 once it wins one
+	askedAt     int64           // the leader's first flow it has not answered since; 0: none
+	quietFrom   int64           // the first flow failed since one was last delivered (noteQuiet); 0: none
+	quietFails  int             // ...and the flows failed since
+	quietRuns   int             // doubts nothing delivered raised in a row, none delivered between
+	refusedDst  map[string]bool // sites the leader's node could not reach since the leader last answered (noteRefused)
+	refusedRuns int             // ...and the doubts that raised in a row
 
 	// when flows on the leader were left unanswered (NoteUnanswered), and when
 	// a path lost a sweep without delivering its probe, until it leads again
@@ -633,6 +635,7 @@ func (b *Brain) setLeader(p string, now int64, act, why string) {
 	}
 	b.leader, b.leaderSince = p, now
 	b.raceLost, b.raceDoubt, b.askedAt = 0, 0, 0
+	b.refusedDst, b.refusedRuns = nil, 0
 	delete(b.probeLost, p)
 	b.J.Add(now, act, why, p)
 }

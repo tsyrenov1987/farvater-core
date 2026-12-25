@@ -431,14 +431,19 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	wg.Add(2)
 	upDone := make(chan struct{})     // the client's side has ended
 	downClosed := make(chan struct{}) // the target's side has ended, CLOSE sent
+	upMoved := make(chan struct{}, 1) // the client has sent payload
 
-	// After the CLOSE, the client has a while to end its side; one that never
+	// After the CLOSE, the client has a while to end its side, counted from
+	// its last payload: a target may end its side first and go on reading. One that never
 	// does would hold the stream, and a place in its key's stream limit, for
 	// as long as its connection lives.
 	go func() {
 		select {
 		case <-downClosed:
-			cutUpAfter(up, time.Duration(closeEndWait.Load()), upDone)
+			cutUpAfter(func() {
+				closeBody(up)
+				cancel() // a write to a target that takes nothing ends too
+			}, time.Duration(closeEndWait.Load()), upMoved, upDone)
 		case <-upDone:
 		}
 	}()
@@ -463,6 +468,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 					return
 				}
 				ks.addUp(ctx, len(body))
+				noteMoved(upMoved)
 			case FramePad:
 			case FrameClose:
 				return
@@ -490,10 +496,12 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			}
 			if err != nil {
 				sh.Close() // stop idle PAD so CLOSE is the last frame
-				down.Write(CloseFrames(0))
+				down.Write(CloseFrames(endCode(err)))
 				close(downClosed)
-				cancel()
-				return
+				if err != io.EOF {
+					cancel()
+				}
+				return // at EOF the target may still read: the client's side goes on
 			}
 		}
 	}()
@@ -509,19 +517,37 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 // It is atomic because the tests shorten it while flows of an earlier test end.
 var closeEndWait = func() *atomic.Int64 { v := new(atomic.Int64); v.Store(int64(30 * time.Second)); return v }()
 
-// cutUpAfter closes up after wait, unless stop is closed first. Closing the
-// request body ends a read blocked on it, so the stream's handler returns.
-func cutUpAfter(up io.Reader, wait time.Duration, stop <-chan struct{}) {
-	c, ok := up.(io.Closer)
-	if !ok {
-		return
+// noteMoved tells a waiting cutUpAfter that the client has sent payload.
+func noteMoved(moved chan<- struct{}) {
+	select {
+	case moved <- struct{}{}:
+	default:
 	}
+}
+
+// closeBody closes a request body, which ends a read blocked on it, so the
+// stream's handler returns.
+func closeBody(up io.Reader) {
+	if c, ok := up.(io.Closer); ok {
+		c.Close()
+	}
+}
+
+// cutUpAfter calls cut once nothing has come on moved for wait, unless stop is
+// closed first.
+func cutUpAfter(cut func(), wait time.Duration, moved, stop <-chan struct{}) {
 	t := time.NewTimer(wait)
 	defer t.Stop()
-	select {
-	case <-t.C:
-		c.Close()
-	case <-stop:
+	for {
+		select {
+		case <-t.C:
+			cut()
+			return
+		case <-moved:
+			t.Reset(wait)
+		case <-stop:
+			return
+		}
 	}
 }
 

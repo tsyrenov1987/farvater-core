@@ -69,6 +69,8 @@ const (
 	CloseOK        byte = 0 // the target finished
 	CloseDialFail  byte = 1 // the server could not reach the target
 	CloseForbidden byte = 2 // the server will not dial this target
+	// 3 is CloseGone (resume.go).
+	CloseReset byte = 4 // the target's side broke off: what came down may be cut short
 )
 
 // WritePad writes a PAD frame of a random length, so the size of the first
@@ -79,6 +81,18 @@ func WritePad(w io.Writer) error {
 	var n [1]byte
 	rand.Read(n[:])
 	return WriteFrame(w, FramePad, make([]byte, 16+int(n[0])))
+}
+
+// ErrTargetReset is the end of a flow whose target broke off (a reset, not an
+// end of its own): what came before may be cut short. The path is not at fault.
+var ErrTargetReset = errors.New("kilvater: the target reset the connection")
+
+// endCode is the code of the CLOSE after the target's reader ended with err.
+func endCode(err error) byte {
+	if err == nil || err == io.EOF {
+		return CloseOK
+	}
+	return CloseReset
 }
 
 // CloseFrames is a CLOSE with a PAD of a random 24–279 bytes before it, to

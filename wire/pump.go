@@ -2,8 +2,11 @@ package wire
 
 import (
 	"context"
+	"errors"
 	"io"
 	"time"
+
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 )
 
 // pumpUp forwards the app's chunks to w until the channel closes (returns
@@ -84,6 +87,10 @@ func settle(ctx context.Context, upErr, downErr <-chan error, cancel func(), aft
 			}
 			if _, ok := err.(appGone); ok {
 				return OutcomeClientFin, nil
+			}
+			if errors.Is(err, kilvater.ErrTargetReset) {
+				// The node told of it over the path: the target ended the flow.
+				return OutcomeRemoteFin, err
 			}
 			return OutcomeError, err
 		case err := <-upErr:

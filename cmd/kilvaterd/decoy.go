@@ -6,6 +6,10 @@ import (
 	"path"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/http2/hpack"
+
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 )
 
 // The HTTP-layer half of the server fingerprint, the counterpart of the TLS and
@@ -67,6 +71,16 @@ func (d *nginxDecoy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeNginxError(w, status, body, r.Method == http.MethodHead)
 		return
 	}
+	if r.ProtoMajor == 2 && !nginxH2Room(r) {
+		status, body := http.StatusRequestHeaderFieldsTooLarge, "" // the shaper makes a GOAWAY of it
+		if len(r.Header[http.CanonicalHeaderKey(kilvater.SplitHeader+"0")]) > 0 {
+			// A split piece whose key is not valid: a CDN's connection may
+			// carry other flows, and is not ended for this one.
+			status, body = nginxRefusalPage(status)
+		}
+		writeNginxError(w, status, body, r.Method == http.MethodHead)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		if decoyAssets[strings.ToLower(path.Ext(r.URL.Path))] {
@@ -80,6 +94,33 @@ func (d *nginxDecoy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// is 405 Not Allowed.
 		writeNginxError(w, http.StatusMethodNotAllowed, nginx405Body, r.Method == http.MethodHead)
 	}
+}
+
+// nginx's room for an HTTP/2 request head, as on the nodes (ams1, 25.12.2026):
+// a header past 8k on the wire, or 32k of them in all, ends the connection.
+const (
+	h2FieldMax = 8 << 10
+	h2HeadMax  = 32 << 10
+)
+
+// nginxH2Room reports whether nginx has room for r's head. The tunnel's own
+// requests, whose heads are longer (a split piece's 54 KB), do not come here.
+func nginxH2Room(r *http.Request) bool {
+	total := len(r.Method) + len(r.Host) + len(r.RequestURI)
+	fits := func(s string) bool { // Huffman-coded when that is shorter
+		return len(s) <= h2FieldMax || hpack.HuffmanEncodeLength(s) <= h2FieldMax
+	}
+	if !fits(r.RequestURI) {
+		return false
+	}
+	for name, vals := range r.Header {
+		for _, v := range vals {
+			if total += len(name) + len(v); total > h2HeadMax || !fits(v) {
+				return false
+			}
+		}
+	}
+	return total <= h2HeadMax
 }
 
 // writeNginxError sends one of nginx's stock error pages with its headers.

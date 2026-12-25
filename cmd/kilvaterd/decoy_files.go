@@ -171,12 +171,15 @@ func (f *nginxFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		boundary := fmt.Sprintf("%020d", nginxBoundary.Add(1))
-		heads := make([]string, len(ranges))
+		// The parts' heads are made twice, not kept: a request may name
+		// thousands of ranges, and nginx answers them all.
+		partHead := func(rg byteRange) string {
+			return "\r\n--" + boundary + "\r\nContent-Type: " + ctype + "\r\nContent-Range: bytes " +
+				strconv.FormatInt(rg.start, 10) + "-" + strconv.FormatInt(rg.end-1, 10) + "/" + strconv.FormatInt(size, 10) + "\r\n\r\n"
+		}
 		total := int64(len("\r\n--" + boundary + "--\r\n"))
-		for i, rg := range ranges {
-			heads[i] = "\r\n--" + boundary + "\r\nContent-Type: " + ctype +
-				"\r\nContent-Range: bytes " + fmt.Sprintf("%d-%d/%d", rg.start, rg.end-1, size) + "\r\n\r\n"
-			total += int64(len(heads[i])) + rg.end - rg.start
+		for _, rg := range ranges {
+			total += int64(len(partHead(rg))) + rg.end - rg.start
 		}
 		h.Set("Content-Type", "multipart/byteranges; boundary="+boundary)
 		h.Set("Content-Length", strconv.FormatInt(total, 10))
@@ -184,8 +187,10 @@ func (f *nginxFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if head {
 			return
 		}
-		for i, rg := range ranges {
-			io.WriteString(w, heads[i])
+		for _, rg := range ranges {
+			if _, err := io.WriteString(w, partHead(rg)); err != nil {
+				return
+			}
 			if _, err := file.Seek(rg.start, io.SeekStart); err != nil {
 				return
 			}

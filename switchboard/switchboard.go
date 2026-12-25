@@ -902,7 +902,7 @@ func (s *Switchboard) handle(ctx context.Context, c net.Conn) {
 			return
 		}
 	}
-	if a, err := netip.ParseAddr(req.Host); err == nil && (req.Port == 443 || req.Port == 80) && isRuIP(a) {
+	if a, err := netip.ParseAddr(req.Host); err == nil && (req.Port == 443 || req.Port == 80 || namesSite(f.prelude)) && isRuIP(a) {
 		var only bool
 		if only, f.prelude = namedDirectOnly(c, f.prelude); only {
 			s.pipeDirectOnly(ctx, c, req, f.prelude)
@@ -1173,6 +1173,9 @@ func (s *Switchboard) observe(r brain.Receipt) {
 		case s.b.Drops.NetDown > netDown:
 			// No path connects (drop_netdown): a network without the internet,
 			// not a block. Counted in drops.netdown, not in the session's blocked.
+		case r.DstRefused:
+			// The path carried the question and the node's answer to it: the
+			// brain drops it (drop_dst), and it is no block either.
 		case r.Sig() != brain.SigNone:
 			s.blocked++
 		case r.FirstByte():

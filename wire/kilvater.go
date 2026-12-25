@@ -622,6 +622,9 @@ func (fr *kilFrameReader) Read(p []byte) (int, error) {
 		case kilvater.FramePad:
 			continue
 		case kilvater.FrameClose:
+			if len(body) > 0 && body[0] == kilvater.CloseReset {
+				return 0, kilvater.ErrTargetReset
+			}
 			if !fr.got && len(body) > 0 && body[0] != kilvater.CloseOK {
 				fr.refused = true
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -106,5 +107,22 @@ func TestKilvaterAccessRefused(t *testing.T) {
 	}
 	if errors.Is(err, ErrTargetUnreachable) {
 		t.Fatal("a refused key is not an unreachable target")
+	}
+}
+
+// The target's reset, as the node tells it (CloseReset), is an error beside the
+// remote's end, before and after data; no path is to blame for it (AG-003).
+func TestKilFrameReaderTargetReset(t *testing.T) {
+	for _, data := range []string{"", "cut"} {
+		var b bytes.Buffer
+		if data != "" {
+			kilvater.WriteFrame(&b, kilvater.FrameData, []byte(data))
+		}
+		kilvater.WriteFrame(&b, kilvater.FrameClose, []byte{kilvater.CloseReset})
+		fr := &kilFrameReader{r: &b}
+		got, err := io.ReadAll(fr)
+		if string(got) != data || !errors.Is(err, kilvater.ErrTargetReset) {
+			t.Errorf("after %q: %q, %v; want ErrTargetReset", data, got, err)
+		}
 	}
 }
