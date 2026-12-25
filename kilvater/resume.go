@@ -248,6 +248,10 @@ type keyUse struct {
 	held atomic.Int64
 	kept atomic.Int64
 	n    int // sessions, under sessions.mu
+
+	// Sessions over but still giving the target their tail, and its bytes.
+	tails     atomic.Int64
+	tailBytes atomic.Int64
 }
 
 // heldAdd and keptAdd count for the whole table and for the session's key.
@@ -308,8 +312,9 @@ type session struct {
 	qLen    int
 	qMax    int
 	qDead   bool
-	qLast   bool   // the flow is over: what is queued goes out, then the target is let go
-	written uint64 // DATA bytes the target has taken; counts like up
+	tail    atomic.Int64 // bytes counted in use.tailBytes, 0 when not (tailDone)
+	qLast   bool         // the flow is over: what is queued goes out, then the target is let go
+	written uint64       // DATA bytes the target has taken; counts like up
 }
 
 func (t *sessions) add(key sessKey, remote net.Conn, window int, budget int64) *session {
@@ -439,6 +444,7 @@ func (se *session) readRemote() {
 				se.discardRemote(p)
 			} else {
 				se.remote.Close()
+				se.tailDone()
 			}
 			return
 		}
@@ -465,6 +471,7 @@ func (se *session) discardRemote(p []byte) {
 	for {
 		if _, err := se.remote.Read(p); err != nil {
 			se.remote.Close()
+			se.tailDone()
 			return
 		}
 	}
@@ -473,6 +480,13 @@ func (se *session) discardRemote(p []byte) {
 // drainWait is how long a flow the client has ended may take to give the
 // target the bytes the client sent before that.
 var drainWait = 30 * time.Second
+
+// What one key's ended flows may hold while they do; past it a flow is closed
+// with its tail, so a key cannot get round its stream limit by ending flows.
+var (
+	drainKeyMax      int64 = 256
+	drainKeyMaxBytes int64 = 16 << 20
+)
 
 // close ends the session at once: the target's connection, and everything held.
 func (se *session) close() { se.end(false) }
@@ -502,6 +516,16 @@ func (se *session) end(drain bool) {
 	se.qMu.Lock()
 	drain = drain && se.qLen > 0 && !se.qDead
 	if drain {
+		tail, use := int64(se.qLen), se.use
+		if n, b := use.tails.Add(1), use.tailBytes.Add(tail); n > drainKeyMax || b > drainKeyMaxBytes {
+			use.tails.Add(-1)
+			use.tailBytes.Add(-tail)
+			drain = false
+		} else {
+			se.tail.Store(tail)
+		}
+	}
+	if drain {
 		se.qLast = true
 	} else {
 		se.qDead = true
@@ -524,9 +548,28 @@ func (se *session) end(drain bool) {
 	if se.tab.m[se.key] == se {
 		delete(se.tab.m, se.key)
 	}
-	if se.use.n--; se.use.n == 0 && se.tab.keys[se.key.label] == se.use {
-		delete(se.tab.keys, se.key.label)
+	se.use.n--
+	se.tab.forget(se.key.label, se.use)
+	se.tab.mu.Unlock()
+}
+
+// forget drops a key's counts once nothing of the key's is left; under t.mu.
+func (t *sessions) forget(label string, use *keyUse) {
+	if use.n == 0 && use.tails.Load() == 0 && t.keys[label] == use {
+		delete(t.keys, label)
 	}
+}
+
+// tailDone takes an ended flow off its key's count of tails, once.
+func (se *session) tailDone() {
+	tail := se.tail.Swap(0)
+	if tail == 0 {
+		return
+	}
+	se.tab.mu.Lock()
+	se.use.tails.Add(-1)
+	se.use.tailBytes.Add(-tail)
+	se.tab.forget(se.key.label, se.use)
 	se.tab.mu.Unlock()
 }
 
@@ -537,6 +580,7 @@ func (se *session) drop() {
 	se.qCond.Broadcast()
 	se.qMu.Unlock()
 	se.remote.Close()
+	se.tailDone()
 }
 
 // dropWhenDrained closes the target's connection once the queue is out.
@@ -547,6 +591,7 @@ func (se *session) dropWhenDrained() {
 	}
 	se.qMu.Unlock()
 	se.remote.Close()
+	se.tailDone()
 }
 
 var errSessionGone = errors.New("kilvater: session gone")

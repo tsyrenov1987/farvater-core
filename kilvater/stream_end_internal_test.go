@@ -267,3 +267,70 @@ func TestBondOverlapFreesWindow(t *testing.T) {
 		t.Fatalf("rcvNext %d, %d bytes in %d chunks held; want 25, 0, 0", next, held, n)
 	}
 }
+
+// A target that neither reads nor closes holds an ended bond for
+// bondTailWait and no longer.
+func TestBondStuckTargetIsLetGo(t *testing.T) {
+	defer func(d time.Duration) { bondTailWait = d }(bondTailWait)
+	bondTailWait = 100 * time.Millisecond
+	s := klServer()
+	remote, peer := newHalfPipe()
+	defer peer.Close()
+	s.Dial = func(context.Context, string, string) (net.Conn, error) { return remote, nil }
+	var sid [SessionIDLen]byte
+	copy(sid[:], "stuck-target")
+	body, _ := AppendJoin(nil, sid, JoinCreate, NetTCP, "example.com:443")
+	upR, upW := io.Pipe()
+	defer upW.Close()
+	downR, downW := io.Pipe()
+	go func() { s.join("stuck", "t", body, upR, downW, nil); downW.Close() }()
+	c := NewBond()
+	go c.RunLeg(legPipe{downR, upW}, false)
+	if _, err := c.Write([]byte("never read")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond) // the server is in its write to the target
+	c.Close()
+	// The peer writes: it fails once the server has closed its end.
+	gone := make(chan struct{})
+	go func() {
+		for {
+			if _, err := peer.Write([]byte("x")); err != nil {
+				close(gone)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-gone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the target's connection is still held")
+	}
+}
+
+// A key cannot hold more ended flows than its share: past it a flow is closed
+// at once, and the count goes back to nothing.
+func TestResumeTailsPerKey(t *testing.T) {
+	defer func(n int64, d time.Duration) { drainKeyMax, drainWait = n, d }(drainKeyMax, drainWait)
+	drainKeyMax, drainWait = 2, 200*time.Millisecond
+	var tab sessions
+	for i := 0; i < 3; i++ {
+		remote, peer := newHalfPipe()
+		defer peer.Close()
+		se := tab.add(sessKey{label: "k", sid: SessionID{byte(i)}}, remote, 1<<20, 0)
+		if err := se.enqueue([]byte("tail")); err != nil {
+			t.Fatal(err)
+		}
+		se.finish()
+		if draining := se.tail.Load() != 0; draining != (i < 2) {
+			t.Fatalf("flow %d: draining %v, want the first two to and the third not", i, draining)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	tab.mu.Lock()
+	defer tab.mu.Unlock()
+	if len(tab.keys) != 0 {
+		t.Fatalf("the key's counts are kept: %v", tab.keys)
+	}
+}

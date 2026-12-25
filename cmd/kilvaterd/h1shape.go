@@ -754,6 +754,13 @@ type shaperKey struct{}
 // HTTP/1.1 with each answer announced to the connection's shaper, so that it
 // can tell the handler's answers from net/http's own refusals.
 func serveH2CAs(httpSrv *http.Server, h http.Handler, h2s *http2.Server) {
+	if srv, ok := h.(*kilvater.Server); ok {
+		srv.KeySeen = func(r *http.Request) {
+			if s, _ := r.Context().Value(shaperKey{}).(*settingsShaper); s != nil {
+				s.hdr.keyed.Store(true)
+			}
+		}
+	}
 	inner := h2c.NewHandler(h, h2s)
 	httpSrv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, shaperKey{}, c)

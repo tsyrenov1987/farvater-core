@@ -2,12 +2,15 @@ package main
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"github.com/tsyrenov1987/farvater-core/kilvater"
 )
@@ -87,5 +90,68 @@ func TestH1TrailersEnd(t *testing.T) {
 		if h.dead != tc.dead {
 			t.Errorf("%s: dead = %v, want %v", tc.name, h.dead, tc.dead)
 		}
+	}
+}
+
+// A connection that carries a tunnel is a proxy's: a stranger's head too
+// large is refused there without taking the tunnel with it.
+func TestH2HeadRoomSparesTunnels(t *testing.T) {
+	key, _ := h2cTestKey(t)
+	addr := serveH2C(t, &kilvater.Server{
+		Verifier: kilvater.NewVerifier([]kilvater.Key{key}),
+		Decoy:    newNginxDecoy(&nginxFiles{root: http.Dir(t.TempDir()), scheme: "https"}),
+	})
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cc, err := (&http2.Transport{AllowHTTP: true}).NewClientConn(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	tag := kilvater.NewTag(key, "/a.css", time.Now())
+	tun := make(chan error, 1)
+	go func() {
+		resp, err := cc.RoundTrip(mustReq(t, "POST", "http://"+addr+"/a.css", pr, tag))
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+		}
+		tun <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	for _, n := range []int{20000, 100000} { // past nginx's room, past x/net's
+		req := mustReq(t, "GET", "http://"+addr+"/", nil, "")
+		for i := 0; i < n; i += 20000 { // one field past x/net's room is its own connection error
+			req.Header.Set("X-"+string(rune('A'+i/20000)), strings.Repeat("a", 20000))
+		}
+		resp, err := cc.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("%d: %v", n, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("%d: status %d, want 400", n, resp.StatusCode)
+		}
+	}
+	select {
+	case err := <-tun:
+		t.Fatalf("the tunnel ended: %v", err)
+	default:
+	}
+}
+
+func TestH2CookieRoomIsPerField(t *testing.T) {
+	r, _ := http.NewRequest("GET", "/", nil)
+	r.Header.Set("Cookie", "a="+strings.Repeat("a", 12000)+"; b="+strings.Repeat("b", 12000))
+	if nginxH2Room(r) {
+		t.Fatal("12000 letters, past 8 KB on the wire or not?")
+	}
+	r.Header.Set("Cookie", "a="+strings.Repeat("a", 7000)+"; b="+strings.Repeat("b", 7000))
+	if !nginxH2Room(r) {
+		t.Fatal("two cookies of 7000 fit nginx's room")
 	}
 }

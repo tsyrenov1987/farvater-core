@@ -24,6 +24,10 @@ type Server struct {
 	Decoy    http.Handler
 	Logger   *log.Logger
 
+	// KeySeen, if set, is told of each request whose key is valid, before it
+	// is served.
+	KeySeen func(*http.Request)
+
 	// AllowPrivate lets clients reach loopback, private, link-local and
 	// other non-public addresses. Off by default: a key holder must not be
 	// able to talk to the server's own local services or its LAN.
@@ -239,6 +243,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.Metrics.authFailKey(id, why) // a tag cookie was present but did not verify
 		s.Decoy.ServeHTTP(w, r)
 		return
+	}
+	if s.KeySeen != nil {
+		s.KeySeen(r)
 	}
 	if kind, sid, seq := parseSplitPath(r.URL.Path); kind != splitNone {
 		s.serveSplit(w, r, id, kind, sid, seq) // split.go

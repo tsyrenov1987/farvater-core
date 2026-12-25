@@ -1208,6 +1208,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 				t.Stop()
 			}
 			tookFirst := false
+			restedMute := false // one flow puts the first leg to rest once
 			for ctx.Err() == nil && !b.Done() {
 				var st net.Conn
 				var err error
@@ -1269,11 +1270,12 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 						lc.fails.Add(1)
 					}
 					fails++
-					if i == s.firstLeg && create && err == nil && b.Answered() && time.Since(opened) >= bondRestJoin {
+					if !restedMute && i == s.firstLeg && create && err == nil && b.Answered() && time.Since(opened) >= bondRestJoin {
 						// The first leg took the flow and said nothing, another
 						// carried it. A short flow is over before the tries below
 						// run out: unrested, the leg would start, and hold up,
 						// every flow after this one as well (AG-008).
+						restedMute = true
 						s.w.rested(i, false)
 						if ctx.Err() != nil || b.Done() {
 							return
@@ -1281,7 +1283,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					}
 					switch {
 					case create && fails > tn.tries: // never got in: a refused key, a server without bonds
-						if ctx.Err() == nil && !b.Done() {
+						if ctx.Err() == nil && !b.Done() && !restedMute {
 							s.w.rested(i, false)
 						}
 						return

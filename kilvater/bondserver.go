@@ -201,7 +201,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 
 // bondTailWait is how long the target may take over the client's last bytes
 // once the client has closed the bond.
-const bondTailWait = 10 * time.Second
+var bondTailWait = 10 * time.Second
 
 // bondTarget dials the bond's target and pumps it to and from the bond until
 // both directions end, then drops the bond.
@@ -246,10 +246,12 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 			// still go to the target, as a closed socket's would.
 			t := time.NewTimer(bondTailWait)
 			defer t.Stop()
+		tail:
 			for _, done := range []<-chan struct{}{upDone, downDone} {
 				select {
 				case <-done:
 				case <-t.C:
+					break tail // it ticks once: the time is for both
 				}
 			}
 		}

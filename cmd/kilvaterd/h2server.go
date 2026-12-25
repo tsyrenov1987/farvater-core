@@ -388,6 +388,11 @@ type headerShaper struct {
 	open  bool   // inside a header block that END_HEADERS has not closed
 	head  [5]byte
 	dec   *hpack.Decoder
+
+	// keyed is set once the connection has carried a valid key. A proxy that
+	// puts its visitors on one connection then has a stranger's flows there
+	// as well, and a head too large is refused alone (AG-001).
+	keyed atomic.Bool
 }
 
 const (
@@ -530,7 +535,9 @@ func (h *headerShaper) rewrite(out []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(fields) > 0 && fields[0].Name == ":status" && fields[0].Value == "431" {
+	if len(fields) > 0 && fields[0].Name == ":status" && fields[0].Value == "431" && h.keyed.Load() {
+		fields[0].Value = "400" // nginx's status for it in HTTP/1.1
+	} else if len(fields) > 0 && fields[0].Name == ":status" && fields[0].Value == "431" {
 		// A request head past the room, by the decoy's count or x/net's own.
 		// nginx answers none of it: it ends the connection.
 		out = append(out, 0, 0, 8, h2FrameGoAway, 0, 0, 0, 0, 0)

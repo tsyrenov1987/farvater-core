@@ -61,7 +61,7 @@ const (
 // flow's last piece often arrives after its downlink has gone and makes a
 // session of its own for splitIdle: the counts are generous for that.
 const (
-	splitOrphanKeySess  = 256
+	splitOrphanKeySess  = 1024
 	splitOrphanSess     = 16384
 	splitOrphanKeyBytes = 16 << 20
 	splitOrphanBytes    = 256 << 20

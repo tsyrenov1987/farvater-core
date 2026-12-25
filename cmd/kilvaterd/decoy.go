@@ -73,9 +73,11 @@ func (d *nginxDecoy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ProtoMajor == 2 && !nginxH2Room(r) {
 		status, body := http.StatusRequestHeaderFieldsTooLarge, "" // the shaper makes a GOAWAY of it
-		if len(r.Header[http.CanonicalHeaderKey(kilvater.SplitHeader+"0")]) > 0 {
-			// A split piece whose key is not valid: a CDN's connection may
-			// carry other flows, and is not ended for this one.
+		s, _ := r.Context().Value(shaperKey{}).(*settingsShaper)
+		if s != nil && s.hdr.keyed.Load() || len(r.Header[http.CanonicalHeaderKey(kilvater.SplitHeader+"0")]) > 0 {
+			// The connection carries tunnels, or this is a split piece whose
+			// key is not valid and a CDN's connection may: it is not ended
+			// for this one request.
 			status, body = nginxRefusalPage(status)
 		}
 		writeNginxError(w, status, body, r.Method == http.MethodHead)
@@ -115,7 +117,16 @@ func nginxH2Room(r *http.Request) bool {
 	}
 	for name, vals := range r.Header {
 		for _, v := range vals {
-			if total += len(name) + len(v); total > h2HeadMax || !fits(v) {
+			if total += len(name) + len(v); total > h2HeadMax {
+				return false
+			}
+			if name == "Cookie" { // x/net has joined the fields it came in
+				for _, c := range strings.Split(v, "; ") {
+					if !fits(c) {
+						return false
+					}
+				}
+			} else if !fits(v) {
 				return false
 			}
 		}
