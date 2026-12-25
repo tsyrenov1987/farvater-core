@@ -1,10 +1,15 @@
 package switchboard
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"sort"
 	"strings"
@@ -84,26 +89,135 @@ var ruNames = []string{
 // RuPaths. The state services portal must never see the person come from a
 // VPN's address (the owner's word, 25.12.2026); where the device's own network
 // cannot reach it, the app gets the refusal.
-var directOnly = []string{"gosuslugi.ru"}
+var directOnly = []string{
+	"gosuslugi.ru", "xn--c1aapkosapc.xn--p1ai", // госуслуги.рф
+	"gu-st.ru", // the portal's static files
+}
 
 func isDirectOnly(host string) bool {
 	return matchName(directOnly, strings.TrimSuffix(strings.ToLower(host), "."))
 }
 
 // serveDirectOnly dials a directOnly site over the device's own network and
-// refuses the app when that fails. Nothing stands in for this dial, so it has
-// the whole DialTimeout, and the next connection tries it again.
+// refuses the app when that fails.
 func (s *Switchboard) serveDirectOnly(ctx context.Context, c net.Conn, req socksRequest) {
 	defer c.Close()
-	d := wire.NewDialer(s.cfg.DialTimeout)
-	r, err := d.DialContext(ctx, "tcp", req.String())
+	// The dial may take as long as handle gave the whole handshake.
+	_ = c.SetDeadline(time.Now().Add(2*s.directOnlyDial() + 5*time.Second))
+	r, err := s.dialDirectOnly(ctx, req.String())
 	if err != nil {
-		s.logf("direct only %s: %v; refused", req, err)
 		_ = replySocks5(c, 4) // host unreachable
 		return
 	}
 	s.pipeDirect(ctx, c, r)
 }
+
+// pipeDirectOnly is serveDirectOnly for an app that already has its reply and
+// has sent first: a site known only by its first message.
+func (s *Switchboard) pipeDirectOnly(ctx context.Context, c net.Conn, req socksRequest, first []byte) {
+	defer c.Close()
+	s.flows.Add(-1) // no path's
+	r, err := s.dialDirectOnly(ctx, req.String())
+	if err != nil {
+		return
+	}
+	if _, err := r.Write(first); err != nil {
+		r.Close()
+		return
+	}
+	s.carryDirect(ctx, c, r)
+}
+
+// directOnlyDial bounds a directOnly site's dial. Nothing stands in for it, so
+// it has the longer of the two waits.
+func (s *Switchboard) directOnlyDial() time.Duration {
+	return max(s.cfg.DialTimeout, s.ruDial())
+}
+
+// dialDirectOnly dials addr over the device's own network, once more when the
+// device changed network meanwhile.
+func (s *Switchboard) dialDirectOnly(ctx context.Context, addr string) (net.Conn, error) {
+	d := wire.NewDialer(0)
+	for again := false; ; again = true {
+		dctx, cancel, left := s.dialCtxFor(ctx, s.directOnlyDial())
+		r, err := d.DialContext(dctx, "tcp", addr)
+		cancel()
+		if err == nil || again || !left() {
+			if err != nil && ctx.Err() == nil {
+				s.logf("direct only %s: %v; refused", addr, err)
+			}
+			return r, err
+		}
+	}
+}
+
+// helloWait is how long a Russian address waits for the whole first message,
+// which names the site.
+const helloWait = time.Second
+
+// namedDirectOnly reports whether the app, which gave an address and not a
+// name (it asked a DNS of its own), names a directOnly site in its first
+// message; first is what of it has come, and more is read when that is not
+// all. Asked of Russian addresses only, where the portal is.
+func namedDirectOnly(c net.Conn, first []byte) (bool, []byte) {
+	_ = c.SetReadDeadline(time.Now().Add(helloWait))
+	defer func() { _ = c.SetReadDeadline(time.Time{}) }()
+	buf := make([]byte, 4096)
+	for {
+		name, whole := firstName(first)
+		if whole || len(first) >= 16*1024 {
+			return isDirectOnly(name), first
+		}
+		n, err := c.Read(buf)
+		first = append(first, buf[:n]...)
+		if err != nil {
+			name, _ = firstName(first)
+			return isDirectOnly(name), first
+		}
+	}
+}
+
+// firstName is the site b, an app's first bytes, names: a TLS ClientHello's
+// server name or an HTTP request's Host. whole is false while more of it may
+// be coming.
+func firstName(b []byte) (name string, whole bool) {
+	if len(b) == 0 {
+		return "", false
+	}
+	if b[0] == 0x16 { // a TLS handshake record
+		_ = tls.Server(helloConn{r: bytes.NewReader(b)}, &tls.Config{
+			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+				name, whole = h.ServerName, true
+				return nil, net.ErrClosed // read, not answered
+			},
+		}).Handshake()
+		return name, whole
+	}
+	if b[0] < 'A' || b[0] > 'Z' {
+		return "", true // no protocol that names a site
+	}
+	if !bytes.Contains(b, []byte("\r\n\r\n")) {
+		return "", false
+	}
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(b)))
+	if err != nil {
+		return "", true
+	}
+	if h, _, err := net.SplitHostPort(req.Host); err == nil {
+		return h, true
+	}
+	return req.Host, true
+}
+
+// helloConn gives a TLS server the bytes already read and drops its answer.
+type helloConn struct {
+	net.Conn // nil: the handshake asks for nothing more
+	r        io.Reader
+}
+
+func (h helloConn) Read(p []byte) (int, error)  { return h.r.Read(p) }
+func (h helloConn) Write(p []byte) (int, error) { return len(p), nil }
+func (h helloConn) Close() error                { return nil }
 
 // pushNames are the phones' push channels, sent direct on RuDirect's terms:
 // Google's FCM connections (mtalk, port 5228) and Apple's APNs (*.push.apple.com,

@@ -813,7 +813,7 @@ func withoutProbes(names, probeURLs []string) []string {
 // line for every flow.
 func directFailures(logf func(string, ...any)) func(string, ...any) {
 	return func(format string, args ...any) {
-		for _, p := range []string{"direct %s: %v", "ru direct %s: %v", "udp ru direct %s: %v"} {
+		for _, p := range []string{"direct %s: %v", "ru direct %s: %v", "udp ru direct %s: %v", "direct only %s: %v"} {
 			if strings.HasPrefix(format, p) {
 				logf(format, args...)
 				return

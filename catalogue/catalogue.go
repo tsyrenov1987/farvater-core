@@ -67,7 +67,8 @@ type Catalogue struct {
 	// RuPaths and RuDirect correct the client's Russian sites
 	// (switchboard.Config RuPaths, RuNames): names, each with its subdomains,
 	// sent over the paths after all, and names sent direct; "#rupaths=" and
-	// "#rudirect=" lines of a plain list, comma-separated.
+	// "#rudirect=" lines of a plain list, comma-separated. No line moves the
+	// switchboard's directOnly names onto the paths.
 	RuPaths  []string `json:"ru_paths,omitempty"`
 	RuDirect []string `json:"ru_direct,omitempty"`
 	// Lag replaces the brain's answer-time rule (brain.Config LagMs,

@@ -65,6 +65,8 @@ type Config struct {
 	// .ru, .su and .рф zones, big Russian services and "what is my IP"
 	// services by name, Russian addresses by address. A site whose direct
 	// dial fails goes over the paths for a while. The probes' hosts never go.
+	// The directOnly names (ru.go) go direct and never over a path, whatever
+	// this, RuPaths and the person's own list say.
 	RuDirect bool
 	// DirectName, when set, adds names to RuDirect's on the same terms: it is
 	// asked with RuDirect on and for names only, and a site whose direct dial
@@ -440,8 +442,13 @@ func (s *Switchboard) newEpoch() {
 // dialCtx is ctx with the dial timeout, ended early if the device changes
 // network meanwhile; left then reports it, and the dial is worth making again.
 func (s *Switchboard) dialCtx(ctx context.Context) (dctx context.Context, cancel context.CancelFunc, left func() bool) {
+	return s.dialCtxFor(ctx, s.cfg.DialTimeout)
+}
+
+// dialCtxFor is dialCtx with a timeout of the caller's.
+func (s *Switchboard) dialCtxFor(ctx context.Context, timeout time.Duration) (dctx context.Context, cancel context.CancelFunc, left func() bool) {
 	e := s.net.Load()
-	dctx, stop := context.WithTimeout(ctx, s.cfg.DialTimeout)
+	dctx, stop := context.WithTimeout(ctx, timeout)
 	unhook := context.AfterFunc(e.ctx, stop)
 	return dctx, func() { unhook(); stop() }, func() bool { return e.ctx.Err() != nil && ctx.Err() == nil }
 }
@@ -887,6 +894,13 @@ func (s *Switchboard) handle(ctx context.Context, c net.Conn) {
 		var ne net.Error
 		if !errors.As(rerr, &ne) || !ne.Timeout() {
 			c.Close()
+			return
+		}
+	}
+	if a, err := netip.ParseAddr(req.Host); err == nil && (req.Port == 443 || req.Port == 80) && isRuIP(a) {
+		var only bool
+		if only, f.prelude = namedDirectOnly(c, f.prelude); only {
+			s.pipeDirectOnly(ctx, c, req, f.prelude)
 			return
 		}
 	}

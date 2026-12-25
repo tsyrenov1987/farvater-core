@@ -279,7 +279,8 @@ func SetDirect(names string) {
 // network (switchboard Config.RuDirect, on by default). The Android app turns
 // it off when the person put only chosen apps in the tunnel: Android already
 // keeps every other app, banks included, off it, and the person chose those
-// apps to reach their sites, Yandex's too, through the paths. The apps call it
+// apps to reach their sites, Yandex's too, through the paths. The state services
+// portal goes direct all the same (switchboard directOnly). The apps call it
 // before Start; a Reload takes the value then current.
 func SetRuDirect(on bool) {
 	mu.Lock()

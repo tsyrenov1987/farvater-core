@@ -1,11 +1,14 @@
 package switchboard
 
 import (
+	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -464,6 +467,77 @@ func TestDirectOnlyNeverGoesOverThePaths(t *testing.T) {
 	for id, f := range fakes {
 		if f.dials.Load() != 0 {
 			t.Fatalf("path %s dialled for a direct-only destination", id)
+		}
+	}
+}
+
+// clientHello is what a TLS client sends first to name.
+func clientHello(t *testing.T, name string) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	defer b.Close()
+	go func() { _ = tls.Client(a, &tls.Config{ServerName: name}).Handshake() }()
+	_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 16*1024)
+	n, err := b.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return buf[:n]
+}
+
+func TestFirstName(t *testing.T) {
+	hello := clientHello(t, "www.gosuslugi.ru")
+	for _, c := range []struct {
+		what, in, name string
+		whole          bool
+	}{
+		{"hello", string(hello), "www.gosuslugi.ru", true},
+		{"half a hello", string(hello[:len(hello)/2]), "", false},
+		{"nothing", "", "", false},
+		{"http", "GET / HTTP/1.1\r\nHost: gosuslugi.ru:80\r\n\r\n", "gosuslugi.ru", true},
+		{"half of http", "GET / HTTP/1.1\r\nHo", "", false},
+		{"another protocol", "\x05\x01\x00", "", true},
+	} {
+		if name, whole := firstName([]byte(c.in)); name != c.name || whole != c.whole {
+			t.Errorf("%s: %q, %v; want %q, %v", c.what, name, whole, c.name, c.whole)
+		}
+	}
+}
+
+// An app that asked a DNS of its own gives the portal's address: the site is
+// known by the first message, in pieces too, and still never goes over a path.
+func TestDirectOnlyByAddress(t *testing.T) {
+	const portal = "213.59.254.7"
+	for _, name := range []string{"www.gosuslugi.ru", "yandex.ru"} {
+		var mu sync.Mutex
+		var log []string
+		s, addr := directBoardLog(t, func(f string, a ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			log = append(log, fmt.Sprintf(f, a...))
+		})
+		s.cfg.DialTimeout = time.Nanosecond // every dial fails here, before it leaves the machine
+		c, status := socksTo(t, addr, portal, 443)
+		if status != 0 {
+			t.Fatalf("status %d", status)
+		}
+		hello := clientHello(t, name)
+		_, _ = c.Write(hello[:100])
+		time.Sleep(50 * time.Millisecond)
+		_, _ = c.Write(hello[100:])
+		var direct, path bool
+		for end := time.Now().Add(4 * time.Second); time.Now().Before(end) && !direct && !path; time.Sleep(20 * time.Millisecond) {
+			mu.Lock()
+			for _, l := range log {
+				direct = direct || strings.HasPrefix(l, "direct only "+portal)
+				path = path || strings.Contains(l, "dead")
+			}
+			mu.Unlock()
+			direct = direct || s.Status().Direct > 0
+		}
+		if want := isDirectOnly(name); direct != want || path == want {
+			t.Errorf("%s: direct %v, path %v; log %q", name, direct, path, log)
 		}
 	}
 }

@@ -103,10 +103,16 @@ func (s *Switchboard) serveDirect(ctx context.Context, c net.Conn, req socksRequ
 // pipeDirect answers the app and copies both ways between it and r, the
 // destination dialled directly, until either side ends.
 func (s *Switchboard) pipeDirect(ctx context.Context, c, r net.Conn) {
-	defer r.Close()
 	if err := replySocks5(c, 0); err != nil {
+		r.Close()
 		return
 	}
+	s.carryDirect(ctx, c, r)
+}
+
+// carryDirect is pipeDirect once the app has its reply.
+func (s *Switchboard) carryDirect(ctx context.Context, c, r net.Conn) {
+	defer r.Close()
 	_ = c.SetDeadline(time.Time{})
 	s.direct.Add(1)
 	stop := context.AfterFunc(ctx, func() { c.Close(); r.Close() })
