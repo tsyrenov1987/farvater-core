@@ -1206,9 +1206,10 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 	// the white lists since is let in there, and its free legs die.
 	var legsWG sync.WaitGroup
 	hold := bondHold{legs: len(s.w.legs)}
-	// bare waits till no leg carries the flow, and a little more: a connection
-	// that broke takes the legs of many flows with it, and most are back at once.
-	// It reports whether the flow is still bare then.
+	// bare waits till no leg carries the flow, and then for longer than a leg
+	// that dropped takes to be back (it opens again after tn.retry): a short
+	// break is not worth a metered entrance. It reports whether the flow is
+	// still bare then.
 	bare := func(c <-chan struct{}) bool {
 		select {
 		case <-ctx.Done():
@@ -1218,7 +1219,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(tn.retry/4 + mrand.N(tn.retry/4+1)):
+		case <-time.After(tn.retry*3/2 + mrand.N(tn.retry/2+1)):
 		}
 		return !b.Carried()
 	}
@@ -1235,8 +1236,11 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			if s.w.legs[i].Spec().Spare && d <= 0 && s.othersCarry(i) {
 				d, wake = bondSpareJoin, firstDown // a short flow is over before the spared leg is asked
 			}
+			var rest func() bool // waits the rest out, or till the flow is bare; false: the flow is over
+			woken := false       // up before its rest was over, for a bare flow only
 			if d > 0 && i != s.firstLeg { // the leg failed the flows before this one, or is spared: it joins after the wait
 				t := time.NewTimer(d)
+				defer t.Stop()
 				var mute <-chan time.Time
 				var gone <-chan struct{}
 				first := firstDown
@@ -1245,38 +1249,50 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					defer mt.Stop()
 					mute = mt.C
 				}
-			wait:
-				for {
-					select {
-					case <-ctx.Done():
-						t.Stop()
-						return
-					case <-mute:
-						mute = nil
-						if !b.Answered() {
-							break wait
+				rest = func() bool {
+					if woken {
+						woken, gone = false, b.Bare()
+					}
+					for {
+						select {
+						case <-ctx.Done():
+							return false
+						case <-mute:
+							mute = nil
+							if !b.Answered() {
+								return true
+							}
+							gone = b.Bare()
+						case <-gone: // the legs the flow was left to are gone
+							if bare(gone) {
+								woken = true
+								return true
+							}
+							gone = b.Bare()
+						case <-first:
+							first = nil
+							if wake != nil || !b.Answered() {
+								return true
+							}
+						case <-t.C:
+							return true
 						}
-						gone = b.Bare()
-					case <-gone: // the legs the flow was left to are gone
-						if bare(gone) {
-							break wait
-						}
-						gone = b.Bare()
-					case <-first:
-						first = nil
-						if wake != nil || !b.Answered() {
-							break wait
-						}
-					case <-t.C:
-						break wait
 					}
 				}
-				t.Stop()
+				if !rest() {
+					return
+				}
 			}
 			tookFirst := false
 			restedMute := false // one flow puts the first leg to rest once
 			spent := false      // out of tries, see above
 			for ctx.Err() == nil && !b.Done() {
+				if woken && !spent && b.Carried() { // carried again: back to rest
+					if !rest() {
+						return
+					}
+					continue
+				}
 				if spent {
 					if b.Carried() {
 						if pause = tn.retry; !bare(b.Bare()) {
@@ -1353,7 +1369,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					if create {
 						s.w.rested(i, true)
 					}
-					create, fails, pause = false, 0, tn.retry
+					create, fails, pause, woken = false, 0, tn.retry, false
 				} else {
 					if lc != nil {
 						lc.fails.Add(1)

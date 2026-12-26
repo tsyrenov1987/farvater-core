@@ -178,25 +178,53 @@ func TestBondWhiteLegMovesTwice(t *testing.T) {
 }
 
 // A free leg that drops and is back at once does not have the refused one asked
-// tries and tries again.
+// again, be it out of tries or resting for an earlier flow.
 func TestBondWhiteLegOnShortBreaks(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		rests bool
+		posts int64
+	}{{"tries over", false, 3}, {"resting", true, 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, 0)
+			w.tune = &bondTune{100 * time.Millisecond, 400 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
+			if c.rests {
+				w.rested(1, false)
+			}
+			go func() {
+				time.Sleep(1200 * time.Millisecond)
+				for range 4 {
+					move(true, false)
+					time.Sleep(600 * time.Millisecond)
+				}
+			}()
+			pacedEcho(t, w, 5<<18, 50*time.Millisecond, func() {}) // ~4 s
+			if n := posts[1].Load(); n != c.posts {
+				t.Errorf("the refused leg was asked %d times, want %d", n, c.posts)
+			}
+		})
+	}
+}
+
+// A resting leg woken by a break stops asking once the flow is carried again.
+func TestBondWhiteLegRestsAgain(t *testing.T) {
 	w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, 0)
-	w.tune = &bondTune{20 * time.Millisecond, 80 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
-	const breaks = 5
-	var before atomic.Int64
+	w.tune = &bondTune{100 * time.Millisecond, 100 * time.Millisecond, 50, 50, 50}
+	w.rested(1, false)
 	go func() {
-		time.Sleep(time.Second)
-		before.Store(posts[1].Load())
-		for range breaks {
-			move(true, false)
-			time.Sleep(300 * time.Millisecond)
+		time.Sleep(1200 * time.Millisecond)
+		move(false, false)
+		time.Sleep(600 * time.Millisecond) // longer than bare waits
+		move(true, false)
+		time.Sleep(400 * time.Millisecond)
+		n := posts[1].Load()
+		time.Sleep(700 * time.Millisecond)
+		if again := posts[1].Load(); n == 0 || again != n {
+			t.Errorf("the resting leg was asked %d times in the break, then %d more", n, again-n)
 		}
 	}()
-	pacedEcho(t, w, 1<<20, 50*time.Millisecond, func() {}) // ~3 s
-	first := before.Load()
-	if n := posts[1].Load() - first; first != 3 || n > 2*breaks {
-		t.Errorf("the refused leg was asked %d times, then %d more in %d short breaks", first, n, breaks)
-	}
+	pacedEcho(t, w, 5<<18, 50*time.Millisecond, func() {}) // ~4 s
 }
 
 // A leg refused for its place, before any frame of it is read, leaves the flow
