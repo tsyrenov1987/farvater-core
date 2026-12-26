@@ -62,6 +62,9 @@ func (r *result) bars(version string, f File) bool {
 // version works was not learnt.
 var errCut = errors.New("the installation was cut short")
 
+// ErrNoWayBack: Restore finds no kept copy.
+var ErrNoWayBack = errors.New("the kept copy is gone")
+
 // errNobody: those whose windows were open have signed out, so there is no
 // window to judge the new version by.
 var errNobody = errors.New("nobody to open the window for")
@@ -104,7 +107,8 @@ type Machine interface {
 	// Ask reads the running service's version and updater status.
 	Ask() (version string, st Status, err error)
 	// Restore puts back what Prepare kept and starts the old service. It may
-	// be called after an Install that did only a part, and twice.
+	// be called after an Install that did only a part, and twice. With
+	// nothing kept it changes nothing and says ErrNoWayBack.
 	Restore() error
 	// Clean removes what Prepare made.
 	Clean()
@@ -172,6 +176,40 @@ func Recover(dir string, machine func(app string) Machine, logf func(string, ...
 		}
 		return resume(dir, j, m, logf)
 	})
+}
+
+// Forget drops a job nobody is doing: a person has put a version in place by
+// hand, and going back would take it away.
+func Forget(dir string, machine func(app string) Machine, logf func(string, ...any)) {
+	if _, err := os.Stat(filepath.Join(dir, jobFile)); err != nil {
+		return
+	}
+	_ = locked(dir, logf, func(j job) error {
+		logf("update %s: installed by hand, the job is dropped", j.Version)
+		if err := os.Remove(filepath.Join(dir, jobFile)); err != nil {
+			return err
+		}
+		machine(j.App).Clean()
+		return nil
+	})
+}
+
+// pending tells whether the job in dir has touched the app and is not over.
+// One that has not is dropped.
+func pending(dir string) bool {
+	path := filepath.Join(dir, jobFile)
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	busy := true
+	_ = locked(dir, func(string, ...any) {}, func(j job) error {
+		busy = j.Phase != "" && j.Phase != preparing
+		if j.Phase == preparing {
+			return os.Remove(path)
+		}
+		return nil
+	})
+	return busy
 }
 
 // resume goes on with a job cut short after the app was touched. A version
@@ -270,7 +308,9 @@ func takeBack(dir string, j job, m Machine, why error, logf func(string, ...any)
 	}
 	// The result first: the old service reads it when it starts.
 	_ = writeJSON(filepath.Join(dir, resultFile), resultOf(j, why))
-	if err := m.Restore(); err != nil {
+	if err := m.Restore(); errors.Is(err, ErrNoWayBack) {
+		logf("update: %v", err) // nor will it be there at the next start
+	} else if err != nil {
 		// The job and the kept copy stay: the next start tries again.
 		logf("update: going back failed: %v", err)
 		return err
@@ -283,7 +323,9 @@ func finish(dir string, j job, m Machine, why error, logf func(string, ...any)) 
 	r := resultOf(j, why)
 	logf("update %s: done, ok=%v %s", j.Version, r.OK, r.Error)
 	err := writeJSON(filepath.Join(dir, resultFile), r)
-	_ = os.Remove(filepath.Join(dir, jobFile))
+	if e := os.Remove(filepath.Join(dir, jobFile)); e != nil && !os.IsNotExist(e) {
+		return e // while the job is there, so is the copy it may go back to
+	}
 	_ = os.Remove(j.File)
 	m.Clean()
 	if why != nil {

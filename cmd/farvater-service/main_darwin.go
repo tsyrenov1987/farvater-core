@@ -59,6 +59,7 @@ func main() {
 	case "run":
 		err = runDaemon()
 	case "install":
+		byHand()
 		// The app's path is given when the program is not run from inside it.
 		app := ""
 		if len(os.Args) > 2 {

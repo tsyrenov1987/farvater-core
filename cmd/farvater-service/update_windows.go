@@ -207,7 +207,9 @@ func (m *machine) open(session uint32) error {
 func (m *machine) Ask() (string, selfupdate.Status, error) { return askService() }
 
 func (m *machine) Restore() error {
-	if _, err := os.Stat(filepath.Join(m.kept, "farvater-service.exe")); err != nil {
+	if _, err := os.Stat(filepath.Join(m.kept, "farvater-service.exe")); os.IsNotExist(err) {
+		return selfupdate.ErrNoWayBack
+	} else if err != nil {
 		return err
 	}
 	m.closeWindows()
@@ -310,20 +312,14 @@ func stopService() error {
 	if err = stop(s); err == nil {
 		return nil
 	}
-	st, e := s.Query()
-	if e != nil || st.ProcessId == 0 {
-		return err
+	if st, e := s.Query(); e == nil && st.ProcessId != 0 {
+		if p, e := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, st.ProcessId); e == nil {
+			_ = windows.TerminateProcess(p, 1)
+			_, _ = windows.WaitForSingleObject(p, 10_000)
+			windows.CloseHandle(p)
+		}
 	}
-	p, e := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, st.ProcessId)
-	if e != nil {
-		return errors.Join(err, e)
-	}
-	defer windows.CloseHandle(p)
-	if e := windows.TerminateProcess(p, 1); e != nil {
-		return errors.Join(err, e)
-	}
-	_, _ = windows.WaitForSingleObject(p, 10_000)
-	return stop(s)
+	return stop(s) // it may have ended by itself
 }
 
 func treeSize(root string) (n int64, err error) {

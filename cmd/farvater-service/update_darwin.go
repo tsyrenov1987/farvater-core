@@ -210,7 +210,9 @@ func (m *machine) Open(who []int) (n int, failed error) {
 func (m *machine) Ask() (string, selfupdate.Status, error) { return askService() }
 
 func (m *machine) Restore() error {
-	if _, err := os.Stat(m.keptSvc); err != nil {
+	if _, err := os.Stat(m.keptSvc); os.IsNotExist(err) {
+		return selfupdate.ErrNoWayBack
+	} else if err != nil {
 		return err
 	}
 	m.closeWindows()

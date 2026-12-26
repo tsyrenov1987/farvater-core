@@ -284,6 +284,7 @@ func TestRun(t *testing.T) {
 		"cut short, checked":   {fake{version: "1.0.50"}, checking, "open clean", true, false},
 		"cut short, and bad":   {fake{version: "1.0.49"}, checking, "restore open clean", false, false},
 		"going back cut short": {fake{version: "1.0.50"}, restoring, "restore open clean", false, false},
+		"no way back":          {fake{install: boom, restore: ErrNoWayBack}, preparing, "prepare install restore open clean", false, false},
 		"cut short":            {fake{}, installing, "restore open clean", false, false},
 		"cannot be taken back": {fake{install: boom, restore: boom}, preparing, "prepare install restore", false, true},
 	} {
@@ -386,6 +387,32 @@ func TestApplyWaitsForTheLastJob(t *testing.T) {
 	_ = writeJSON(filepath.Join(u.c.Dir, jobFile), job{Version: "1.0.50", Phase: restoring})
 	if u.Apply() == nil || strings.Join(ran, " ") != RecoverCommand {
 		t.Fatalf("ran %q", ran)
+	}
+	// One that has not touched the app is in nobody's way.
+	_ = writeJSON(filepath.Join(u.c.Dir, jobFile), job{Version: "1.0.50", Phase: preparing})
+	if err := u.Apply(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestForget(t *testing.T) {
+	dir := t.TempDir()
+	m := &fake{}
+	forget := func() { Forget(dir, func(string) Machine { return m }, t.Logf) }
+	forget()
+	_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", Phase: restoring})
+	release, err := lock(filepath.Join(dir, lockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forget() // being done: not ours to drop
+	if _, err := os.Stat(filepath.Join(dir, jobFile)); err != nil || len(m.calls) != 0 {
+		t.Fatalf("%v %q", err, m.calls)
+	}
+	release()
+	forget()
+	if _, err := os.Stat(filepath.Join(dir, jobFile)); err == nil || strings.Join(m.calls, " ") != "clean" {
+		t.Fatalf("%v %q", err, m.calls)
 	}
 }
 

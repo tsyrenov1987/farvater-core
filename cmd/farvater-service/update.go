@@ -66,8 +66,24 @@ func (d desk) handle(line []byte) []byte {
 	return d.s.Handle(line)
 }
 
+// byUpdate is set for what the installing process runs, the installer and its
+// "install" among them.
+const byUpdate = "FARVATER_UPDATE"
+
+// byHand is called by "install": unless the installing process runs it, a
+// person does, and a job left over must not undo that.
+func byHand() {
+	if os.Getenv(byUpdate) == "" {
+		logf := appendLog(filepath.Join(desktop.StateDir, "update.log"))
+		selfupdate.Forget(updateDir, newMachine(logf), logf)
+	}
+}
+
 // updateCommand is the copy of the service that puts a version in place.
 func updateCommand(cmd string) error {
+	if err := os.Setenv(byUpdate, "1"); err != nil {
+		return err
+	}
 	logf := appendLog(filepath.Join(desktop.StateDir, "update.log"))
 	if cmd == selfupdate.RecoverCommand {
 		return selfupdate.Recover(updateDir, newMachine(logf), logf)

@@ -59,6 +59,7 @@ func main() {
 	}
 	switch cmd {
 	case "install":
+		byHand()
 		err = install()
 	case "uninstall":
 		err = uninstall()

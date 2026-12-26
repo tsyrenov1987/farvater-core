@@ -169,7 +169,13 @@ func (u *Updater) Recover() {
 	if _, err := os.Stat(filepath.Join(u.c.Dir, jobFile)); err != nil {
 		return
 	}
-	wait, err := u.c.Start(filepath.Join(u.c.Dir, UpdaterName), RecoverCommand, u.c.Dir)
+	program := filepath.Join(u.c.Dir, UpdaterName)
+	if _, err := os.Stat(program); err != nil {
+		if exe, err := os.Executable(); err == nil {
+			_ = copyFile(exe, program, 0o700) // Start reports it
+		}
+	}
+	wait, err := u.c.Start(program, RecoverCommand, u.c.Dir)
 	if err != nil {
 		u.c.Logf("update: cannot finish the last one: %v", err)
 		return
@@ -399,7 +405,7 @@ func (u *Updater) Apply() error {
 	if u.state != Ready {
 		return errors.New("no update is ready")
 	}
-	if _, err := os.Stat(filepath.Join(u.c.Dir, jobFile)); err == nil {
+	if pending(u.c.Dir) {
 		// Its copy to go back to may be the only whole one.
 		u.Recover()
 		return errors.New("the last installation is not finished yet")
