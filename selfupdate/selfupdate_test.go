@@ -421,7 +421,7 @@ func TestByHand(t *testing.T) {
 		if c.busy {
 			release, _ = lock(filepath.Join(dir, lockFile))
 		}
-		m, did := &fake{}, false
+		m, did, on := &fake{}, false, false
 		err := ByHand(dir, func(string) Machine { return m }, t.Logf, Hand{
 			Do: func() error {
 				did = true
@@ -431,6 +431,15 @@ func TestByHand(t *testing.T) {
 				return nil
 			},
 			Works: c.works,
+			GoOn: func() {
+				r, err := lock(filepath.Join(dir, lockFile))
+				if err != nil {
+					t.Errorf("%s: %v", name, err)
+					return
+				}
+				r()
+				on = true
+			},
 			EndOther: func() {
 				if c.ends {
 					release()
@@ -438,8 +447,8 @@ func TestByHand(t *testing.T) {
 			},
 		})
 		_, e := os.Stat(path)
-		if did != c.did || (err == nil) != c.did || (e == nil) != c.left {
-			t.Errorf("%s: done %v, %v, job left %v", name, did, err, e == nil)
+		if did != c.did || (err == nil) != (c.did && !c.left) || (e == nil) != c.left || on != (c.did && c.left) {
+			t.Errorf("%s: done %v, %v, job left %v, goes on %v", name, did, err, e == nil, on)
 		}
 		want := ""
 		if c.job && !c.left {

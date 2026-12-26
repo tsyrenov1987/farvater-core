@@ -78,16 +78,20 @@ func byHand(do func() error, works func(error) error) error {
 		return do()
 	}
 	logf := appendLog(filepath.Join(desktop.StateDir, "update.log"))
-	return selfupdate.ByHand(updateDir, newMachine(logf), logf, selfupdate.Hand{Do: do, Works: works, EndOther: endUpdater})
+	return selfupdate.ByHand(updateDir, newMachine(logf), logf, selfupdate.Hand{Do: do, Works: works, EndOther: endUpdater, GoOn: func() {
+		if _, err := startAlone(filepath.Join(updateDir, selfupdate.UpdaterName), selfupdate.RecoverCommand, updateDir); err != nil {
+			logf("update: %v", err)
+		}
+	}})
 }
 
 // removed: "uninstall" has worked when it says so.
 func removed(err error) error { return err }
 
 // answers: "install" has worked when this very version answers; it may take
-// longer to start than "install" waits.
+// longer to start than "install" waits, on a slow computer much longer.
 func answers(error) (err error) {
-	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+	for end := time.Now().Add(90 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 		var v string
 		if v, _, err = askService(); err == nil && v == service.Version {
 			return nil

@@ -42,9 +42,21 @@ func startAlone(path string, args ...string) (func() error, error) {
 	return c.Wait, nil
 }
 
-// endUpdater ends the installing process.
+// endUpdater ends the installing process and those it runs: startAlone made
+// them a group of their own.
 func endUpdater() {
-	_ = command("/usr/bin/pkill", "-9", "-f", "^"+filepath.Join(updateDir, selfupdate.UpdaterName)+" ")
+	out, _ := exec.Command("/usr/bin/pgrep", "-f", "^"+filepath.Join(updateDir, selfupdate.UpdaterName)+" ").Output()
+	for _, f := range strings.Fields(string(out)) {
+		pid, err := strconv.Atoi(f)
+		if err != nil || pid <= 1 {
+			continue
+		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		for i := 0; i < 50 && syscall.Kill(-pid, 0) == nil; i++ {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 }
 
 // machine keeps everything in the updates' folder, which only root writes to:

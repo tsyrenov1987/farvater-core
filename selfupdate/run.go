@@ -186,38 +186,61 @@ type Hand struct {
 	// Works tells, given what Do returned, whether the app is now as the
 	// person wants it.
 	Works func(error) error
-	// EndOther ends the installing process.
+	// EndOther ends the installing process and what it runs.
 	EndOther func()
+	// GoOn starts RecoverCommand, for a job that h did not get in place of.
+	GoOn func()
 }
 
 // ByHand does h with no installing process beside it. A job left over is
 // dropped once h has worked, so that nothing undoes it; until then the job and
 // the copy to go back to stay.
 func ByHand(dir string, machine func(app string) Machine, logf func(string, ...any), h Hand) error {
-	if _, err := os.Stat(filepath.Join(dir, jobFile)); err != nil {
-		return h.Do()
-	}
 	path := filepath.Join(dir, lockFile)
 	release, err := lock(path)
+	if os.IsNotExist(err) {
+		return h.Do() // nothing was ever updated here
+	}
+	left := func() bool { _, err := os.Stat(filepath.Join(dir, jobFile)); return err == nil }
 	if err != nil {
 		logf("update: ended for an installation by hand")
 		h.EndOther()
 		if err = until(handWait, func() (err error) { release, err = lock(path); return err }); err != nil {
-			return fmt.Errorf("an update is being installed: %w", err)
+			if left() {
+				return fmt.Errorf("an update is being installed: %w", err)
+			}
+			release = func() {}
 		}
 	}
 	// The service that starts meanwhile finds the lock taken and leaves the job alone.
-	defer release()
+	defer func() { release() }()
+	if !left() {
+		return h.Do()
+	}
 	done := h.Do()
 	if err := h.Works(done); err != nil {
-		logf("update: by hand: %v; the last job stays", err)
+		logf("update: by hand: %v; the last job goes on", err)
+		release()
+		release = func() {}
+		h.GoOn()
+		return err
+	}
+	if err := drop(dir); err != nil {
+		logf("update: installed or removed by hand, but the last job stays: %v", err)
 		return done
 	}
 	logf("update: installed or removed by hand, the last job is dropped")
-	if err := os.Remove(filepath.Join(dir, jobFile)); err == nil || os.IsNotExist(err) {
-		machine("").Clean()
-	}
+	machine("").Clean()
 	return done
+}
+
+// drop sees to it that the job is not done again.
+func drop(dir string) error {
+	path := filepath.Join(dir, jobFile)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return writeJSON(path, job{})
+	}
+	return nil
 }
 
 // pending tells whether the job in dir has touched the app and is not over.
@@ -352,11 +375,8 @@ func finish(dir string, j job, m Machine, why error, logf func(string, ...any)) 
 	r := resultOf(j, why)
 	logf("update %s: done, ok=%v %s", j.Version, r.OK, r.Error)
 	err := writeJSON(filepath.Join(dir, resultFile), r)
-	if e := os.Remove(filepath.Join(dir, jobFile)); e != nil && !os.IsNotExist(e) {
-		// It is not to be done again; while it might be, its copy stays.
-		if e := writeJSON(filepath.Join(dir, jobFile), job{}); e != nil {
-			return e
-		}
+	if e := drop(dir); e != nil {
+		return e // while it might be done again, its copy stays
 	}
 	_ = os.Remove(j.File)
 	m.Clean()
