@@ -62,7 +62,7 @@ const whiteNetsMax = 3000
 func (c *whiteCrowd) addNet(label string, a netip.Addr) {
 	bits := 16
 	if a.Is6() {
-		bits = 32
+		bits = 40 // a carrier splits its /32 among regions, and may have homes in it
 	}
 	p, err := a.Prefix(bits)
 	if err != nil {

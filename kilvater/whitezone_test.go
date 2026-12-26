@@ -89,7 +89,7 @@ func TestWhiteZone(t *testing.T) {
 		}
 		// 192.0.2.9 has a free way in, 192.0.2.1 has none.
 		if strings.Contains(text, "kilvater_white_home_net_keys{net=\"192.0.0.0/16\"} 1\n") != (tc.from == "home" && tc.xff == "192.0.2.1") ||
-			strings.Contains(text, "kilvater_white_home_net_keys{net=\"2001:db8::/32\"} 1\n") != (tc.from == "home6" && tc.xff == "2001:db8::1") ||
+			strings.Contains(text, "kilvater_white_home_net_keys{net=\"2001:db8::/40\"} 1\n") != (tc.from == "home6" && tc.xff == "2001:db8::1") ||
 			strings.Contains(text, tc.xff+"\"") && tc.xff != "" {
 			t.Errorf("%s from %q: the networks of home are off", tc.host, tc.xff)
 		}
