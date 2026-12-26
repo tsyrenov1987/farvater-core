@@ -62,8 +62,8 @@ func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
 			}
 		}
 	}
-	if (z.RefuseHome || z.RefuseOpen) && n4 == 0 || z.RefuseHome6 && n6 == 0 {
-		return kilvater.WhiteZone{}, errors.New("\"refuse\" with no networks")
+	if z.RefuseHome && n4 == 0 || z.RefuseHome6 && n6 == 0 || z.RefuseOpen && n4+n6 == 0 {
+		return kilvater.WhiteZone{}, errors.New("\"refuse\" with no networks: \"home\" needs IPv4 ones, \"home6\" IPv6 ones, \"open\" any")
 	}
 	return z, nil
 }

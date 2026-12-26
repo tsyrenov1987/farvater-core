@@ -453,7 +453,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		}
 		return true
 	})
-	fmt.Fprintf(w, "# HELP kilvater_white_out_of_zone_total streams refused at a metered entrance, by where they came from: the address is not a mobile one (home) or the key has a free way in from it (open)\n# TYPE kilvater_white_out_of_zone_total counter\n")
+	fmt.Fprintf(w, "# HELP kilvater_white_out_of_zone_total streams refused at a metered entrance, by where they came from: the address is not a mobile one (home, home6 for IPv6) or the key has a free way in from it (open)\n# TYPE kilvater_white_out_of_zone_total counter\n")
 	for i, from := range whiteFromNames {
 		fmt.Fprintf(w, "kilvater_white_out_of_zone_total{from=%q} %d\n", from, m.whiteOut[i].Load())
 	}

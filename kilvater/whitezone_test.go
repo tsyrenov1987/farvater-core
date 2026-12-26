@@ -56,6 +56,7 @@ func TestWhiteZone(t *testing.T) {
 		{kilvater.WhiteZone{RefuseHome: true}, "st7.test", "192.0.2.1", "unknown", false},
 		// Told apart once the list names networks of the family; refused by a line of its own.
 		{count6, "st7.test", "2001:db8::1", "home6", false},
+		{count6, "st7.test", "2001:db8::9", "open", true}, // counting home6 takes nothing from "refuse open"
 		{count6, "st7.test", "192.0.2.1", "home", true},
 		{home6, "st7.test", "2001:db8::1", "home6", true},
 		{home6, "st7.test", "2001:db8::9", "home6", true},
@@ -88,6 +89,7 @@ func TestWhiteZone(t *testing.T) {
 		}
 		// 192.0.2.9 has a free way in, 192.0.2.1 has none.
 		if strings.Contains(text, "kilvater_white_home_net_keys{net=\"192.0.0.0/16\"} 1\n") != (tc.from == "home" && tc.xff == "192.0.2.1") ||
+			strings.Contains(text, "kilvater_white_home_net_keys{net=\"2001:db8::/32\"} 1\n") != (tc.from == "home6" && tc.xff == "2001:db8::1") ||
 			strings.Contains(text, tc.xff+"\"") && tc.xff != "" {
 			t.Errorf("%s from %q: the networks of home are off", tc.host, tc.xff)
 		}

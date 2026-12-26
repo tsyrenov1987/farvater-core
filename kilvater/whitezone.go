@@ -60,7 +60,11 @@ type whiteCrowd struct {
 const whiteNetsMax = 3000
 
 func (c *whiteCrowd) addNet(label string, a netip.Addr) {
-	p, err := a.Prefix(16)
+	bits := 16
+	if a.Is6() {
+		bits = 32
+	}
+	p, err := a.Prefix(bits)
 	if err != nil {
 		return
 	}
@@ -294,7 +298,9 @@ func (s *Server) whiteFrom(a netip.Addr, label string) whiteFrom {
 			}
 		}
 	}
-	if open := s.zoneOpen.Load(); from != fromHome && from != fromHome6 && open != nil && (*open)[WhitePair{label, a}] {
+	// Home decides over open, but an IPv6 one only once it is refused itself:
+	// while it is only counted, "refuse open" still holds for it.
+	if open := s.zoneOpen.Load(); from != fromHome && (from != fromHome6 || !z.RefuseHome6) && open != nil && (*open)[WhitePair{label, a}] {
 		return fromOpen
 	}
 	return from
@@ -319,7 +325,7 @@ func (s *Server) refuseOutOfZone(r *http.Request, label string) {
 	addr := edgeClient(r.Header)
 	from := s.whiteFrom(addr, label)
 	s.Metrics.whiteCrowd.add(from, label, addr)
-	if open := s.zoneOpen.Load(); from == fromHome && (open == nil || !(*open)[WhitePair{label, addr}]) {
+	if open := s.zoneOpen.Load(); (from == fromHome || from == fromHome6) && (open == nil || !(*open)[WhitePair{label, addr}]) {
 		s.Metrics.whiteCrowd.addNet(label, addr)
 	}
 	// By entrance: a CDN that gives its own address for the client's shows

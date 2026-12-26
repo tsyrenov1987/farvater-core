@@ -27,6 +27,10 @@ func TestReadWhiteZone(t *testing.T) {
 	if z, err := readWhiteZone(p); err != nil || len(z.Mobile) != 2 || z.RefuseHome || !z.RefuseHome6 {
 		t.Fatal(z, err)
 	}
+	os.WriteFile(p, []byte("2001:db8::/32\nrefuse open\n"), 0o600)
+	if z, err := readWhiteZone(p); err != nil || !z.RefuseOpen {
+		t.Fatal(z, err)
+	}
 	for _, bad := range []string{"refuse home\n", "refuse open\n", "refuse all\n100.64.0.0/16\n", "100.64.0.1/16\n", "0.0.0.0/0\n", "ours\n", "ours 0.0.0.0/0\n", "ours relay\n", "refuse home\n2001:db8::/32\n", "refuse home6\n100.64.0.0/16\n", "2001:db8::1/32\n", "2000::/8\n", "2001:db8::/80\n", "100.64.0.0/16 1;\n"} {
 		os.WriteFile(p, []byte(bad), 0o600)
 		if _, err := readWhiteZone(p); err == nil {
