@@ -446,6 +446,9 @@ func TestByHand(t *testing.T) {
 				}
 			},
 		})
+		if !c.ends {
+			release() // Windows does not remove an open file
+		}
 		_, e := os.Stat(path)
 		if did != c.did || (err == nil) != (c.did && !c.left) || (e == nil) != c.left || on != (c.did && c.left) {
 			t.Errorf("%s: done %v, %v, job left %v, goes on %v", name, did, err, e == nil, on)
