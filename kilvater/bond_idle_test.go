@@ -83,6 +83,9 @@ func TestBondIdleCloses(t *testing.T) {
 	bondIdleTick = time.Hour
 	defer func() { bondIdleTick = old }()
 	a, b, _ := bondPair(t, 1, nil)
+	for a.Legs() == 0 || b.Legs() == 0 { // a bond without a leg is parked too, and has nobody to tell
+		time.Sleep(time.Millisecond)
+	}
 	waitParked(t, "fresh", a, b)
 	a.Close()
 	end := time.Now().Add(3 * time.Second)

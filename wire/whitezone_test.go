@@ -193,7 +193,7 @@ func TestBondWhiteLegOnShortBreaks(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, 0)
-			w.tune = &bondTune{100 * time.Millisecond, 400 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
+			w.tune = &bondTune{300 * time.Millisecond, 400 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
 			if c.rests {
 				w.rested(1, false)
 			}
@@ -201,10 +201,10 @@ func TestBondWhiteLegOnShortBreaks(t *testing.T) {
 				time.Sleep(1200 * time.Millisecond)
 				for range 4 {
 					move(true, false)
-					time.Sleep(600 * time.Millisecond)
+					time.Sleep(900 * time.Millisecond)
 				}
 			}()
-			pacedEcho(t, w, 5<<18, 50*time.Millisecond, func() {}) // ~4 s
+			pacedEcho(t, w, 7<<18, 50*time.Millisecond, func() {}) // ~5.5 s
 			if n := posts[1].Load(); n != c.posts {
 				t.Errorf("the refused leg was asked %d times, want %d", n, c.posts)
 			}
@@ -285,13 +285,22 @@ func TestBondOnlyWhiteLegsOutOfZone(t *testing.T) {
 // A flow that lost its free leg for good ends soon, also when the white
 // entrance takes the leg's stream and says nothing.
 func TestBondWhiteLegMuteOnBareFlow(t *testing.T) {
-	for _, rests := range []bool{false, true} {
-		w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, -1)
-		w.tune = &bondTune{100 * time.Millisecond, 400 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
+	for _, c := range []struct {
+		white int
+		rests bool
+		retry time.Duration
+		alone int
+	}{
+		{1, false, 100 * time.Millisecond, bondLegRejoinsAlone},
+		{1, true, 100 * time.Millisecond, bondLegRejoinsAlone},
+		{0, false, 300 * time.Millisecond, 6}, // the flow's first leg, mute for longer than bondRestJoin
+	} {
+		white, rests := c.white, c.rests
+		w, posts, move := zoneBondMoving(t, 2, map[int]bool{white: true}, -1)
+		w.tune = &bondTune{c.retry, 400 * time.Millisecond, 2, bondLegRejoins, c.alone}
 		if rests {
-			w.rested(1, false)
+			w.rested(white, false)
 		}
-		rest := w.resting(1)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		sess, err := w.Dial(ctx)
@@ -302,20 +311,21 @@ func TestBondWhiteLegMuteOnBareFlow(t *testing.T) {
 		up <- []byte("ping")
 		var n int64
 		var cut time.Time
+		var rest time.Duration
 		go func() {
 			time.Sleep(1500 * time.Millisecond)
-			n, cut = posts[1].Load(), time.Now()
+			n, cut, rest = posts[white].Load(), time.Now(), w.resting(white)
 			move(false, false)
 		}()
 		if _, err := sess.Run(ctx, Target{Host: "127.0.0.1", Port: echoTCP(t)}, nil, up, io.Discard, nopMeter{}); err == nil || ctx.Err() != nil {
-			t.Fatalf("rests %v: the flow ended with %v, %v", rests, err, ctx.Err())
+			t.Fatalf("white leg %d, rests %v: the flow ended with %v, %v", white, rests, err, ctx.Err())
 		}
 		if took := time.Since(cut); took > 6*time.Second {
-			t.Errorf("rests %v: the flow hung for %v", rests, took)
-		} else if t.Logf("rests %v: over in %v", rests, took); posts[1].Load() == n {
-			t.Errorf("rests %v: the white leg was not asked", rests)
+			t.Errorf("white leg %d, rests %v: the flow hung for %v", white, rests, took)
+		} else if t.Logf("white leg %d, rests %v: over in %v", white, rests, took); posts[white].Load() == n {
+			t.Errorf("white leg %d, rests %v: the white leg was not asked", white, rests)
 		}
-		if now := w.resting(1); rests && now > rest {
+		if now := w.resting(white); (rests || white == 0) && (rest <= 0 || now > rest) {
 			t.Errorf("the break made the leg's rest longer: %v, was %v", now, rest)
 		}
 	}

@@ -1306,6 +1306,9 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 								woken = true
 								return true
 							}
+							if b.Done() { // bare for good, though a leg may still be up
+								return false
+							}
 							gone = b.Bare()
 						case <-first:
 							first = nil
@@ -1431,7 +1434,7 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 						lc.fails.Add(1)
 					}
 					fails++
-					if !restedMute && i == s.firstLeg && create && err == nil && b.Answered() && time.Since(opened) >= bondRestJoin {
+					if !restedMute && !asked && i == s.firstLeg && create && err == nil && b.Answered() && time.Since(opened) >= bondRestJoin {
 						// The first leg took the flow and said nothing, another
 						// carried it. A short flow is over before the tries below
 						// run out: unrested, the leg would start, and hold up,
