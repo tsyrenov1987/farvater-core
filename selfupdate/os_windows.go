@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	UpdaterName = "updater.exe"
+	UpdaterName = "farvater-updater.exe" // farvater.iss ends it by this name
 	setupExt    = ".exe"
 )
 

@@ -19,7 +19,6 @@ const (
 	jobFile    = "job.json"
 	resultFile = "result.json"
 	lockFile   = "lock"
-	handFile   = "by-hand" // a person has installed the app while a job was being done
 )
 
 // The phases of a job. Until installing nothing of the app has been touched.
@@ -119,6 +118,7 @@ var (
 	serviceWait = time.Minute
 	windowWait  = 3 * time.Minute // a cold start on an old disk is slow
 	askEvery    = time.Second
+	handWait    = 10 * time.Second
 )
 
 // Run does the job in dir. Nil also when another process is doing it.
@@ -132,7 +132,6 @@ func Run(dir string, machine func(app string) Machine, logf func(string, ...any)
 			return resume(dir, j, m, logf)
 		}
 		logf("update %s -> %s", j.From, j.Version)
-		_ = os.Remove(filepath.Join(dir, handFile))
 		err := checkFile(j.File, j.Want)
 		if err == nil {
 			err = m.Prepare(j.File, j.Version)
@@ -181,42 +180,44 @@ func Recover(dir string, machine func(app string) Machine, logf func(string, ...
 	})
 }
 
-// ByHand is called before a person's own installation or removal of the app,
-// which a job left over must not undo. The function it returns is called with
-// how that went: the job is dropped, or is there again.
-func ByHand(dir string, machine func(app string) Machine, logf func(string, ...any)) (end func(error)) {
-	path, aside := filepath.Join(dir, jobFile), filepath.Join(dir, "job.aside")
-	if _, err := os.Stat(path); err != nil {
-		return func(error) {}
+// Hand is a person's own installation or removal of the app.
+type Hand struct {
+	Do func() error
+	// Works tells, given what Do returned, whether the app is now as the
+	// person wants it.
+	Works func(error) error
+	// EndOther ends the installing process.
+	EndOther func()
+}
+
+// ByHand does h with no installing process beside it. A job left over is
+// dropped once h has worked, so that nothing undoes it; until then the job and
+// the copy to go back to stay.
+func ByHand(dir string, machine func(app string) Machine, logf func(string, ...any), h Hand) error {
+	if _, err := os.Stat(filepath.Join(dir, jobFile)); err != nil {
+		return h.Do()
 	}
-	release, err := lock(filepath.Join(dir, lockFile))
+	path := filepath.Join(dir, lockFile)
+	release, err := lock(path)
 	if err != nil {
-		// The installing process is at work. It is told not to go back.
-		mark := filepath.Join(dir, handFile)
-		logf("update: an installation by hand meanwhile")
-		if err := os.WriteFile(mark, nil, 0o600); err != nil {
-			logf("update: %v", err)
-		}
-		return func(err error) {
-			if err != nil {
-				_ = os.Remove(mark)
-			}
+		logf("update: ended for an installation by hand")
+		h.EndOther()
+		if err = until(handWait, func() (err error) { release, err = lock(path); return err }); err != nil {
+			return fmt.Errorf("an update is being installed: %w", err)
 		}
 	}
-	// Out of the sight of the service about to start.
-	if err := os.Rename(path, aside); err != nil {
-		logf("update: %v", err)
+	// The service that starts meanwhile finds the lock taken and leaves the job alone.
+	defer release()
+	done := h.Do()
+	if err := h.Works(done); err != nil {
+		logf("update: by hand: %v; the last job stays", err)
+		return done
 	}
-	return func(err error) {
-		defer release()
-		if err != nil {
-			_ = os.Rename(aside, path)
-			return
-		}
-		logf("update: installed or removed by hand, the last job is dropped")
-		_ = os.Remove(aside)
+	logf("update: installed or removed by hand, the last job is dropped")
+	if err := os.Remove(filepath.Join(dir, jobFile)); err == nil || os.IsNotExist(err) {
 		machine("").Clean()
 	}
+	return done
 }
 
 // pending tells whether the job in dir has touched the app and is not over.
@@ -326,10 +327,6 @@ func until(limit time.Duration, try func() error) error {
 }
 
 func takeBack(dir string, j job, m Machine, why error, logf func(string, ...any)) error {
-	if _, err := os.Stat(filepath.Join(dir, handFile)); err == nil {
-		_ = os.Remove(filepath.Join(dir, handFile))
-		return finish(dir, j, m, fmt.Errorf("%w: installed by hand (%v)", errCut, why), logf)
-	}
 	logf("update %s: %v; going back to %s", j.Version, why, j.From)
 	if j.Phase != restoring {
 		r := resultOf(j, why)

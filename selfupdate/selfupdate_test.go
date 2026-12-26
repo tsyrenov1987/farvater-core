@@ -396,44 +396,58 @@ func TestApplyWaitsForTheLastJob(t *testing.T) {
 }
 
 func TestByHand(t *testing.T) {
-	dir := t.TempDir()
-	m := &fake{}
-	is := func(name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
-	begin := func() func(error) { return ByHand(dir, func(string) Machine { return m }, t.Logf) }
-	left := func() {
-		_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", From: "1.0.49", Phase: restoring, Why: "boom"})
-	}
-	begin()(nil) // no job
-	left()
-	end := begin()
-	if is(jobFile) {
-		t.Fatal("the service about to start sees the job")
-	}
-	end(errors.New("it did not install"))
-	if !is(jobFile) || len(m.calls) != 0 {
-		t.Fatalf("the way back is gone: %q", m.calls)
-	}
-	begin()(nil)
-	if is(jobFile) || strings.Join(m.calls, " ") != "clean" {
-		t.Fatalf("%q", m.calls)
-	}
-
-	// While the installing process is at work, that one is told.
-	left()
-	release, err := lock(filepath.Join(dir, lockFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	begin()(errors.New("it did not install"))
-	if is(handFile) {
-		t.Fatal("told of what did not happen")
-	}
-	begin()(nil)
-	release()
-	m.calls = nil
-	_ = Recover(dir, func(string) Machine { return m }, t.Logf)
-	if strings.Join(m.calls, " ") != "clean" || is(jobFile) || is(handFile) {
-		t.Fatalf("%q", m.calls)
+	w, a := handWait, askEvery
+	handWait, askEvery = 30*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { handWait, askEvery = w, a })
+	boom := errors.New("boom")
+	ok, bad := func(error) error { return nil }, func(error) error { return boom }
+	for name, c := range map[string]struct {
+		job, busy, ends bool // ends: the installing process can be ended
+		works           func(error) error
+		did, left       bool
+	}{
+		"no job":              {false, false, false, bad, true, false},
+		"worked":              {true, false, false, ok, true, false},
+		"did not work":        {true, false, false, bad, true, true},
+		"update under way":    {true, true, true, ok, true, false},
+		"update does not end": {true, true, false, ok, false, true},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, jobFile)
+		if c.job {
+			_ = writeJSON(path, job{Version: "1.0.50", Phase: restoring})
+		}
+		release := func() {}
+		if c.busy {
+			release, _ = lock(filepath.Join(dir, lockFile))
+		}
+		m, did := &fake{}, false
+		err := ByHand(dir, func(string) Machine { return m }, t.Logf, Hand{
+			Do: func() error {
+				did = true
+				if c.job { // the service that starts now calls it
+					_ = Recover(dir, func(string) Machine { return m }, t.Logf)
+				}
+				return nil
+			},
+			Works: c.works,
+			EndOther: func() {
+				if c.ends {
+					release()
+				}
+			},
+		})
+		_, e := os.Stat(path)
+		if did != c.did || (err == nil) != c.did || (e == nil) != c.left {
+			t.Errorf("%s: done %v, %v, job left %v", name, did, err, e == nil)
+		}
+		want := ""
+		if c.job && !c.left {
+			want = "clean"
+		}
+		if got := strings.Join(m.calls, " "); got != want {
+			t.Errorf("%s: %q", name, got)
+		}
 	}
 }
 

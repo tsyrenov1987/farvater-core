@@ -42,6 +42,11 @@ func startAlone(path string, args ...string) (func() error, error) {
 	return c.Wait, nil
 }
 
+// endUpdater ends the installing process.
+func endUpdater() {
+	_ = command("/usr/bin/pkill", "-9", "-f", "^"+filepath.Join(updateDir, selfupdate.UpdaterName)+" ")
+}
+
 // machine keeps everything in the updates' folder, which only root writes to:
 // what root runs is taken from there and never from Applications, where
 // the person's programs could change it.

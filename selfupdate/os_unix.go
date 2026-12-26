@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	UpdaterName = "updater"
+	UpdaterName = "farvater-updater"
 	setupExt    = ".dmg"
 )
 

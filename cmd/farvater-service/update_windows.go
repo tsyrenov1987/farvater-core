@@ -49,6 +49,17 @@ func startAlone(path string, args ...string) (func() error, error) {
 	return c.Wait, nil
 }
 
+// endUpdater ends the installing process and the installer it runs.
+func endUpdater() {
+	dir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return
+	}
+	c := exec.Command(filepath.Join(dir, "taskkill.exe"), "/F", "/T", "/IM", selfupdate.UpdaterName)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = c.Run()
+}
+
 type machine struct {
 	app, kept string
 	logf      func(string, ...any)

@@ -59,9 +59,9 @@ func main() {
 	}
 	switch cmd {
 	case "install":
-		err = byHand(install)
+		err = byHand(install, answers)
 	case "uninstall":
-		err = byHand(uninstall)
+		err = byHand(uninstall, removed)
 	case selfupdate.RunCommand, selfupdate.RecoverCommand:
 		err = updateCommand(cmd)
 	case "version":

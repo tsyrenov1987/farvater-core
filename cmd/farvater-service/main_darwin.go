@@ -64,9 +64,9 @@ func main() {
 		if len(os.Args) > 2 {
 			app = os.Args[2]
 		}
-		err = byHand(func() error { return install(app) })
+		err = byHand(func() error { return install(app) }, answers)
 	case "uninstall":
-		err = uninstall()
+		err = byHand(uninstall, removed)
 	case selfupdate.RunCommand, selfupdate.RecoverCommand:
 		err = updateCommand(cmd)
 	case "version":

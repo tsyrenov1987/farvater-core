@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -72,14 +73,28 @@ const byUpdate = "FARVATER_UPDATE"
 
 // byHand does what "install" and "uninstall" do. Unless the installing process
 // runs them a person does, and a job left over must not undo that.
-func byHand(do func() error) error {
+func byHand(do func() error, works func(error) error) error {
 	if os.Getenv(byUpdate) != "" {
 		return do()
 	}
 	logf := appendLog(filepath.Join(desktop.StateDir, "update.log"))
-	end := selfupdate.ByHand(updateDir, newMachine(logf), logf)
-	err := do()
-	end(err)
+	return selfupdate.ByHand(updateDir, newMachine(logf), logf, selfupdate.Hand{Do: do, Works: works, EndOther: endUpdater})
+}
+
+// removed: "uninstall" has worked when it says so.
+func removed(err error) error { return err }
+
+// answers: "install" has worked when this very version answers; it may take
+// longer to start than "install" waits.
+func answers(error) (err error) {
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		var v string
+		if v, _, err = askService(); err == nil && v == service.Version {
+			return nil
+		} else if err == nil {
+			err = fmt.Errorf("version %s answers", v)
+		}
+	}
 	return err
 }
 
