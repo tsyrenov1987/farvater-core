@@ -27,7 +27,8 @@ func zoneBond(t *testing.T, legs int, white map[int]bool) (*bondWire, []atomic.I
 // zoneBondMoving is zoneBond with a client that changes networks on move: the
 // free legs' connections break and new ones open only if free is up; the
 // client's address is a mobile one if in, else the white connections break too.
-// A refusal takes slow.
+// A refusal takes slow; if that is negative, it never comes while the free
+// legs are down.
 func zoneBondMoving(t *testing.T, legs int, white map[int]bool, slow time.Duration) (*bondWire, []atomic.Int64, func(up, in bool)) {
 	t.Helper()
 	key, hexKey := kilTestKey(t)
@@ -38,6 +39,7 @@ func zoneBondMoving(t *testing.T, legs int, white map[int]bool, slow time.Durati
 		Mobile: map[netip.Prefix]bool{netip.MustParsePrefix("100.64.0.0/16"): true}})
 	posts := make([]atomic.Int64, legs)
 	var in, down atomic.Bool
+	mute := slow < 0 // the white entrance takes the stream and says nothing once the free legs are down
 	var mu sync.Mutex
 	conns := map[bool][]net.Conn{} // by white
 	var ws []*kilWire
@@ -60,6 +62,9 @@ func zoneBondMoving(t *testing.T, legs int, white map[int]bool, slow time.Durati
 					r.Header.Set("X-Forwarded-For", "192.0.2.1")
 					if in.Load() {
 						r.Header.Set("X-Forwarded-For", "100.64.0.9")
+					} else if mute && down.Load() {
+						_, _ = io.Copy(io.Discard, r.Body)
+						return
 					} else {
 						time.Sleep(slow)
 					}
@@ -275,4 +280,43 @@ func TestBondOnlyWhiteLegsOutOfZone(t *testing.T) {
 		}
 	}
 	t.Logf("failed after %v: %v", time.Since(start), err)
+}
+
+// A flow that lost its free leg for good ends soon, also when the white
+// entrance takes the leg's stream and says nothing.
+func TestBondWhiteLegMuteOnBareFlow(t *testing.T) {
+	for _, rests := range []bool{false, true} {
+		w, posts, move := zoneBondMoving(t, 2, map[int]bool{1: true}, -1)
+		w.tune = &bondTune{100 * time.Millisecond, 400 * time.Millisecond, 2, bondLegRejoins, bondLegRejoinsAlone}
+		if rests {
+			w.rested(1, false)
+		}
+		rest := w.resting(1)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		sess, err := w.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		up := make(chan []byte, 1)
+		up <- []byte("ping")
+		var n int64
+		var cut time.Time
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			n, cut = posts[1].Load(), time.Now()
+			move(false, false)
+		}()
+		if _, err := sess.Run(ctx, Target{Host: "127.0.0.1", Port: echoTCP(t)}, nil, up, io.Discard, nopMeter{}); err == nil || ctx.Err() != nil {
+			t.Fatalf("rests %v: the flow ended with %v, %v", rests, err, ctx.Err())
+		}
+		if took := time.Since(cut); took > 6*time.Second {
+			t.Errorf("rests %v: the flow hung for %v", rests, took)
+		} else if t.Logf("rests %v: over in %v", rests, took); posts[1].Load() == n {
+			t.Errorf("rests %v: the white leg was not asked", rests)
+		}
+		if now := w.resting(1); rests && now > rest {
+			t.Errorf("the break made the leg's rest longer: %v, was %v", now, rest)
+		}
+	}
 }

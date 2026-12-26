@@ -1126,6 +1126,41 @@ func (s *bondSession) othersCarry(i int) bool {
 	return false
 }
 
+// bondAskWait is how many retry pauses a leg asked for a bare flow (spent, or
+// up before its rest was over) has to open and to say something: an entrance
+// that takes the stream and stays mute would hold up a flow that is over.
+const bondAskWait = 5
+
+// askedLeg is the stream of such a leg: closed if nothing is read in time, and
+// counted in silent till then.
+type askedLeg struct {
+	net.Conn
+	silent *atomic.Int32
+	once   sync.Once
+	timer  *time.Timer
+}
+
+func (l *askedLeg) wait(d time.Duration) {
+	l.silent.Add(1)
+	l.timer = time.AfterFunc(d, func() { l.Conn.Close() })
+}
+
+// heard ends the wait: the leg spoke, or is over.
+func (l *askedLeg) heard() {
+	l.once.Do(func() {
+		l.timer.Stop()
+		l.silent.Add(-1)
+	})
+}
+
+func (l *askedLeg) Read(p []byte) (int, error) {
+	n, err := l.Conn.Read(p)
+	if n > 0 {
+		l.heard()
+	}
+	return n, err
+}
+
 // bondHold tells when a flow has no leg left to wait for: every leg is spent
 // and none of them is being asked.
 type bondHold struct {
@@ -1219,10 +1254,13 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(tn.retry*3/2 + mrand.N(tn.retry/2+1)):
+		case <-time.After(tn.retry*3/2 + mrand.N(tn.retry/2+1) - b.BareFor()):
 		}
 		return !b.Carried()
 	}
+	var silent atomic.Int32 // legs asked for a bare flow and not heard yet
+	// alone reports whether no leg but ones asked and still silent is up.
+	alone := func() bool { return !b.Carried() && b.Legs() <= int(silent.Load()) }
 	firstDown := make(chan struct{}) // the first leg's first try is over: a spared leg waits no more
 	var firstOnce sync.Once
 	for i := range s.w.legs {
@@ -1236,8 +1274,8 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 			if s.w.legs[i].Spec().Spare && d <= 0 && s.othersCarry(i) {
 				d, wake = bondSpareJoin, firstDown // a short flow is over before the spared leg is asked
 			}
-			var rest func() bool // waits the rest out, or till the flow is bare; false: the flow is over
-			woken := false       // up before its rest was over, for a bare flow only
+			var rest func() bool          // waits the rest out, or till the flow is bare; false: the flow is over
+			woken := false                // up before its rest was over, for a bare flow only
 			if d > 0 && i != s.firstLeg { // the leg failed the flows before this one, or is spared: it joins after the wait
 				t := time.NewTimer(d)
 				defer t.Stop()
@@ -1295,9 +1333,10 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 				}
 				if spent {
 					if b.Carried() {
-						if pause = tn.retry; !bare(b.Bare()) {
-							continue
-						}
+						pause = tn.retry
+					}
+					if !bare(b.Bare()) {
+						continue
 					}
 					if !hold.ask() { // the last leg that tried is up or about to try
 						select {
@@ -1311,12 +1350,18 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 				var st net.Conn
 				var err error
 				var on int32
+				asked, till := spent || woken, time.Now().Add(bondAskWait*tn.retry)
 				if i == s.firstLeg && create && !tookFirst {
 					tookFirst = true
 					st, on = s.first, s.firstNet
 				} else {
 					on = s.w.streamNet(i)
-					st, err = s.w.legs[i].openTunnel(ctx)
+					octx, ostop := ctx, func() {}
+					if asked {
+						octx, ostop = context.WithDeadline(ctx, till)
+					}
+					st, err = s.w.legs[i].openTunnel(octx)
+					ostop()
 				}
 				accepted := false
 				opened := time.Now()
@@ -1329,6 +1374,11 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					if lc != nil {
 						st = countedLeg{st, lc, on, &s.w.net}
 					}
+					if asked {
+						a := &askedLeg{Conn: st, silent: &silent}
+						a.wait(time.Until(till))
+						st = a
+					}
 					spare := s.w.legs[i].Spec().Spare
 					// Only until the server is known to have the bond: a leg
 					// that joins late (its rest ran out, a slow open) after the
@@ -1339,12 +1389,18 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 					// size does not give the length of the target's name.
 					if _, err = st.Write(kilvater.JoinFrames(body)); err == nil {
 						accepted = b.RunLegPad(st, false, strconv.Itoa(i), spare, s.w.legs[i].pad)
+						if a, ok := st.(*askedLeg); ok {
+							a.heard()
+						}
 					} else {
 						if lc != nil {
 							lc.cause("join:"+kilvater.ErrClass(err), 1)
 							lc.heard.Store(0)
 						}
 						st.Close()
+						if a, ok := st.(*askedLeg); ok {
+							a.heard()
+						}
 					}
 				}
 				if i == s.firstLeg {
@@ -1387,8 +1443,8 @@ func (s *bondSession) Run(ctx context.Context, target Target, prelude []byte, up
 						}
 					}
 					if !spent && (create && fails > tn.tries || // never got in: a refused key, a server without bonds
-						!create && (fails > tn.rejoins || b.Legs() == 0 && fails > tn.alone)) {
-						if create && ctx.Err() == nil && !b.Done() && !restedMute {
+						!create && (fails > tn.rejoins || alone() && fails > tn.alone)) {
+						if create && ctx.Err() == nil && !b.Done() && !restedMute && !woken { // what it is refused in a break says nothing of its rest
 							s.w.rested(i, false)
 						}
 						if hold.spend() { // the flow fails when every leg has given up

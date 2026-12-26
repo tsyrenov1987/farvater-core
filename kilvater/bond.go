@@ -310,6 +310,7 @@ type Bond struct {
 	err          error
 	quit         chan struct{}
 	bare         chan struct{} // see Bare; nil when nobody waits
+	bareAt       time.Time     // when the last leg the far end had answered on fell out
 	now          func() time.Time
 	parked       bool          // the ticker found nothing to do and waits for a kick
 	lastRate     time.Time     // when the legs' rates were last taken
@@ -722,6 +723,14 @@ func (b *Bond) Bare() <-chan struct{} {
 	return c
 }
 
+// BareFor is how long ago the last leg the far end had answered on fell out;
+// a bond none ever carried has been bare for ever.
+func (b *Bond) BareFor() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.now().Sub(b.bareAt)
+}
+
 func (b *Bond) bareLocked() {
 	if b.bare != nil && (b.closed || !b.carriedLocked()) {
 		close(b.bare)
@@ -931,6 +940,9 @@ func (b *Bond) legDeadLocked(l *bondLeg) {
 	}
 	l.dead = true
 	delete(b.legs, l)
+	if l.accepted && !b.carriedLocked() {
+		b.bareAt = b.now()
+	}
 	b.bareLocked()
 	if b.padLeg == l {
 		b.padLeg, b.quiet = nil, false
