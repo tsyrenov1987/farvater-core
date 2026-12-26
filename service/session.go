@@ -86,6 +86,11 @@ type State struct {
 	FromSaved bool     `json:"from_saved,omitempty"`
 	Reason    string   `json:"reason,omitempty"`
 	Detail    string   `json:"detail,omitempty"`
+	// Unpaid and UpdatedMs are what the service keeps of the subscription, in
+	// every state: the window says why the term it shows is old, and reads the
+	// subscription again when a fresh one has come.
+	Unpaid    bool  `json:"unpaid,omitempty"`
+	UpdatedMs int64 `json:"updated_ms,omitempty"`
 }
 
 // Prefs is what the service remembers, in the folder only the machine and
@@ -97,7 +102,10 @@ type Prefs struct {
 	Paths     int                 `json:"paths,omitempty"`
 	UpdatedMs int64               `json:"updatedMs,omitempty"`
 	Provider  *catalogue.Provider `json:"provider,omitempty"`
-	Autostart bool                `json:"autostart,omitempty"`
+	// Unpaid: the last answer about the code was 402, this computer's add-on
+	// is not paid; Provider is then what was known before it.
+	Unpaid    bool `json:"unpaid,omitempty"`
+	Autostart bool `json:"autostart,omitempty"`
 	// Wanted is a connection the person left on: a service restarted after a
 	// crash brings it back, as the phones' sticky service does.
 	Wanted bool `json:"wanted,omitempty"`
@@ -345,7 +353,9 @@ func (s *Session) fail(ctx context.Context, reason, detail string) {
 func (s *Session) CurrentState() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state
+	st := s.state
+	st.Unpaid, st.UpdatedMs = s.prefs.Unpaid, s.prefs.UpdatedMs
+	return st
 }
 
 func explained(err error) string {
@@ -398,7 +408,7 @@ func (s *Session) fetch(ctx context.Context, source string) (*fetched, error) {
 				// A door's refusal is not final: it is a path on a relay's
 				// site, and a 404 there may be the site's, not the server's
 				// answer about the code.
-				if r.err == nil || settled(r.err) && !door(u) {
+				if r.err == nil || unpaid(r.err) || settled(r.err) && !door(u) {
 					return true
 				}
 			}
@@ -428,8 +438,27 @@ func (s *Session) remember(f *fetched) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prefs.Text, s.prefs.Paths, s.prefs.Provider = f.text, f.paths, f.provider
+	s.prefs.Unpaid = false
 	s.prefs.UpdatedMs = time.Now().UnixMilli()
 	s.writePrefs()
+}
+
+// refused keeps that the server asked for this computer's add-on. The tunnel
+// goes on with the saved copy: the server gives notice before it closes one.
+// An answer that the whole subscription is over takes its place. Any other
+// failure says nothing about the payment and changes nothing, and neither does
+// an answer older than the copy saved now (had: its time when it was asked).
+func (s *Session) refused(source string, had int64, err error) {
+	no := unpaid(err)
+	if !no && !over(err) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefs.Source == source && s.prefs.UpdatedMs == had && s.prefs.Unpaid != no { // not another code, saved meanwhile
+		s.prefs.Unpaid = no
+		s.writePrefs()
+	}
 }
 
 func (s *Session) config(cat *catalogue.Catalogue, user, pass, network string) switchboard.Config {
@@ -495,6 +524,7 @@ func (s *Session) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	s.refused(p.Source, p.UpdatedMs, err)
 	fromSaved := false
 	var cat *catalogue.Catalogue
 	provider := p.Provider
@@ -623,12 +653,16 @@ func (s *Session) refresh(ctx context.Context, l *live, source string, first tim
 			}
 		}
 		triedAt = time.Now()
+		s.mu.Lock()
+		had := s.prefs.UpdatedMs
+		s.mu.Unlock()
 		f, err := s.fetch(ctx, source)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			s.logf("catalogue refresh: %v", err)
+			s.refused(source, had, err)
 			nextAt = time.Now().Add(refreshRetry)
 			continue
 		}

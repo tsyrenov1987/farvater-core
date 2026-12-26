@@ -25,6 +25,7 @@ var (
 	subPath   = regexp.MustCompile(`(?i)^/(?:hsub|sub)/[^/?#\s]+$`)
 	anySub    = regexp.MustCompile(`(?i)^/(?:hsub|sub)/`)
 	httpCode  = regexp.MustCompile(`HTTP (\d{3})`)
+	overCode  = regexp.MustCompile(`HTTP (403: expired|404: revoked)\b`)
 )
 
 var errNotOrden = errors.New("На компьютере работают только код доступа и ссылка Orden.")
@@ -75,6 +76,21 @@ func mirrors(source string) []string {
 	}
 	return append(out, "https://myorden.ru"+m[1], "https://joinorden.com"+m[1])
 }
+
+// unpaid says the server refused this computer because its add-on is not paid
+// (402). Only Orden answers so: a relay's own site has no such answer, so a
+// door's 402 is as final as a mirror's.
+func unpaid(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := httpCode.FindStringSubmatch(err.Error())
+	return m != nil && m[1] == "402"
+}
+
+// over says the server refused the code itself: the whole subscription ended
+// or was revoked, whatever this computer's add-on is.
+func over(err error) bool { return err != nil && overCode.MatchString(err.Error()) }
 
 // settled says a mirror's failure is the server's answer about the code,
 // which every other mirror would repeat (AccessCode.settled).
