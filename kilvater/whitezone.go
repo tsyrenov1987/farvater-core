@@ -17,23 +17,27 @@ import (
 // carrier's, or one from which the same key is served by a free entrance, has a
 // free way in.
 type WhiteZone struct {
-	Mobile     map[netip.Prefix]bool // the carriers' networks; empty: no address is told apart
-	Ours       []netip.Prefix        // relays and CDN edges: an address that is not the client's own
-	RefuseHome bool                  // refuse an address outside Mobile, not only count it
-	RefuseOpen bool                  // refuse a key at an address in the open list, not only count it
+	Mobile      map[netip.Prefix]bool // the carriers' networks; empty: no address is told apart
+	Ours        []netip.Prefix        // relays and CDN edges: an address that is not the client's own
+	RefuseHome  bool                  // refuse an IPv4 address outside Mobile, not only count it
+	RefuseHome6 bool                  // the same for an IPv6 address; its networks are fewer and less sure, so it has its own switch
+	RefuseOpen  bool                  // refuse a key at an address in the open list, not only count it
+
+	has4, has6 bool // Mobile names networks of the family; with none its addresses are not told apart (SetWhiteZone)
 }
 
 // whiteFrom is where a stream at a metered entrance came from.
 type whiteFrom int
 
 const (
-	fromUnknown whiteFrom = iota // no address of the client's own, an IPv6 one, or no list to tell by
+	fromUnknown whiteFrom = iota // no address of the client's own, or no list of its family to tell by
 	fromMobile
 	fromHome
 	fromOpen
+	fromHome6 // as fromHome, of an IPv6 address
 )
 
-var whiteFromNames = [...]string{"unknown", "mobile", "home", "open"}
+var whiteFromNames = [...]string{"unknown", "mobile", "home", "open", "home6"}
 
 // notClient tells an address that is surely not a client's: this host's, a
 // private network's, a relay's.
@@ -108,7 +112,17 @@ func (c *whiteCrowd) sizes(from int) (keys, addrs int) {
 }
 
 // SetWhiteZone replaces the networks and what is refused. Safe while serving.
-func (s *Server) SetWhiteZone(z WhiteZone) { s.zone.Store(&z) }
+func (s *Server) SetWhiteZone(z WhiteZone) {
+	z.has4, z.has6 = false, false
+	for p := range z.Mobile {
+		if p.Addr().Is4() {
+			z.has4 = true
+		} else {
+			z.has6 = true
+		}
+	}
+	s.zone.Store(&z)
+}
 
 // WhitePair is a key (by label) at an address.
 type WhitePair struct {
@@ -267,16 +281,20 @@ func (s *Server) whiteFrom(a netip.Addr, label string) whiteFrom {
 		return fromUnknown
 	}
 	from := fromUnknown
-	if z != nil && len(z.Mobile) > 0 && a.Is4() {
+	if z != nil && (a.Is4() && z.has4 || a.Is6() && z.has6) {
 		from = fromHome
-		for bits := 8; bits <= 32; bits++ {
+		least, most := 8, 32
+		if a.Is6() {
+			from, least, most = fromHome6, 16, 64
+		}
+		for bits := least; bits <= most; bits++ {
 			if p, _ := a.Prefix(bits); z.Mobile[p] {
 				from = fromMobile
 				break
 			}
 		}
 	}
-	if open := s.zoneOpen.Load(); from != fromHome && open != nil && (*open)[WhitePair{label, a}] {
+	if open := s.zoneOpen.Load(); from != fromHome && from != fromHome6 && open != nil && (*open)[WhitePair{label, a}] {
 		return fromOpen
 	}
 	return from
@@ -285,7 +303,7 @@ func (s *Server) whiteFrom(a netip.Addr, label string) whiteFrom {
 // outOfZone tells whether a stream at host from such a place is refused.
 func (s *Server) outOfZone(from whiteFrom, host string) bool {
 	z := s.zone.Load()
-	return z != nil && (from == fromHome && z.RefuseHome || from == fromOpen && z.RefuseOpen) && s.whiteHost(host, false)
+	return z != nil && (from == fromHome && z.RefuseHome || from == fromHome6 && z.RefuseHome6 || from == fromOpen && z.RefuseOpen) && s.whiteHost(host, false)
 }
 
 // refuseOutOfZone counts a stream at an always metered entrance by where it

@@ -13,9 +13,9 @@ import (
 	"github.com/tsyrenov1987/farvater-core/kilvater"
 )
 
-// readWhiteZone reads the mobile networks, one IPv4 prefix a line, and the
-// lines "ours <prefix or address>" (WhiteZone.Ours), "refuse home" and
-// "refuse open". A file that does not exist tells no
+// readWhiteZone reads the mobile networks, one prefix a line, IPv4 or IPv6,
+// and the lines "ours <prefix or address>" (WhiteZone.Ours), "refuse home",
+// "refuse home6" and "refuse open". A file that does not exist tells no
 // address apart. Refusing with no networks is an error: home would refuse
 // everyone, and open no one.
 func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
@@ -27,12 +27,15 @@ func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
 		return z, err
 	}
 	z.Mobile = map[netip.Prefix]bool{}
+	n4, n6 := 0, 0
 	for i, line := range strings.Split(string(data), "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		switch line = strings.Join(strings.Fields(line), " "); line {
 		case "":
 		case "refuse home":
 			z.RefuseHome = true
+		case "refuse home6":
+			z.RefuseHome6 = true
 		case "refuse open":
 			z.RefuseOpen = true
 		default:
@@ -48,13 +51,18 @@ func readWhiteZone(path string) (z kilvater.WhiteZone, err error) {
 				continue
 			}
 			p, err := netip.ParsePrefix(line)
-			if err != nil || !p.Addr().Is4() || p.Bits() < 8 || p != p.Masked() {
-				return kilvater.WhiteZone{}, fmt.Errorf("line %d: want an IPv4 prefix, \"ours …\", \"refuse home\" or \"refuse open\"", i+1)
+			if err != nil || p != p.Masked() || p.Addr().Is4() && p.Bits() < 8 || p.Addr().Is6() && (p.Bits() < 16 || p.Bits() > 64) {
+				return kilvater.WhiteZone{}, fmt.Errorf("line %d: want a prefix, \"ours …\", \"refuse home\", \"refuse home6\" or \"refuse open\"", i+1)
 			}
 			z.Mobile[p] = true
+			if p.Addr().Is4() {
+				n4++
+			} else {
+				n6++
+			}
 		}
 	}
-	if (z.RefuseHome || z.RefuseOpen) && len(z.Mobile) == 0 {
+	if (z.RefuseHome || z.RefuseOpen) && n4 == 0 || z.RefuseHome6 && n6 == 0 {
 		return kilvater.WhiteZone{}, errors.New("\"refuse\" with no networks")
 	}
 	return z, nil
@@ -70,7 +78,7 @@ func installWhiteZone(path string, srv *kilvater.Server) {
 			return
 		}
 		srv.SetWhiteZone(z)
-		log.Printf("white-nets-file: %d network(s), %d of ours, refuse home=%v open=%v", len(z.Mobile), len(z.Ours), z.RefuseHome, z.RefuseOpen)
+		log.Printf("white-nets-file: %d network(s), %d of ours, refuse home=%v home6=%v open=%v", len(z.Mobile), len(z.Ours), z.RefuseHome, z.RefuseHome6, z.RefuseOpen)
 	})
 }
 
