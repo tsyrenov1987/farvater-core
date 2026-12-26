@@ -129,6 +129,16 @@ func (u *Updater) set(state string, m *Manifest, err error, keep string) bool {
 	return true
 }
 
+// blind reports that no manifest is read. What is known of the next version,
+// and the part of it that is here, stay.
+func (u *Updater) blind(err error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.state == None || u.state == Downloading {
+		u.state, u.err = Failed, err.Error()
+	}
+}
+
 // Loop looks for a newer version until ctx ends.
 func (u *Updater) Loop(ctx context.Context) {
 	if !u.enabled() {
@@ -167,11 +177,15 @@ func (u *Updater) Recover() {
 	go func() { _ = wait() }()
 }
 
-// Check looks once, and downloads what it finds. Nil at once when another
-// Check is at it.
+var errBusy = errors.New("another check is at it")
+
+// Check looks once, and downloads what it finds.
 func (u *Updater) Check(ctx context.Context) error {
-	if !u.enabled() || !u.checking.TryLock() {
+	if !u.enabled() {
 		return nil
+	}
+	if !u.checking.TryLock() {
+		return errBusy
 	}
 	defer u.checking.Unlock()
 	if u.Status().State == Installing {
@@ -182,8 +196,8 @@ func (u *Updater) Check(ctx context.Context) error {
 		if u.blindSince.IsZero() {
 			u.blindSince = time.Now()
 		}
-		if time.Since(u.blindSince) > giveUp && (u.Status().State == None || u.Status().State == Downloading) {
-			u.set(Failed, nil, err, "")
+		if time.Since(u.blindSince) > giveUp {
+			u.blind(err)
 		}
 		return err
 	}
@@ -384,6 +398,11 @@ func (u *Updater) Apply() error {
 	defer u.mu.Unlock()
 	if u.state != Ready {
 		return errors.New("no update is ready")
+	}
+	if _, err := os.Stat(filepath.Join(u.c.Dir, jobFile)); err == nil {
+		// Its copy to go back to may be the only whole one.
+		u.Recover()
+		return errors.New("the last installation is not finished yet")
 	}
 	f := u.next.Files[u.c.Platform]
 	j := job{Version: u.next.Version, File: u.file(f), Want: f, App: u.c.App, From: u.c.Version, Phase: preparing}

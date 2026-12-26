@@ -234,11 +234,15 @@ func (m *machine) Restore() error {
 
 func (m *machine) Clean() {
 	_ = os.RemoveAll(m.kept)
-	if p := filepath.Join(updateDir, bootFile); os.Remove(p) == nil {
-		if out, err := schtasks("/Delete", "/F", "/TN", bootTask); err != nil {
-			m.logf("update: the task stays: %v %s", err, out)
-		}
+	p := filepath.Join(updateDir, bootFile)
+	if _, err := os.Stat(p); err != nil {
+		return
 	}
+	if out, err := schtasks("/Delete", "/F", "/TN", bootTask); err != nil {
+		m.logf("update: the task stays: %v %s", err, out)
+		return // the next Clean tries again
+	}
+	_ = os.Remove(p)
 }
 
 const (
@@ -271,6 +275,7 @@ func atBoot(file string) error {
 		return err
 	}
 	if out, err := schtasks("/Create", "/F", "/TN", bootTask, "/XML", file); err != nil {
+		_ = os.Remove(file)
 		return fmt.Errorf("%v %s", err, out)
 	}
 	return nil
@@ -287,7 +292,8 @@ func schtasks(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// stopService stops it if it is there and runs.
+// stopService stops it if it is there and runs, by force if need be: a new
+// version that hangs must not keep the old one out.
 func stopService() error {
 	c, err := mgr.Connect()
 	if err != nil {
@@ -301,6 +307,22 @@ func stopService() error {
 	defer s.Close()
 	// One that keeps failing to start is not to be started under the copying.
 	_ = s.ResetRecoveryActions()
+	if err = stop(s); err == nil {
+		return nil
+	}
+	st, e := s.Query()
+	if e != nil || st.ProcessId == 0 {
+		return err
+	}
+	p, e := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, st.ProcessId)
+	if e != nil {
+		return errors.Join(err, e)
+	}
+	defer windows.CloseHandle(p)
+	if e := windows.TerminateProcess(p, 1); e != nil {
+		return errors.Join(err, e)
+	}
+	_, _ = windows.WaitForSingleObject(p, 10_000)
 	return stop(s)
 }
 

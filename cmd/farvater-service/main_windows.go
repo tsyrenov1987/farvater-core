@@ -146,21 +146,26 @@ func uninstall() error {
 }
 
 // stop waits for the service to end; the installer replaces its files next.
+// One still starting takes no orders, so it is asked until it does.
 func stop(s *mgr.Service) error {
-	st, err := s.Query()
-	if err != nil {
-		return err
-	}
-	if st.State == svc.Stopped {
-		return nil
-	}
-	if st.State != svc.StopPending {
-		if _, err := s.Control(svc.Stop); err != nil {
+	asked := false
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		st, err := s.Query()
+		if err != nil {
 			return err
 		}
-	}
-	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+		switch {
+		case st.State == svc.Stopped:
+			return nil
+		case st.State == svc.StopPending || asked:
+			continue
+		}
+		_, err = s.Control(svc.Stop)
+		switch {
+		case err == nil:
+			asked = true
+		case errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL), errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE):
+		default:
 			return err
 		}
 	}

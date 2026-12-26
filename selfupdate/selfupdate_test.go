@@ -244,13 +244,20 @@ type fake struct {
 	version                   string
 	windows                   []int
 	comes                     bool
+	out                       bool // everybody has signed out
 }
 
 func (f *fake) say(s string)                 { f.calls = append(f.calls, s) }
 func (f *fake) Prepare(string, string) error { f.say("prepare"); return f.prepare }
 func (f *fake) Windows() []int               { return f.windows }
 func (f *fake) Install(string) error         { f.say("install"); return f.install }
-func (f *fake) Open(who []int) (int, error)  { f.say("open"); return len(who), nil }
+func (f *fake) Open(who []int) (int, error) {
+	f.say("open")
+	if f.out {
+		return 0, nil
+	}
+	return len(who), nil
+}
 func (f *fake) Ask() (string, Status, error) { return f.version, Status{Window: f.comes}, nil }
 func (f *fake) Restore() error               { f.say("restore"); return f.restore }
 func (f *fake) Clean()                       { f.say("clean") }
@@ -269,12 +276,14 @@ func TestRun(t *testing.T) {
 	}{
 		"works":                {fake{version: "1.0.50", windows: []int{1}, comes: true}, preparing, "prepare install open clean", true, false},
 		"nobody's window":      {fake{version: "1.0.50"}, preparing, "prepare install open clean", true, false},
+		"signed out meanwhile": {fake{version: "1.0.50", windows: []int{1}, out: true}, preparing, "prepare install open clean", true, false},
 		"not prepared":         {fake{prepare: boom}, preparing, "prepare clean", false, false},
 		"installer failed":     {fake{install: boom}, preparing, "prepare install restore open clean", false, false},
 		"old service answers":  {fake{version: "1.0.49"}, preparing, "prepare install restore open clean", false, false},
 		"window does not come": {fake{version: "1.0.50", windows: []int{1}}, preparing, "prepare install open restore open clean", false, false},
 		"cut short, checked":   {fake{version: "1.0.50"}, checking, "open clean", true, false},
 		"cut short, and bad":   {fake{version: "1.0.49"}, checking, "restore open clean", false, false},
+		"going back cut short": {fake{version: "1.0.50"}, restoring, "restore open clean", false, false},
 		"cut short":            {fake{}, installing, "restore open clean", false, false},
 		"cannot be taken back": {fake{install: boom, restore: boom}, preparing, "prepare install restore", false, true},
 	} {
@@ -328,8 +337,14 @@ func TestManifestNeverRead(t *testing.T) {
 		t.Fatalf("%v %+v", err, u.Status())
 	}
 	u.blindSince = u.blindSince.Add(-giveUp - time.Minute)
+	part := u.file(fileOf([]byte("x"), "")) + ".part"
+	_ = os.MkdirAll(u.c.Dir, 0o700)
+	_ = os.WriteFile(part, []byte("0"), 0o600)
 	if err := u.Check(context.Background()); err == nil || u.Status().State != Failed || u.Status().Version != "" {
 		t.Fatalf("%v %+v", err, u.Status())
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal("what was downloaded is gone")
 	}
 	s.manifest = good
 	if err := u.Check(context.Background()); err != nil || u.Status().State != Ready || !u.Status().Auto {
@@ -352,8 +367,25 @@ func TestCheckLeavesTheInstallerAlone(t *testing.T) {
 	}
 	u.checking.Lock() // one at a time
 	u.state = Ready
+	if err := u.Check(context.Background()); err != errBusy {
+		t.Fatal(err)
+	}
+}
+
+// The copy the last job is to go back to is not made anew under it.
+func TestApplyWaitsForTheLastJob(t *testing.T) {
+	u, _, _ := newTest(t, "1.0.50", []byte("x"))
+	var ran []string
+	u.c.Start = func(_ string, args ...string) (func() error, error) {
+		ran = append(ran, args[0])
+		return func() error { return nil }, nil
+	}
 	if err := u.Check(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	_ = writeJSON(filepath.Join(u.c.Dir, jobFile), job{Version: "1.0.50", Phase: restoring})
+	if u.Apply() == nil || strings.Join(ran, " ") != RecoverCommand {
+		t.Fatalf("ran %q", ran)
 	}
 }
 
@@ -404,12 +436,46 @@ func TestRecover(t *testing.T) {
 	if got := run(); got != "restore open clean" {
 		t.Fatalf("%q", got)
 	}
-	if got := run(); got != "" {
+	if got := run(); got != "clean" {
 		t.Fatalf("with no job: %q", got)
 	}
 	_ = os.Remove(filepath.Join(dir, resultFile))
 	put(preparing)
 	if got := run(); got != "clean" || readResult(dir) != nil {
 		t.Fatalf("%q %+v", got, readResult(dir))
+	}
+}
+
+// Going back that fails is gone on with, never taken for a success, and what
+// was learnt of the version stays.
+func TestGoingBackTakesSeveralStarts(t *testing.T) {
+	s, w, a := serviceWait, windowWait, askEvery
+	serviceWait, windowWait, askEvery = 30*time.Millisecond, 30*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { serviceWait, windowWait, askEvery = s, w, a })
+	for name, c := range map[string]struct {
+		first fake
+		phase string
+		again bool
+	}{
+		"did not work":      {fake{version: "1.0.50", windows: []int{1}}, preparing, false},
+		"was not installed": {fake{install: errors.New("boom")}, preparing, false},
+		"nobody to see it":  {fake{version: "1.0.50", out: true}, checking, true},
+	} {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "setup-1")
+		_ = os.WriteFile(file, []byte("x"), 0o600)
+		_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", File: file, Want: fileOf([]byte("x"), "u"), Phase: c.phase, Windows: []int{1}})
+		m := c.first
+		m.restore = errors.New("busy")
+		_ = Run(dir, func(string) Machine { return &m }, t.Logf)
+		why := readResult(dir)
+		m = fake{version: "1.0.50", out: true}
+		_ = Recover(dir, func(string) Machine { return &m }, t.Logf)
+		if got := strings.Join(m.calls, " "); got != "restore open clean" {
+			t.Errorf("%s: %q", name, got)
+		}
+		if r := readResult(dir); r == nil || why == nil || *r != *why || r.OK || r.Again != c.again {
+			t.Errorf("%s: %+v, then %+v", name, why, r)
+		}
 	}
 }
