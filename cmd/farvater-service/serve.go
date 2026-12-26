@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/tsyrenov1987/farvater-core/desktop"
-	"github.com/tsyrenov1987/farvater-core/service"
 )
 
 const (
@@ -25,7 +24,7 @@ const (
 // serve answers the window and no other program: admit says who is on the
 // other end (see peers in main_windows.go and peer_darwin.go). The replies
 // hold the access code and the servers' addresses.
-func serve(l net.Listener, s *service.Session, admit func(net.Conn) bool, logf func(string, ...any)) {
+func serve(l net.Listener, d desk, admit func(net.Conn) bool, logf func(string, ...any)) {
 	for {
 		c, err := l.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -41,14 +40,14 @@ func serve(l net.Listener, s *service.Session, admit func(net.Conn) bool, logf f
 				c.Close()
 				return
 			}
-			answer(c, s)
+			answer(c, d)
 		}()
 	}
 }
 
 // answer takes one request and gives one reply. The window closes first: a
 // pipe closed on this side can lose what the window has not read yet.
-func answer(c net.Conn, s *service.Session) {
+func answer(c net.Conn, d desk) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	line, err := bufio.NewReader(io.LimitReader(c, maxRequest)).ReadBytes('\n')
@@ -56,7 +55,7 @@ func answer(c net.Conn, s *service.Session) {
 		return
 	}
 	_ = c.SetDeadline(time.Time{}) // import takes as long as a fetch does
-	reply := append(s.Handle(line), '\n')
+	reply := append(d.handle(line), '\n')
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.Write(reply); err != nil {
 		return
@@ -66,7 +65,10 @@ func answer(c net.Conn, s *service.Session) {
 
 // openLog keeps what happened next to the state, in a bounded size.
 func openLog() func(string, ...any) {
-	path := filepath.Join(desktop.StateDir, "service.log")
+	return appendLog(filepath.Join(desktop.StateDir, "service.log"))
+}
+
+func appendLog(path string) func(string, ...any) {
 	_ = os.MkdirAll(desktop.StateDir, 0o700)
 	var (
 		mu sync.Mutex
