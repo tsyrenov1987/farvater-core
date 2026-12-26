@@ -119,3 +119,11 @@ func TestPeerIsCheckedBySignature(t *testing.T) {
 	}
 	t.Logf("%s", pidPath(p.pid))
 }
+
+func TestWindowsIn(t *testing.T) {
+	const app = "/Users/a b/Applications/Farvater.app/Contents/MacOS/Farvater"
+	ps := "  1     0 /sbin/launchd\n  501   501 " + app + "\n  502 0 " + app + "-service\n 77 502 /Applications/Farvater.app/Contents/MacOS/Farvater\n"
+	if got := windowsIn(ps, app); len(got) != 1 || got[501] != 501 {
+		t.Fatalf("%v", got)
+	}
+}
