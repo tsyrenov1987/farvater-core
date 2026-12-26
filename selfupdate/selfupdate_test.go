@@ -395,24 +395,53 @@ func TestApplyWaitsForTheLastJob(t *testing.T) {
 	}
 }
 
-func TestForget(t *testing.T) {
+func TestByHand(t *testing.T) {
 	dir := t.TempDir()
 	m := &fake{}
-	forget := func() { Forget(dir, func(string) Machine { return m }, t.Logf) }
-	forget()
-	_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", Phase: restoring})
+	is := func(name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
+	begin := func() func(error) { return ByHand(dir, func(string) Machine { return m }, t.Logf) }
+	left := func() {
+		_ = writeJSON(filepath.Join(dir, jobFile), job{Version: "1.0.50", From: "1.0.49", Phase: restoring, Why: "boom"})
+	}
+	begin()(nil) // no job
+	left()
+	end := begin()
+	if is(jobFile) {
+		t.Fatal("the service about to start sees the job")
+	}
+	end(errors.New("it did not install"))
+	if !is(jobFile) || len(m.calls) != 0 {
+		t.Fatalf("the way back is gone: %q", m.calls)
+	}
+	begin()(nil)
+	if is(jobFile) || strings.Join(m.calls, " ") != "clean" {
+		t.Fatalf("%q", m.calls)
+	}
+
+	// While the installing process is at work, that one is told.
+	left()
 	release, err := lock(filepath.Join(dir, lockFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	forget() // being done: not ours to drop
-	if _, err := os.Stat(filepath.Join(dir, jobFile)); err != nil || len(m.calls) != 0 {
-		t.Fatalf("%v %q", err, m.calls)
+	begin()(errors.New("it did not install"))
+	if is(handFile) {
+		t.Fatal("told of what did not happen")
 	}
+	begin()(nil)
 	release()
-	forget()
-	if _, err := os.Stat(filepath.Join(dir, jobFile)); err == nil || strings.Join(m.calls, " ") != "clean" {
-		t.Fatalf("%v %q", err, m.calls)
+	m.calls = nil
+	_ = Recover(dir, func(string) Machine { return m }, t.Logf)
+	if strings.Join(m.calls, " ") != "clean" || is(jobFile) || is(handFile) {
+		t.Fatalf("%q", m.calls)
+	}
+}
+
+func TestBrokenJobIsInNobodysWay(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, jobFile), []byte("{"), 0o600)
+	if pending(dir, t.Logf) {
+		t.Fatal("pending")
 	}
 }
 

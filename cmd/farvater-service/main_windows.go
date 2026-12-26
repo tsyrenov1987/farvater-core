@@ -59,10 +59,9 @@ func main() {
 	}
 	switch cmd {
 	case "install":
-		byHand()
-		err = install()
+		err = byHand(install)
 	case "uninstall":
-		err = uninstall()
+		err = byHand(uninstall)
 	case selfupdate.RunCommand, selfupdate.RecoverCommand:
 		err = updateCommand(cmd)
 	case "version":
@@ -90,7 +89,7 @@ func install() error {
 	s, err := m.OpenService(serviceName)
 	if err == nil {
 		defer s.Close()
-		if err := stop(s); err != nil {
+		if err := end(s); err != nil {
 			return err
 		}
 		c, err := s.Config()
@@ -137,13 +136,31 @@ func uninstall() error {
 		return nil // nothing to remove
 	}
 	defer s.Close()
-	if err := stop(s); err != nil {
+	if err := end(s); err != nil {
 		return err
 	}
 	if err := s.Delete(); err != nil {
 		return err
 	}
 	return desktop.Off()
+}
+
+// end stops the service, by force if need be: one that hangs must not keep
+// another version out.
+func end(s *mgr.Service) error {
+	err := stop(s)
+	if err == nil {
+		return nil
+	}
+	_ = s.ResetRecoveryActions() // Windows is not to start it again
+	if st, e := s.Query(); e == nil && st.ProcessId != 0 {
+		if p, e := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, st.ProcessId); e == nil {
+			_ = windows.TerminateProcess(p, 1)
+			_, _ = windows.WaitForSingleObject(p, 10_000)
+			windows.CloseHandle(p)
+		}
+	}
+	return stop(s) // it may have ended by itself
 }
 
 // stop waits for the service to end; the installer replaces its files next.

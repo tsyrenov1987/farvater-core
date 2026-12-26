@@ -405,7 +405,7 @@ func (u *Updater) Apply() error {
 	if u.state != Ready {
 		return errors.New("no update is ready")
 	}
-	if pending(u.c.Dir) {
+	if pending(u.c.Dir, u.c.Logf) {
 		// Its copy to go back to may be the only whole one.
 		u.Recover()
 		return errors.New("the last installation is not finished yet")

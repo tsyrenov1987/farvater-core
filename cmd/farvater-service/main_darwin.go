@@ -59,13 +59,12 @@ func main() {
 	case "run":
 		err = runDaemon()
 	case "install":
-		byHand()
 		// The app's path is given when the program is not run from inside it.
 		app := ""
 		if len(os.Args) > 2 {
 			app = os.Args[2]
 		}
-		err = install(app)
+		err = byHand(func() error { return install(app) })
 	case "uninstall":
 		err = uninstall()
 	case selfupdate.RunCommand, selfupdate.RecoverCommand:

@@ -19,6 +19,7 @@ const (
 	jobFile    = "job.json"
 	resultFile = "result.json"
 	lockFile   = "lock"
+	handFile   = "by-hand" // a person has installed the app while a job was being done
 )
 
 // The phases of a job. Until installing nothing of the app has been touched.
@@ -131,6 +132,7 @@ func Run(dir string, machine func(app string) Machine, logf func(string, ...any)
 			return resume(dir, j, m, logf)
 		}
 		logf("update %s -> %s", j.From, j.Version)
+		_ = os.Remove(filepath.Join(dir, handFile))
 		err := checkFile(j.File, j.Want)
 		if err == nil {
 			err = m.Prepare(j.File, j.Version)
@@ -167,6 +169,7 @@ func Recover(dir string, machine func(app string) Machine, logf func(string, ...
 		m := machine(j.App)
 		if j.Phase == "" {
 			m.Clean() // cut short after the job was done
+			_ = os.Remove(filepath.Join(dir, jobFile))
 			return nil
 		}
 		if j.Phase == preparing {
@@ -178,37 +181,62 @@ func Recover(dir string, machine func(app string) Machine, logf func(string, ...
 	})
 }
 
-// Forget drops a job nobody is doing: a person has put a version in place by
-// hand, and going back would take it away.
-func Forget(dir string, machine func(app string) Machine, logf func(string, ...any)) {
-	if _, err := os.Stat(filepath.Join(dir, jobFile)); err != nil {
-		return
+// ByHand is called before a person's own installation or removal of the app,
+// which a job left over must not undo. The function it returns is called with
+// how that went: the job is dropped, or is there again.
+func ByHand(dir string, machine func(app string) Machine, logf func(string, ...any)) (end func(error)) {
+	path, aside := filepath.Join(dir, jobFile), filepath.Join(dir, "job.aside")
+	if _, err := os.Stat(path); err != nil {
+		return func(error) {}
 	}
-	_ = locked(dir, logf, func(j job) error {
-		logf("update %s: installed by hand, the job is dropped", j.Version)
-		if err := os.Remove(filepath.Join(dir, jobFile)); err != nil {
-			return err
+	release, err := lock(filepath.Join(dir, lockFile))
+	if err != nil {
+		// The installing process is at work. It is told not to go back.
+		mark := filepath.Join(dir, handFile)
+		logf("update: an installation by hand meanwhile")
+		if err := os.WriteFile(mark, nil, 0o600); err != nil {
+			logf("update: %v", err)
 		}
-		machine(j.App).Clean()
-		return nil
-	})
+		return func(err error) {
+			if err != nil {
+				_ = os.Remove(mark)
+			}
+		}
+	}
+	// Out of the sight of the service about to start.
+	if err := os.Rename(path, aside); err != nil {
+		logf("update: %v", err)
+	}
+	return func(err error) {
+		defer release()
+		if err != nil {
+			_ = os.Rename(aside, path)
+			return
+		}
+		logf("update: installed or removed by hand, the last job is dropped")
+		_ = os.Remove(aside)
+		machine("").Clean()
+	}
 }
 
 // pending tells whether the job in dir has touched the app and is not over.
 // One that has not is dropped.
-func pending(dir string) bool {
+func pending(dir string, logf func(string, ...any)) bool {
 	path := filepath.Join(dir, jobFile)
 	if _, err := os.Stat(path); err != nil {
 		return false
 	}
 	busy := true
-	_ = locked(dir, func(string, ...any) {}, func(j job) error {
+	_ = locked(dir, logf, func(j job) error {
 		busy = j.Phase != "" && j.Phase != preparing
 		if j.Phase == preparing {
 			return os.Remove(path)
 		}
 		return nil
 	})
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
 	return busy
 }
 
@@ -298,6 +326,10 @@ func until(limit time.Duration, try func() error) error {
 }
 
 func takeBack(dir string, j job, m Machine, why error, logf func(string, ...any)) error {
+	if _, err := os.Stat(filepath.Join(dir, handFile)); err == nil {
+		_ = os.Remove(filepath.Join(dir, handFile))
+		return finish(dir, j, m, fmt.Errorf("%w: installed by hand (%v)", errCut, why), logf)
+	}
 	logf("update %s: %v; going back to %s", j.Version, why, j.From)
 	if j.Phase != restoring {
 		r := resultOf(j, why)
@@ -324,7 +356,10 @@ func finish(dir string, j job, m Machine, why error, logf func(string, ...any)) 
 	logf("update %s: done, ok=%v %s", j.Version, r.OK, r.Error)
 	err := writeJSON(filepath.Join(dir, resultFile), r)
 	if e := os.Remove(filepath.Join(dir, jobFile)); e != nil && !os.IsNotExist(e) {
-		return e // while the job is there, so is the copy it may go back to
+		// It is not to be done again; while it might be, its copy stays.
+		if e := writeJSON(filepath.Join(dir, jobFile), job{}); e != nil {
+			return e
+		}
 	}
 	_ = os.Remove(j.File)
 	m.Clean()

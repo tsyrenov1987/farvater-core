@@ -294,8 +294,7 @@ func schtasks(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// stopService stops it if it is there and runs, by force if need be: a new
-// version that hangs must not keep the old one out.
+// stopService stops it if it is there and runs.
 func stopService() error {
 	c, err := mgr.Connect()
 	if err != nil {
@@ -309,17 +308,7 @@ func stopService() error {
 	defer s.Close()
 	// One that keeps failing to start is not to be started under the copying.
 	_ = s.ResetRecoveryActions()
-	if err = stop(s); err == nil {
-		return nil
-	}
-	if st, e := s.Query(); e == nil && st.ProcessId != 0 {
-		if p, e := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, st.ProcessId); e == nil {
-			_ = windows.TerminateProcess(p, 1)
-			_, _ = windows.WaitForSingleObject(p, 10_000)
-			windows.CloseHandle(p)
-		}
-	}
-	return stop(s) // it may have ended by itself
+	return end(s)
 }
 
 func treeSize(root string) (n int64, err error) {
