@@ -73,25 +73,39 @@ const byUpdate = "FARVATER_UPDATE"
 
 // byHand does what "install" and "uninstall" do. Unless the installing process
 // runs them a person does, and a job left over must not undo that.
-func byHand(do func() error, works func(error) error) error {
+func byHand(h selfupdate.Hand) error {
 	if os.Getenv(byUpdate) != "" {
-		return do()
+		return h.Do()
 	}
 	logf := appendLog(filepath.Join(desktop.StateDir, "update.log"))
-	return selfupdate.ByHand(updateDir, newMachine(logf), logf, selfupdate.Hand{Do: do, Works: works, EndOther: endUpdater, GoOn: func() {
-		if _, err := startAlone(filepath.Join(updateDir, selfupdate.UpdaterName), selfupdate.RecoverCommand, updateDir); err != nil {
-			logf("update: %v", err)
-		}
-	}})
+	h.EndOther = endUpdater
+	return selfupdate.ByHand(updateDir, newMachine(logf), logf, h)
 }
 
-// removed: "uninstall" has worked when it says so.
-func removed(err error) error { return err }
+// installing has worked when this very version answers; if not, the last
+// update goes on, so as not to leave the person without a service.
+func installing(install func() error) selfupdate.Hand {
+	return selfupdate.Hand{Do: install, Works: answers, GoOn: func() {
+		if _, err := startAlone(filepath.Join(updateDir, selfupdate.UpdaterName), selfupdate.RecoverCommand, updateDir); err != nil {
+			appendLog(filepath.Join(desktop.StateDir, "update.log"))("update: %v", err)
+		}
+	}}
+}
 
-// answers: "install" has worked when this very version answers; it may take
-// longer to start than "install" waits, on a slow computer much longer.
-func answers(error) (err error) {
-	for end := time.Now().Add(90 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+// removing has worked when "uninstall" says so. If not, nothing brings back at
+// once what the person is removing.
+func removing(uninstall func() error) selfupdate.Hand {
+	return selfupdate.Hand{Do: uninstall, Works: func(err error) error { return err }}
+}
+
+// answers waits for this version to answer: that may take longer than
+// "install" waits, on a slow computer much longer.
+func answers(done error) (err error) {
+	wait := 90 * time.Second
+	if done != nil {
+		wait = 20 * time.Second
+	}
+	for end := time.Now().Add(wait); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 		var v string
 		if v, _, err = askService(); err == nil && v == service.Version {
 			return nil

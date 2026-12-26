@@ -188,7 +188,8 @@ type Hand struct {
 	Works func(error) error
 	// EndOther ends the installing process and what it runs.
 	EndOther func()
-	// GoOn starts RecoverCommand, for a job that h did not get in place of.
+	// GoOn starts RecoverCommand, for a job that h did not get in place of;
+	// nil to leave the job to the next start.
 	GoOn func()
 }
 
@@ -198,8 +199,8 @@ type Hand struct {
 func ByHand(dir string, machine func(app string) Machine, logf func(string, ...any), h Hand) error {
 	path := filepath.Join(dir, lockFile)
 	release, err := lock(path)
-	if os.IsNotExist(err) {
-		return h.Do() // nothing was ever updated here
+	if os.IsNotExist(err) || os.IsPermission(err) {
+		return h.Do() // nothing was ever updated here; or Do says what rights it lacks
 	}
 	left := func() bool { _, err := os.Stat(filepath.Join(dir, jobFile)); return err == nil }
 	if err != nil {
@@ -210,6 +211,8 @@ func ByHand(dir string, machine func(app string) Machine, logf func(string, ...a
 				return fmt.Errorf("an update is being installed: %w", err)
 			}
 			release = func() {}
+		} else if !left() {
+			machine("").Clean() // what it was ended at
 		}
 	}
 	// The service that starts meanwhile finds the lock taken and leaves the job alone.
@@ -219,10 +222,15 @@ func ByHand(dir string, machine func(app string) Machine, logf func(string, ...a
 	}
 	done := h.Do()
 	if err := h.Works(done); err != nil {
-		logf("update: by hand: %v; the last job goes on", err)
+		if done != nil {
+			err = done // why it does not work
+		}
+		logf("update: by hand: %v; the last job is not over", err)
 		release()
 		release = func() {}
-		h.GoOn()
+		if h.GoOn != nil {
+			h.GoOn()
+		}
 		return err
 	}
 	if err := drop(dir); err != nil {
