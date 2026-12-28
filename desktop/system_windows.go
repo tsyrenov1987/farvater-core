@@ -39,7 +39,16 @@ func toolPath(name string) string {
 }
 
 // StateDir keeps what Down (or `off` after a crash) puts back.
-var StateDir = filepath.Join(os.Getenv("ProgramData"), "Farvater")
+// Asked of Windows, not of the environment: a person's own variables reach the
+// installer with its administrator's rights.
+var StateDir = filepath.Join(programData(), "Farvater")
+
+func programData() string {
+	if p, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0); err == nil {
+		return p
+	}
+	return `C:\ProgramData`
+}
 
 const (
 	tunName   = "Farvater"
