@@ -156,8 +156,11 @@ any padding mode interoperates with any other, in both directions. Both ends pad
 HTTP/2 frame header that is 16384, one full TLS record, which is what most of a file from the nginx in front
 is made of (§8). On the client the request body also gathers writes made while the connection is the slower
 side, so an upload leaves in full records as a browser's does. It is meant for the deployment behind an
-nginx front (KILVATERD.md §9), and needs `grpc_buffer_size 16k` there: with the default buffer nginx cuts
-the tunnel into records of about 4.1 KB whatever the mode. A build that does not know the name runs
+nginx front (KILVATERD.md §9), and needs `grpc_buffer_size 65590` there (and `http2_chunk_size` left at its
+default): nginx reads the tunnel a buffer at a time and flushes each, so a buffer has to hold four full TLS
+records and the frame headers that come with them. That gives what the same nginx makes of a file, four
+16401-byte records and one of 89. With the default buffer it cuts the tunnel into records of about 4.1 KB
+whatever the mode, with 16k a third of the full records come out 9 bytes short. A build that does not know the name runs
 `moderate`.
 
 Unless the mode is `off`, the first eight writes of a stream are padded harder, each as one record: a write
