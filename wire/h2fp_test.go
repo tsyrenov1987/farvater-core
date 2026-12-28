@@ -277,6 +277,37 @@ func TestKilvaterSmallServerHeaderTable(t *testing.T) {
 	}
 }
 
+// Once the server has ended a stream, the Transport still refills its window
+// while the body it buffered is read, 4 KiB at a time. A browser sends nothing
+// for a stream that is over, so neither does the shaper; the connection's
+// window is still counted.
+func TestH2ShaperNoWindowForEndedStream(t *testing.T) {
+	c := &shaperConn{}
+	s := newH2Shaper(c, chromeH2)
+	g := newGoClient()
+	s.Write(g.open())
+	s.Write(g.request(1, true, 16384, goRequest("GET", "/", "u=0, i")...))
+	s.Write(g.request(3, true, 16384, goRequest("GET", "/a.js", "u=1")...))
+	serverEnds(t, s, c, 1)
+	was := len(c.all())
+	for range 3 {
+		g.fr.WriteWindowUpdate(0, 4096)
+		g.fr.WriteWindowUpdate(1, 4096)
+		s.Write(g.take())
+	}
+	if n := len(c.all()) - was; n != 0 {
+		t.Fatalf("%d bytes sent for a stream the server has ended", n)
+	}
+	if s.held[0] != 3*4096 {
+		t.Fatalf("connection window held %d, want %d", s.held[0], 3*4096)
+	}
+	g.fr.WriteWindowUpdate(3, chromeH2.streamWindow/2)
+	s.Write(g.take())
+	if n := len(c.all()) - was; n != 13 {
+		t.Fatalf("an open stream's window update came to %d bytes, want 13", n)
+	}
+}
+
 // The Transport kilvater uses says what the shaper sends: its SETTINGS
 // values and window are the profile's, before any reordering.
 func TestChromeH2TransportValues(t *testing.T) {

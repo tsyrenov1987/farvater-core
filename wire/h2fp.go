@@ -180,6 +180,7 @@ type h2Shaper struct {
 	// server end them.
 	mu      sync.Mutex
 	streams map[uint32]*h2ShapedStream
+	last    uint32            // the newest request's stream ID
 	held    map[uint32]uint32 // WINDOW_UPDATE increments not yet sent, by stream (0: the connection)
 	open    [8][]uint32       // open stream IDs by urgency, oldest first
 	rhdr    []byte
@@ -567,6 +568,7 @@ func (s *h2Shaper) newStream(id uint32, fields []hpack.HeaderField, ended bool) 
 		}
 	}
 	s.streams[id] = &h2ShapedStream{urgency: u, clientEnd: ended}
+	s.last = max(s.last, id)
 	s.open[u] = append(s.open[u], id)
 	return dep, int(255.9/7*float64(7-u)) + 1
 }
@@ -579,6 +581,9 @@ func (s *h2Shaper) newStream(id uint32, fields []hpack.HeaderField, ended bool) 
 // What is held is always less than half the window, so the server is never
 // left without room to send, and it is only ever told less than the Transport
 // allows, never more.
+//
+// A stream that is over gets none, as in a browser: the Transport would still
+// refill its window while the buffered rest of the body is read.
 func (s *h2Shaper) window(out []byte, id, inc uint32) []byte {
 	limit := s.p.streamWindow / 2
 	if id == 0 {
@@ -586,8 +591,12 @@ func (s *h2Shaper) window(out []byte, id, inc uint32) []byte {
 	}
 	s.mu.Lock()
 	if id != 0 && s.streams[id] == nil {
-		// Not a stream the shaper follows: pass it as it is.
+		over := id <= s.last
 		s.mu.Unlock()
+		if over {
+			return out
+		}
+		// Not a stream the shaper follows: pass it as it is.
 	} else {
 		inc += s.held[id]
 		if inc < limit {
