@@ -35,6 +35,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./desktop -run "Native|RunTimeout" -count=1 -v
+      - run: go test ./cmd/farvater-service -count=1 -v
 
   # A second, independent implementation (Python, standard library only) of the
   # Kilvater wire format must agree with the Go reference on the golden vectors

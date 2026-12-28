@@ -37,9 +37,6 @@ const (
 	// services or the network account. Of those who connect, only the window
 	// and administrators get answers (peers, peer_windows.go).
 	pipeSDDL = "O:SYG:SYD:(A;;GA;;;SY)(A;;GRGW;;;IU)"
-
-	// The folder holds the access code: the machine and administrators only.
-	dirSDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 )
 
 func main() {
@@ -59,7 +56,9 @@ func main() {
 	}
 	switch cmd {
 	case "install":
-		err = byHand(installing(install))
+		if err = firstDir(); err == nil { // before the first line of its journal
+			err = byHand(installing(install))
+		}
 	case "uninstall":
 		err = byHand(removing(uninstall))
 	case selfupdate.RunCommand, selfupdate.RecoverCommand:
@@ -195,7 +194,7 @@ type handler struct{}
 func (handler) Execute(_ []string, r <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
 	st <- svc.Status{State: svc.StartPending}
 	logf := openLog()
-	if err := lockDir(); err != nil {
+	if err := lockDir(desktop.StateDir); err != nil {
 		logf("state folder: %v", err) // the folder is the access code's only guard
 		return true, 1
 	}
@@ -228,22 +227,6 @@ func (handler) Execute(_ []string, r <-chan svc.ChangeRequest, st chan<- svc.Sta
 		}
 	}
 	return false, 0
-}
-
-func lockDir() error {
-	if err := os.MkdirAll(desktop.StateDir, 0o700); err != nil {
-		return err
-	}
-	sd, err := windows.SecurityDescriptorFromString(dirSDDL)
-	if err != nil {
-		return err
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	return windows.SetNamedSecurityInfo(desktop.StateDir, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
 func listen() (net.Listener, error) {
