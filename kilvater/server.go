@@ -535,16 +535,17 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			buf = body[:0]
 			switch typ {
 			case FrameData:
+				if !broke {
+					ks.noteTorrent(body)
+					if _, err := remote.Write(body); err != nil {
+						broke = true
+						upReset.Store(!afterFin(err))
+					}
+				}
+				ks.addUp(ctx, len(body))
 				if broke {
 					continue // goes nowhere, and does not put off the cut
 				}
-				ks.noteTorrent(body)
-				if _, err := remote.Write(body); err != nil {
-					broke = true
-					upReset.Store(!afterFin(err))
-					continue
-				}
-				ks.addUp(ctx, len(body))
 				noteMoved(upMoved)
 			case FramePad:
 			case FrameClose:

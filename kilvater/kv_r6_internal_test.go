@@ -63,9 +63,15 @@ func TestBondLateLegDoesNotDialAgain(t *testing.T) {
 	if n := dials.Load(); n != 1 {
 		t.Fatalf("the target was dialled %d times for one bond, want 1", n)
 	}
-	bonds.mu.Lock()
-	live, perKey := len(bonds.m), bonds.perKey["r6"]
-	bonds.mu.Unlock()
+	var live, perKey int
+	for end := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) { // buried just after the legs are told
+		bonds.mu.Lock()
+		live, perKey = len(bonds.m), bonds.perKey["r6"]
+		bonds.mu.Unlock()
+		if live == 0 && perKey == 0 || time.Now().After(end) {
+			break
+		}
+	}
 	if live != 0 || perKey != 0 {
 		t.Fatalf("a bond that is over still counts: %d in the table, %d of the key", live, perKey)
 	}

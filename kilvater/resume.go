@@ -387,7 +387,7 @@ func (se *session) writeRemote() {
 		se.qCond.Broadcast()
 		se.qMu.Unlock()
 		if err != nil {
-			if se.upBroke(err) {
+			if se.upBroke(err, len(p)-n) {
 				continue
 			}
 			se.close()
@@ -397,16 +397,18 @@ func (se *session) writeRemote() {
 	}
 }
 
-// upBroke notes that the target takes nothing more. What it said before that
+// upBroke notes that the target takes nothing more, left bytes of the failed
+// write among it. What it said before that
 // is still on its way to the client, and readRemote tells of its end: the
 // flow lives till then, and what the client still sends goes nowhere. False
 // for a flow that is over: only its upload was waited for.
-func (se *session) upBroke(err error) bool {
+func (se *session) upBroke(err error, left int) bool {
 	se.qMu.Lock()
 	defer se.qMu.Unlock()
 	if se.qDead || se.qLast {
 		return false
 	}
+	se.written += uint64(left)
 	for _, p := range se.q {
 		se.written += uint64(len(p))
 	}
