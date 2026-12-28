@@ -18,10 +18,10 @@ func TestBondCutWhenClientNeverEndsAfterTarget(t *testing.T) {
 		b.Close() // the target ends at once
 		return a, nil
 	}
-	oldIdle, oldWait := bondIdle, closeEndWait.Load()
-	bondIdle = time.Hour
+	oldIdle, oldWait := bondIdle.Load(), closeEndWait.Load()
+	bondIdle.Store(int64(time.Hour))
 	closeEndWait.Store(int64(150 * time.Millisecond))
-	defer func() { bondIdle = oldIdle; closeEndWait.Store(oldWait) }()
+	defer func() { bondIdle.Store(oldIdle); closeEndWait.Store(oldWait) }()
 
 	var sid [SessionIDLen]byte
 	copy(sid[:], "endwait-bond")
@@ -71,10 +71,10 @@ func TestBondSlowReaderKeepsItsTail(t *testing.T) {
 		go func() { b.Write(make([]byte, size)); b.Close() }() // answers and ends
 		return a, nil
 	}
-	oldIdle, oldWait := bondIdle, closeEndWait.Load()
-	bondIdle = time.Hour
+	oldIdle, oldWait := bondIdle.Load(), closeEndWait.Load()
+	bondIdle.Store(int64(time.Hour))
 	closeEndWait.Store(int64(200 * time.Millisecond))
-	defer func() { bondIdle = oldIdle; closeEndWait.Store(oldWait) }()
+	defer func() { bondIdle.Store(oldIdle); closeEndWait.Store(oldWait) }()
 
 	var sid [SessionIDLen]byte
 	copy(sid[:], "slow-reader")

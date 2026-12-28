@@ -16,8 +16,8 @@ import (
 // the same and the target is not dialled a second time; once bondIdle is over
 // the bond is forgotten.
 func TestBondLateLegDoesNotDialAgain(t *testing.T) {
-	old := bondIdle
-	bondIdle = 300 * time.Millisecond
+	old := bondIdle.Load()
+	bondIdle.Store(int64(300 * time.Millisecond))
 	defer func() {
 		// A bond is buried after its leg is told, by its own goroutine: the
 		// last one is waited for, and its tomb goes with the test's bondIdle.
@@ -25,7 +25,7 @@ func TestBondLateLegDoesNotDialAgain(t *testing.T) {
 			bonds.mu.Lock()
 			if len(bonds.m) == 0 || time.Now().After(end) {
 				bonds.gone = map[string]bondTomb{}
-				bondIdle = old
+				bondIdle.Store(old)
 				bonds.mu.Unlock()
 				return
 			}
@@ -69,7 +69,7 @@ func TestBondLateLegDoesNotDialAgain(t *testing.T) {
 	if live != 0 || perKey != 0 {
 		t.Fatalf("a bond that is over still counts: %d in the table, %d of the key", live, perKey)
 	}
-	time.Sleep(bondIdle + 50*time.Millisecond)
+	time.Sleep(time.Duration(bondIdle.Load()) + 50*time.Millisecond)
 	join()
 	if n := dials.Load(); n != 2 {
 		t.Fatalf("after bondIdle: %d dials, want 2 (the bond was forgotten)", n)
@@ -99,7 +99,7 @@ func TestBondTombsBounded(t *testing.T) {
 	}
 	// Ten bonds a second for ten bondIdle: what is kept is what ended
 	// within the last two (the sweep runs once per bondIdle).
-	per := int(bondIdle / (100 * time.Millisecond))
+	per := int(time.Duration(bondIdle.Load()) / (100 * time.Millisecond))
 	churn(10*per, 100*time.Millisecond)
 	if n := len(tb.gone); n > 2*per+1 {
 		t.Fatalf("%d bonds remembered after %d ended over ten bondIdle, want at most %d", n, 10*per, 2*per+1)
@@ -110,7 +110,7 @@ func TestBondTombsBounded(t *testing.T) {
 	if _, over := tb.buried(key(i-1), now); !over {
 		t.Fatal("a bond that has just ended is not remembered")
 	}
-	if _, over := tb.buried(key(i-1), now.Add(bondIdle)); over {
+	if _, over := tb.buried(key(i-1), now.Add(time.Duration(bondIdle.Load()))); over {
 		t.Fatal("a bond is remembered past bondIdle")
 	}
 	// A burst within one bondIdle stops at the cap.

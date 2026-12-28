@@ -503,6 +503,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 	upDone := make(chan struct{})     // the client's side has ended
 	downClosed := make(chan struct{}) // the target's side has ended, CLOSE sent
 	upMoved := make(chan struct{}, 1) // the client has sent payload
+	var upReset atomic.Bool           // a reset is told once, and the write has had it
 
 	// After the CLOSE, the client has a while to end its side, counted from
 	// its last payload: a target may end its side first and go on reading. One that never
@@ -524,6 +525,7 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 		defer close(upDone)
 		defer closeWrite(remote)
 		var buf []byte
+		broke := false // the target takes nothing more; what it said before that is still on its way down
 		for {
 			typ, body, err := ReadFrame(up, buf)
 			if err != nil {
@@ -533,10 +535,14 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			buf = body[:0]
 			switch typ {
 			case FrameData:
+				if broke {
+					continue // goes nowhere, and does not put off the cut
+				}
 				ks.noteTorrent(body)
 				if _, err := remote.Write(body); err != nil {
-					cancel()
-					return
+					broke = true
+					upReset.Store(!afterFin(err))
+					continue
 				}
 				ks.addUp(ctx, len(body))
 				noteMoved(upMoved)
@@ -567,7 +573,11 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 			}
 			if err != nil {
 				sh.Close() // stop idle PAD so CLOSE is the last frame
-				down.Write(CloseFrames(endCode(err)))
+				code := endCode(err)
+				if upReset.Load() {
+					code = CloseReset
+				}
+				down.Write(CloseFrames(code))
 				close(downClosed)
 				if err != io.EOF {
 					cancel()

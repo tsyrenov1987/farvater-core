@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -194,8 +196,122 @@ func TestKOLateUploadSparesAnswer(t *testing.T) {
 		upW.Close()
 		downR.Close()
 		t.Logf("resumable=%v: %d of %d bytes, %s", resumable, got, len(ans), end)
-		if resumable && (got != len(ans) || end != "CLOSE0") {
+		// Without the session's window the server reads no faster than the
+		// client, and the reset takes what the target had not sent yet.
+		if resumable && (got != len(ans) || !wholeEnd(end)) {
 			t.Fail()
+		}
+	}
+}
+
+// wholeEnd: how a whole answer ends. Only Linux tells it from a cut one once a
+// write has failed (afterFin).
+func wholeEnd(end string) bool {
+	return end == "CLOSE0" || runtime.GOOS != "linux" && end == "CLOSE4"
+}
+
+// failTarget is a target whose writes fail with err; the first says so on met.
+type failTarget struct {
+	net.Conn
+	err error
+	met chan struct{}
+}
+
+func (c failTarget) Write([]byte) (int, error) {
+	select {
+	case c.met <- struct{}{}:
+	default:
+	}
+	return 0, c.err
+}
+
+// runFail puts a client that takes got's worth of answer, then stops for pause,
+// on a flow whose target answers ans and closes while its writes fail with err.
+func runFail(t *testing.T, resumable bool, err error, ans []byte, pause time.Duration) (got int, end string) {
+	t.Helper()
+	addr, conn := resumeTarget(t)
+	srv := &Server{AllowPrivate: true, ResumeGrace: time.Minute}
+	met := make(chan struct{}, 1)
+	srv.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, derr := net.Dial(network, addr)
+		return failTarget{c, err, met}, derr
+	}
+	upR, upW := io.Pipe()
+	downR, downW := io.Pipe()
+	defer upW.Close()
+	defer downR.Close()
+	go func() {
+		if resumable {
+			srv.tcpSession(context.Background(), addr, sessKey{"k", testSID}, upR, downW, nil)
+		} else {
+			srv.tcp(context.Background(), addr, upR, downW, nil)
+		}
+		downW.Close()
+	}()
+	ch := make(chan string, 1)
+	go func() {
+		slept := false
+		for {
+			typ, body, err := ReadFrame(downR, nil)
+			if err != nil {
+				ch <- "stream ended: " + err.Error()
+				return
+			}
+			if typ == FrameClose {
+				ch <- "CLOSE" + string('0'+body[0])
+				return
+			}
+			if typ != FrameData {
+				continue
+			}
+			got += len(body)
+			if resumable && got%(256<<10) < len(body) {
+				go WriteFrame(upW, FrameFlowAck, AckBody(uint64(got)))
+			}
+			if !slept {
+				slept = true
+				time.Sleep(pause)
+			}
+		}
+	}()
+	tc := conn() // the server writes to the client before it dials: the reader is there first
+	go func() {  // the target ends once the write has failed: the other way round there is no failure to tell of
+		tc.Write(ans)
+		<-met
+		time.Sleep(50 * time.Millisecond)
+		tc.(*net.TCPConn).CloseWrite()
+	}()
+	go WriteFrame(upW, FrameData, []byte("late"))
+	select {
+	case end = <-ch:
+	case <-time.After(10 * time.Second):
+		end = "HANG"
+	}
+	return got, end
+}
+
+// KO: a client that takes the answer slower than drainWait still gets all of
+// it, more than its window too: the wait is for one read, not for the answer.
+func TestKOSlowClientKeepsAnswerAfterBreak(t *testing.T) {
+	old := drainWait.Load()
+	drainWait.Store(int64(300 * time.Millisecond))
+	defer drainWait.Store(old)
+	ans := bytes.Repeat([]byte("A"), 5<<19)
+	for _, resumable := range []bool{true, false} {
+		got, end := runFail(t, resumable, syscall.EPIPE, ans, 700*time.Millisecond)
+		t.Logf("resumable=%v: %d of %d bytes, %s", resumable, got, len(ans), end)
+		if got != len(ans) || !wholeEnd(end) {
+			t.Fail()
+		}
+	}
+}
+
+// KO: a write that met a reset took it: the read beside it sees a plain end,
+// and the client must still be told the answer was cut.
+func TestKOResetTakenByWriteIsTold(t *testing.T) {
+	for _, resumable := range []bool{true, false} {
+		if got, end := runFail(t, resumable, syscall.ECONNRESET, []byte("half an answer"), 0); got != 14 || end != "CLOSE4" {
+			t.Errorf("resumable=%v: %d bytes, %s; want 14, CLOSE4", resumable, got, end)
 		}
 	}
 }

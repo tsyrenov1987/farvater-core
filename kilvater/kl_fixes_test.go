@@ -56,9 +56,9 @@ func TestBondOutOfOrderCapped(t *testing.T) {
 func TestBondMaxPerKey(t *testing.T) {
 	s := klServer()
 	s.BondMaxPerKey = 8
-	old := bondIdle
-	bondIdle = time.Hour
-	defer func() { bondIdle = old }()
+	old := bondIdle.Load()
+	bondIdle.Store(int64(time.Hour))
+	defer func() { bondIdle.Store(old) }()
 	join := func(label string, i int) byte {
 		var sid [SessionIDLen]byte
 		binary.BigEndian.PutUint64(sid[:], uint64(i))

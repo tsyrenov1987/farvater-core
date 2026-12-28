@@ -7,8 +7,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -315,6 +317,7 @@ type session struct {
 	qDead   bool
 	tail    atomic.Int64 // bytes counted in use.tailBytes, 0 when not (tailDone)
 	qBroke  bool         // the target takes nothing more: see upBroke
+	qReset  bool         // it broke with no end of the target's side before: see afterFin
 	qLast   bool         // the flow is over: what is queued goes out, then the target is let go
 	written uint64       // DATA bytes the target has taken; counts like up
 }
@@ -384,7 +387,7 @@ func (se *session) writeRemote() {
 		se.qCond.Broadcast()
 		se.qMu.Unlock()
 		if err != nil {
-			if se.upBroke() {
+			if se.upBroke(err) {
 				continue
 			}
 			se.close()
@@ -398,7 +401,7 @@ func (se *session) writeRemote() {
 // is still on its way to the client, and readRemote tells of its end: the
 // flow lives till then, and what the client still sends goes nowhere. False
 // for a flow that is over: only its upload was waited for.
-func (se *session) upBroke() bool {
+func (se *session) upBroke(err error) bool {
 	se.qMu.Lock()
 	defer se.qMu.Unlock()
 	if se.qDead || se.qLast {
@@ -407,16 +410,25 @@ func (se *session) upBroke() bool {
 	for _, p := range se.q {
 		se.written += uint64(len(p))
 	}
-	se.q, se.qLen, se.qBroke = nil, 0, true
+	se.q, se.qLen, se.qBroke, se.qReset = nil, 0, true, !afterFin(err)
 	se.qCond.Broadcast()
-	se.remote.SetReadDeadline(time.Now().Add(time.Duration(drainWait.Load()))) // a broken connection has only what came already
+	se.remote.SetReadDeadline(time.Now().Add(time.Duration(drainWait.Load()))) // for the read under way; see readRemote
 	return true
 }
 
-func (se *session) broke() bool {
+// afterFin tells, of the first failed write to a target, whether the target
+// had ended its side before it closed: its answer is then whole, and a read
+// that comes to the end has come to a clean one. Linux says so by the error
+// (tcp_reset: EPIPE for a connection in CLOSE_WAIT, ECONNRESET for any other).
+// Other systems do not, and there every such end counts as a reset.
+func afterFin(err error) bool {
+	return runtime.GOOS == "linux" && errors.Is(err, syscall.EPIPE)
+}
+
+func (se *session) broke() (broke, reset bool) {
 	se.qMu.Lock()
 	defer se.qMu.Unlock()
-	return se.qBroke
+	return se.qBroke, se.qReset
 }
 
 // enqueue puts p (nil: half-close) in the target's queue, waiting while the
@@ -502,6 +514,13 @@ func (se *session) readRemote() {
 			time.Sleep(keyBudgetWait)
 			continue
 		}
+		if broke, _ := se.broke(); broke {
+			// A broken connection has only what came already. The wait is for
+			// one read, not for the whole answer: a slow client takes that as
+			// slowly as it likes, and a read past its deadline gives nothing
+			// even of what is there.
+			se.remote.SetReadDeadline(time.Now().Add(time.Duration(drainWait.Load())))
+		}
 		n, err := se.remote.Read(p)
 		se.mu.Lock()
 		if se.closed {
@@ -519,7 +538,7 @@ func (se *session) readRemote() {
 		}
 		if err != nil {
 			se.downEOF, se.downEnd = true, endCode(err)
-			if se.broke() { // a reset is told once, and the write has had it
+			if _, reset := se.broke(); reset { // a reset is told once, and the write has had it
 				se.downEnd = CloseReset
 			}
 		}
@@ -568,18 +587,26 @@ var (
 )
 
 // close ends the session at once: the target's connection, and everything held.
-func (se *session) close() { se.end(false) }
+func (se *session) close() { se.end(false, 0) }
 
 // finish ends the session as the client's END asks: nothing is kept for a
 // return, but the client's bytes already taken still go to the target, as a
 // closed socket's would.
-func (se *session) finish() { se.end(true) }
+func (se *session) finish() { se.end(true, 0) }
 
-func (se *session) end(drain bool) {
+// finishOn is finish for a flow still on attachment gen. False if it is back
+// on another stream.
+func (se *session) finishOn(gen uint64) bool { return se.end(true, gen) }
+
+func (se *session) end(drain bool, gen uint64) bool {
 	se.mu.Lock()
+	if gen != 0 && se.gen != gen {
+		se.mu.Unlock()
+		return false
+	}
 	if se.closed {
 		se.mu.Unlock()
-		return
+		return true
 	}
 	se.closed = true
 	if se.timer != nil {
@@ -630,6 +657,7 @@ func (se *session) end(drain bool) {
 	se.use.n--
 	se.tab.forget(se.key.label, se.use)
 	se.tab.mu.Unlock()
+	return true
 }
 
 // forget drops a key's counts once nothing of the key's is left; under t.mu.
@@ -923,7 +951,9 @@ loop:
 				break loop
 			}
 			ks.addUp(ctx, len(body))
-			noteMoved(upMoved)
+			if broke, _ := se.broke(); !broke { // what goes nowhere does not put off the cut
+				noteMoved(upMoved)
+			}
 		case FrameFlowAck:
 			if off, ok := ParseAck(body); ok {
 				se.ack(off)
@@ -943,14 +973,14 @@ loop:
 	}
 
 	se.mu.Lock()
-	if cut && se.gen == gen {
-		// The client had the whole flow and its CLOSE: nothing to resume. Not
-		// so if it is back on another stream: the CLOSE went into a dead path.
-		ended = true
-	}
+	wasCut := cut
 	se.mu.Unlock()
 	if ended {
 		se.finish()
+	} else if wasCut {
+		// The client had the whole flow and its CLOSE: nothing to resume. Not
+		// so if it is back on another stream: the CLOSE went into a dead path.
+		ended = se.finishOn(gen)
 	}
 	close(stop)
 	se.mu.Lock()

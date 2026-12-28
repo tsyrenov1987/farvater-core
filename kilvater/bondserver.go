@@ -11,7 +11,7 @@ import (
 
 // bondIdle is how long a bond with no legs waits for one to rejoin before it
 // is dropped and its target closed.
-var bondIdle = 30 * time.Second
+var bondIdle = waitVar(30 * time.Second)
 
 // bondEndCuts counts the bonds cut because the client did not end its side
 // after the target had.
@@ -64,7 +64,7 @@ func (t *bondTable) bury(key string, sb *srvBond, code byte, now time.Time) {
 	if !t.drop(key, sb) {
 		return // idled out, or a test emptied the table: no leg is on its way
 	}
-	if now.Sub(t.swept) >= bondIdle {
+	if now.Sub(t.swept) >= time.Duration(bondIdle.Load()) {
 		for k, tb := range t.gone {
 			if !now.Before(tb.till) {
 				delete(t.gone, k)
@@ -73,7 +73,7 @@ func (t *bondTable) bury(key string, sb *srvBond, code byte, now time.Time) {
 		t.swept = now
 	}
 	if len(t.gone) < bondTombMax {
-		t.gone[key] = bondTomb{code: code, till: now.Add(bondIdle)}
+		t.gone[key] = bondTomb{code: code, till: now.Add(time.Duration(bondIdle.Load()))}
 	}
 }
 
@@ -198,7 +198,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 		bonds.mu.Lock()
 		sb.legs--
 		if sb.legs == 0 && bonds.m[key] == sb {
-			sb.idle = time.AfterFunc(bondIdle, func() {
+			sb.idle = time.AfterFunc(time.Duration(bondIdle.Load()), func() {
 				bonds.mu.Lock()
 				drop := sb.legs == 0 && bonds.drop(key, sb)
 				bonds.mu.Unlock()
@@ -230,7 +230,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 
 // bondTailWait is how long the target may take over the client's last bytes
 // once the client has closed the bond.
-var bondTailWait = 10 * time.Second
+var bondTailWait = waitVar(10 * time.Second)
 
 // bondDrainWait is how long the client may be silent over the answer's tail
 // once both directions have ended.
@@ -277,7 +277,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 		if b.closedErr() == errBondClosed && written.Load() < b.Received() {
 			// The client closed it after its last bytes: those taken in
 			// still go to the target, as a closed socket's would.
-			t := time.NewTimer(bondTailWait)
+			t := time.NewTimer(time.Duration(bondTailWait.Load()))
 			defer t.Stop()
 		tail:
 			for _, done := range []<-chan struct{}{upDone, downDone} {
@@ -297,7 +297,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 	upMoved := make(chan struct{}, 1) // the client has sent payload
 	// A reset is told once: the write that meets it takes it, and the read
 	// beside it then sees a plain end.
-	var upBroke atomic.Bool
+	var upReset atomic.Bool
 	// Once the target has ended its side and the client's reader has taken
 	// all of it, the client has a while to end its own, counted from its last
 	// payload; one that never does would hold the bond, its legs and their
@@ -350,7 +350,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 				ks.addDown(ctx, n)
 			}
 			if err != nil {
-				if err == io.EOF && !upBroke.Load() {
+				if err == io.EOF && !upReset.Load() {
 					b.CloseWrite()
 				} else {
 					b.CloseWriteReset()
@@ -376,7 +376,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 					// The target is gone; what it said before that is still
 					// on its way to the client, and its reader above tells
 					// the client of the end.
-					upBroke.Store(true)
+					upReset.Store(!afterFin(werr))
 					io.Copy(io.Discard, b)
 					return
 				}

@@ -271,8 +271,8 @@ func TestBondOverlapFreesWindow(t *testing.T) {
 // A target that neither reads nor closes holds an ended bond for
 // bondTailWait and no longer.
 func TestBondStuckTargetIsLetGo(t *testing.T) {
-	defer func(d time.Duration) { bondTailWait = d }(bondTailWait)
-	bondTailWait = 100 * time.Millisecond
+	defer bondTailWait.Store(bondTailWait.Load())
+	bondTailWait.Store(int64(100 * time.Millisecond))
 	s := klServer()
 	remote, peer := newHalfPipe()
 	defer peer.Close()
