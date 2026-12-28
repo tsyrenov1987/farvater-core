@@ -409,7 +409,7 @@ func (se *session) upBroke() bool {
 	}
 	se.q, se.qLen, se.qBroke = nil, 0, true
 	se.qCond.Broadcast()
-	se.remote.SetReadDeadline(time.Now().Add(drainWait)) // a broken connection has only what came already
+	se.remote.SetReadDeadline(time.Now().Add(time.Duration(drainWait.Load()))) // a broken connection has only what came already
 	return true
 }
 
@@ -558,7 +558,7 @@ func (se *session) targetEnded(err error) {
 
 // drainWait is how long a flow the client has ended may take to give the
 // target the bytes the client sent before that.
-var drainWait = 30 * time.Second
+var drainWait = waitVar(30 * time.Second)
 
 // What one key's ended flows may hold while they do; past it a flow is closed
 // with its tail, so a key cannot get round its stream limit by ending flows.
@@ -616,7 +616,7 @@ func (se *session) end(drain bool) {
 		se.mu.Lock()
 		eof := se.downEOF
 		se.mu.Unlock()
-		time.AfterFunc(drainWait, se.drop)
+		time.AfterFunc(time.Duration(drainWait.Load()), se.drop)
 		if eof { // readRemote has left: nobody else sees the end of it
 			go se.dropWhenDrained()
 		}

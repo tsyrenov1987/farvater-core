@@ -234,7 +234,7 @@ var bondTailWait = 10 * time.Second
 
 // bondDrainWait is how long the client may be silent over the answer's tail
 // once both directions have ended.
-var bondDrainWait = 10 * time.Second
+var bondDrainWait = waitVar(10 * time.Second)
 
 // bondTarget dials the bond's target and pumps it to and from the bond until
 // both directions end, then drops the bond.
@@ -398,7 +398,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 		}
 	}()
 	wg.Wait()
-	if !b.Drain(bondDrainWait) {
+	if !b.Drain(time.Duration(bondDrainWait.Load())) {
 		b.Abort(CloseReset, errBondClosed) // the tail did not get through
 	}
 	b.Close()

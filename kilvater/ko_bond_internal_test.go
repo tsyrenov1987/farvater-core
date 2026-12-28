@@ -12,12 +12,14 @@ import (
 // KO: a target that breaks off after the client has ended its own side and
 // has had all that came so far: the reset must reach the client, not a clean end.
 func TestKOBondResetAfterClientFin(t *testing.T) {
+	bondsGone(t)
 	const runs = 60
 	clean := 0
 	for i := 0; i < runs; i++ {
 		addr, conn := resumeTarget(t)
 		srv := &Server{AllowPrivate: true}
-		sid := [SessionIDLen]byte{9, byte(i)}
+		var sid [SessionIDLen]byte
+		rand.Read(sid[:]) // a bond that is over is remembered by its id
 		join, err := AppendJoin(nil, sid, JoinCreate, NetTCP, addr)
 		if err != nil {
 			t.Fatal(err)
@@ -60,8 +62,8 @@ func TestKOBondResetAfterClientFin(t *testing.T) {
 // KO: the client never confirms the answer's tail. The server must end the
 // bond with a reset: a clean CLOSE would pass a cut answer for a whole one.
 func TestKOBondUnconfirmedTailIsNoCleanEnd(t *testing.T) {
-	defer func(d time.Duration) { bondDrainWait = d }(bondDrainWait)
-	bondDrainWait = 300 * time.Millisecond
+	bondsGone(t)
+	defer bondDrainWait.Store(bondDrainWait.Swap(int64(300 * time.Millisecond)))
 	addr, conn := resumeTarget(t)
 	srv := &Server{AllowPrivate: true}
 	var sid [SessionIDLen]byte
@@ -102,4 +104,20 @@ func TestKOBondUnconfirmedTailIsNoCleanEnd(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no CLOSE")
 	}
+}
+
+// bondsGone waits, when the test is over, for its bonds to be buried: another
+// test may change what the burying reads.
+func bondsGone(t *testing.T) {
+	t.Cleanup(func() {
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			bonds.mu.Lock()
+			n := len(bonds.m)
+			bonds.mu.Unlock()
+			if n == 0 {
+				return
+			}
+		}
+		t.Error("a bond is left over")
+	})
 }

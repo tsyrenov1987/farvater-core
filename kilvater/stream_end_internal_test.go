@@ -312,8 +312,9 @@ func TestBondStuckTargetIsLetGo(t *testing.T) {
 // A key cannot hold more ended flows than its share: past it a flow is closed
 // at once, and the count goes back to nothing.
 func TestResumeTailsPerKey(t *testing.T) {
-	defer func(n int64, d time.Duration) { drainKeyMax, drainWait = n, d }(drainKeyMax, drainWait)
-	drainKeyMax, drainWait = 2, 200*time.Millisecond
+	defer func(n, d int64) { drainKeyMax = n; drainWait.Store(d) }(drainKeyMax, drainWait.Load())
+	drainKeyMax = 2
+	drainWait.Store(int64(200 * time.Millisecond))
 	var tab sessions
 	for i := 0; i < 3; i++ {
 		remote, peer := newHalfPipe()

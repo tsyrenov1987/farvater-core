@@ -586,7 +586,14 @@ func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Wri
 // long as the connection lives, and such streams fill the key's stream limit
 // until the node refuses the key (05.12.2026: 512 of them on ams1).
 // It is atomic because the tests shorten it while flows of an earlier test end.
-var closeEndWait = func() *atomic.Int64 { v := new(atomic.Int64); v.Store(int64(30 * time.Second)); return v }()
+var closeEndWait = waitVar(30 * time.Second)
+
+// waitVar is a wait a test may shorten while flows of another still run.
+func waitVar(d time.Duration) *atomic.Int64 {
+	v := new(atomic.Int64)
+	v.Store(int64(d))
+	return v
+}
 
 // noteMoved tells a waiting cutUpAfter that the client has sent payload.
 func noteMoved(moved chan<- struct{}) {
