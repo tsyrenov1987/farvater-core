@@ -18,6 +18,7 @@ type h2Body struct {
 	mu    sync.Mutex
 	cond  sync.Cond
 	buf   []byte
+	segs  []h2Seg // how buf is to be cut, from its start
 	piece int
 	werr  error // set by the writer's Close: what Read returns once buf is empty
 	rerr  error // set by the reader's Close: what Write returns
@@ -35,6 +36,47 @@ const (
 	// are what an upload's sizes are made of anyway.
 	h2BodyMinTail = 4096
 )
+
+// h2Seg is a stretch of buf: cut is one piece of a WriteCut, which Read hands
+// out alone; the rest is cut by piece.
+type h2Seg struct {
+	n   int
+	cut bool
+}
+
+// note adds n bytes just put in buf to segs; the caller holds mu.
+func (b *h2Body) note(n int, cut bool) {
+	if l := len(b.segs); !cut && l > 0 && !b.segs[l-1].cut {
+		b.segs[l-1].n += n
+		return
+	}
+	b.segs = append(b.segs, h2Seg{n, cut})
+}
+
+// CutsWrites tells a kilvater.Shaper that WriteCut is here (kilvater.Cutter).
+func (b *h2Body) CutsWrites() bool { return true }
+
+// WriteCut writes p to go out as DATA frames of the lengths next draws. It
+// does not wait for room: only the few small writes a stream opens with come
+// this way.
+func (b *h2Body) WriteCut(p []byte, next func() int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rerr != nil {
+		return b.rerr
+	}
+	if b.werr != nil {
+		return io.ErrClosedPipe
+	}
+	b.buf = append(b.buf, p...)
+	for n := len(p); n > 0; {
+		k := min(n, max(1, next()))
+		b.note(k, true)
+		n -= k
+	}
+	b.cond.Broadcast()
+	return nil
+}
 
 func newH2Body(piece int) *h2Body {
 	b := &h2Body{piece: piece}
@@ -62,6 +104,7 @@ func (b *h2Body) Write(p []byte) (int, error) {
 			k = len(p)
 		}
 		b.buf = append(b.buf, p[:k]...)
+		b.note(k, false)
 		p, n = p[k:], n+k
 		b.cond.Broadcast()
 	}
@@ -101,11 +144,15 @@ func (r h2BodyReader) Read(p []byte) (int, error) {
 	if len(b.buf) == 0 {
 		return 0, b.werr
 	}
-	k := min(len(p), b.piece)
-	if rest := len(b.buf) - k; rest > 0 && rest < min(h2BodyMinTail, b.piece/4) {
-		k = (len(b.buf) + 1) / 2
+	run := b.segs[0].n
+	k := min(len(p), b.piece, run)
+	if rest := run - k; !b.segs[0].cut && rest > 0 && rest < min(h2BodyMinTail, b.piece/4) {
+		k = (run + 1) / 2
 	}
 	n := copy(p[:k], b.buf)
+	if b.segs[0].n -= n; b.segs[0].n == 0 {
+		b.segs = b.segs[1:]
+	}
 	b.buf = b.buf[:copy(b.buf, b.buf[n:])]
 	b.cond.Broadcast()
 	if len(b.buf) == 0 && b.werr == io.EOF {
@@ -129,6 +176,7 @@ func (b *h2Body) WriteClose(p []byte) error {
 		return io.ErrClosedPipe
 	}
 	b.buf = append(b.buf, p...)
+	b.note(len(p), false)
 	b.werr = io.EOF
 	b.cond.Broadcast()
 	return nil

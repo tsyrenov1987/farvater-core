@@ -233,6 +233,33 @@ func bondRecord(mode PadMode, early *int, typ byte, body []byte) []byte {
 	return b
 }
 
+// record is what the leg writes for one frame and, when fin is not nil, for the
+// FIN that leaves with it, and through what: nil is a Write of its own stream.
+// It is bondRecord's, but for the small SEQs the leg opens with in PadSite,
+// which go out as pageForm says, the FIN counted in.
+func (l *bondLeg) record(typ byte, body, fin []byte) (rec []byte, write func([]byte) error) {
+	if typ == FrameSeq && l.early > 0 && len(body)-8 <= earlyMax {
+		size := 4 + len(body)
+		if fin != nil {
+			size += 4 + len(fin)
+		}
+		if pad, write := pageForm(l.pad, l.rw, size); write != nil {
+			l.early--
+			b := AppendFrame(make([]byte, 0, size+4+pad), typ, body)
+			b = AppendFrame(b, FramePad, make([]byte, pad))
+			if fin != nil {
+				b = AppendFrame(b, FrameFin, fin)
+			}
+			return b, write
+		}
+	}
+	rec = bondRecord(l.pad, &l.early, typ, body)
+	if fin != nil {
+		rec = appendFin(rec, bondRecord(l.pad, &l.early, FrameFin, fin))
+	}
+	return rec, nil
+}
+
 // finFrameLen is a FIN frame: its header and the offset. A FIN after which
 // the source broke off (CloseWriteReset) has one byte more, the CLOSE code; an
 // end that does not know of it reads the offset alone and sees a plain FIN.
@@ -1372,7 +1399,8 @@ func (b *Bond) writer(l *bondLeg) {
 		b.mu.Lock()
 		var typ byte
 		var body []byte
-		fin, padAfter := false, 0
+		var joined []byte // the FIN that leaves with a SEQ
+		padAfter := 0
 		for {
 			if l.dead {
 				b.mu.Unlock()
@@ -1418,8 +1446,8 @@ func (b *Bond) writer(l *bondLeg) {
 					// so does one whose last chunk leaves no room for the
 					// FIN: past bondRecMax a sealed leg would cut a few
 					// bytes off into a record of their own (KV-R5).
-					l.finSent, fin = true, true
-					finBody = b.finBodyLocked()
+					l.finSent = true
+					joined = b.finBodyLocked()
 				} else if len(b.pending) > 0 && l.early == 0 && padInline(l.pad) {
 					padAfter = inlinePadSize(l.pad)
 				}
@@ -1444,11 +1472,13 @@ func (b *Bond) writer(l *bondLeg) {
 		}
 		l.writing = b.now()
 		b.mu.Unlock()
-		rec := bondRecord(l.pad, &l.early, typ, body)
-		if fin {
-			rec = appendFin(rec, bondRecord(l.pad, &l.early, FrameFin, finBody))
+		rec, write := l.record(typ, body, joined)
+		var err error
+		if write != nil {
+			err = write(rec)
+		} else {
+			_, err = l.rw.Write(rec)
 		}
-		_, err := l.rw.Write(rec)
 		if err == nil && padAfter > 0 {
 			// between two SEQs of a run, a PAD now and then, a record of
 			// its own, as a Shaper in the leg's mode sends between DATA

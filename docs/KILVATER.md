@@ -165,7 +165,9 @@ whatever the mode, with 16k a third of the full records come out 9 bytes short. 
 
 Unless the mode is `off`, the first eight writes of a stream are padded harder, each as one record: a write
 shorter than 900 bytes is filled up to 900–1400, a longer one (up to 4096) gets 0–255 more. Those records are
-where a TLS handshake carried inside the tunnel shows its sizes.
+where a TLS handshake carried inside the tunnel shows its sizes. In `site`, a client over HTTP/2 draws them from
+the lengths a browser's records have at the start of a connection instead: a write that makes up to 1400 bytes of
+frames is filled up to one of them, a longer one leaves as a run of them. A server needs nothing for it.
 
 **UDP.** An OPEN with network byte `2` starts a UDP association instead of a TCP
 one: the stream then carries DGRAM frames, one frame per datagram in each

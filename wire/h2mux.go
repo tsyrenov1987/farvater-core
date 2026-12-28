@@ -786,6 +786,20 @@ func (s *h2MuxStream) GathersWrites() bool {
 	return ok
 }
 
+// CutsWrites and WriteCut pass on the request body's (kilvater.Cutter).
+func (s *h2MuxStream) CutsWrites() bool { return s.GathersWrites() }
+
+func (s *h2MuxStream) WriteCut(p []byte, next func() int) error {
+	err := s.up.(*h2Body).WriteCut(p, next)
+	if err != nil {
+		<-s.ready
+		if s.downErr != nil {
+			return s.downErr
+		}
+	}
+	return err
+}
+
 func (s *h2MuxStream) WriteClose(p []byte) error {
 	if s.up == nil {
 		return io.ErrClosedPipe

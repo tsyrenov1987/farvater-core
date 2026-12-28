@@ -3,6 +3,7 @@ package kilvater
 import (
 	"io"
 	"math/rand/v2"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -243,16 +244,116 @@ func earlyPadSize(n int) int {
 	return rand.IntN(256)
 }
 
+// Cutter is a writer that sends a write as records of the lengths next draws,
+// one after another. A client's HTTP/2 request body is one.
+type Cutter interface {
+	CutsWrites() bool
+	WriteCut(p []byte, next func() int) error
+}
+
+// pageForm says how size bytes of frames that open a stream go out over w in
+// PadSite: with a PAD of pad bytes, and through write. write is nil where the
+// form does not apply, in the other modes and over a writer that does not cut
+// (a server's answer, HTTP/1.1): there an early write is one record of
+// earlyPadSize.
+//
+// In PadSite the client's side is a page's requests, so its first records are
+// drawn from the lengths of a page's: a write up to pageWhole is brought up to
+// one of them, a longer one goes out as a run of them, the last filled up too.
+// It needs nothing of the other side, which reads a stream of frames and skips
+// the PAD.
+func pageForm(mode PadMode, w io.Writer, size int) (pad int, write func([]byte) error) {
+	c, ok := w.(Cutter)
+	if mode != PadSite || !ok || !c.CutsWrites() {
+		return 0, nil
+	}
+	var cuts []int
+	total := size + 4 // the PAD's header
+	if size <= pageWhole {
+		// One piece, so that what is written next does not join it.
+		fit := pageRecords[sort.Search(len(pageRecords), func(i int) bool { return int(pageRecords[i]) >= total+recordOver }):]
+		cuts = append(cuts, int(fit[rand.IntN(len(fit))])-recordOver)
+		pad = cuts[0] - total
+	} else {
+		// A run that ends far past the write is drawn again: a long record is
+		// likelier than a short one to be what reaches the end, and there
+		// would be more of them than a page has.
+		for range 64 {
+			cuts, pad = cuts[:0], -total
+			for pad < 0 {
+				n := pagePiece()
+				cuts = append(cuts, n)
+				pad += n
+			}
+			if pad < 256 {
+				break
+			}
+		}
+	}
+	return pad, func(b []byte) error {
+		return c.WriteCut(b, func() int {
+			if len(cuts) == 0 { // b is longer than size and pad
+				return pagePiece()
+			}
+			n := cuts[0]
+			cuts = cuts[1:]
+			return n
+		})
+	}
+}
+
+// pagePiece draws how many bytes of the frame stream go into one record.
+func pagePiece() int { return int(pageRecords[rand.IntN(len(pageRecords))]) - recordOver }
+
+// pageWhole leaves enough of pageRecords above it to draw from.
+const (
+	pageWhole  = 1400
+	recordOver = 5 + 17 + 9 // TLS and HTTP/2 around a record's payload
+)
+
+// pageRecords are the lengths of the records a browser sends at the start of a
+// connection, 256 even steps through the sorted list (it stays sorted): 7098 records of 940
+// connections, 89 public sites opened in Chrome 154.
+var pageRecords = [256]uint16{
+	40, 42, 42, 42, 43, 46, 61, 63, 65, 66, 67, 68, 69, 70, 71, 72,
+	73, 74, 75, 76, 76, 76, 77, 77, 78, 79, 79, 80, 80, 80, 81, 81,
+	82, 82, 83, 83, 84, 84, 85, 85, 86, 86, 87, 87, 88, 89, 89, 90,
+	90, 91, 91, 91, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
+	92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
+	93, 93, 94, 94, 95, 95, 96, 97, 97, 98, 98, 98, 99, 100, 100, 102,
+	102, 103, 104, 105, 105, 105, 106, 106, 108, 110, 111, 113, 114, 115, 116, 117,
+	118, 120, 121, 124, 125, 127, 129, 130, 133, 135, 136, 137, 140, 141, 143, 145,
+	148, 150, 152, 157, 160, 164, 168, 173, 177, 180, 184, 190, 196, 201, 208, 214,
+	220, 226, 231, 235, 243, 245, 255, 258, 264, 268, 274, 283, 288, 306, 321, 336,
+	352, 362, 369, 386, 396, 414, 426, 432, 437, 443, 446, 452, 456, 460, 464, 469,
+	475, 484, 492, 499, 504, 508, 511, 515, 519, 523, 531, 540, 549, 556, 565, 582,
+	591, 604, 614, 627, 634, 649, 662, 681, 699, 713, 721, 733, 740, 744, 747, 754,
+	777, 793, 805, 823, 840, 854, 870, 881, 898, 925, 948, 964, 986, 1005, 1029, 1045,
+	1065, 1102, 1126, 1145, 1166, 1180, 1192, 1209, 1229, 1247, 1278, 1297, 1307, 1317, 1350, 1378,
+	1423, 1480, 1525, 1551, 1572, 1620, 1670, 1716, 1731, 1738, 1781, 1794, 1915, 2127, 2351, 2600,
+}
+
 // writeEarlyLocked writes head (frames already encoded, may be nil), p as one
-// DATA frame (if any) and an early PAD in a single Write.
+// DATA frame (if any) and an early PAD in a single Write, or in PadSite as
+// pageForm says.
 func (s *Shaper) writeEarlyLocked(head, p []byte) error {
-	pad := earlyPadSize(len(head) + len(p))
+	size := len(head) + len(p)
+	if len(p) > 0 {
+		size += 4
+	}
+	pad, write := pageForm(s.mode, s.w, size)
+	if write == nil {
+		pad = earlyPadSize(len(head) + len(p))
+	}
 	b := make([]byte, 0, len(head)+len(p)+pad+8)
 	b = append(b, head...)
 	if len(p) > 0 {
 		b = AppendFrame(b, FrameData, p)
 	}
 	b = AppendFrame(b, FramePad, make([]byte, pad))
+	if write != nil {
+		return write(b)
+	}
 	_, err := s.w.Write(b)
 	return err
 }

@@ -312,6 +312,22 @@ func (l countedLeg) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// CutsWrites and WriteCut pass on the stream's (kilvater.Cutter).
+func (l countedLeg) CutsWrites() bool { return cutsWrites(l.Conn) }
+
+func (l countedLeg) WriteCut(p []byte, next func() int) error {
+	err := l.Conn.(kilvater.Cutter).WriteCut(p, next)
+	if err == nil {
+		l.c.up.Add(int64(len(p)))
+	}
+	return err
+}
+
+func cutsWrites(c net.Conn) bool {
+	k, ok := c.(kilvater.Cutter)
+	return ok && k.CutsWrites()
+}
+
 // bondTune is how a bond's legs are kept up (see bondLegRetry).
 type bondTune struct {
 	retry, retryMax       time.Duration
@@ -1159,6 +1175,13 @@ func (l *askedLeg) Read(p []byte) (int, error) {
 		l.heard()
 	}
 	return n, err
+}
+
+// CutsWrites and WriteCut pass on the stream's (kilvater.Cutter).
+func (l *askedLeg) CutsWrites() bool { return cutsWrites(l.Conn) }
+
+func (l *askedLeg) WriteCut(p []byte, next func() int) error {
+	return l.Conn.(kilvater.Cutter).WriteCut(p, next)
 }
 
 // bondHold tells when a flow has no leg left to wait for: every leg is spent
