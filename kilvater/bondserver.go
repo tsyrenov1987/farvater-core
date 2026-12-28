@@ -232,6 +232,10 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 // once the client has closed the bond.
 var bondTailWait = 10 * time.Second
 
+// bondDrainWait is how long the client may be silent over the answer's tail
+// once both directions have ended.
+var bondDrainWait = 10 * time.Second
+
 // bondTarget dials the bond's target and pumps it to and from the bond until
 // both directions end, then drops the bond.
 func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
@@ -394,7 +398,7 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 		}
 	}()
 	wg.Wait()
-	if !b.Drain(10 * time.Second) {
+	if !b.Drain(bondDrainWait) {
 		b.Abort(CloseReset, errBondClosed) // the tail did not get through
 	}
 	b.Close()

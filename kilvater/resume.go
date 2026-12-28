@@ -314,6 +314,7 @@ type session struct {
 	qMax    int
 	qDead   bool
 	tail    atomic.Int64 // bytes counted in use.tailBytes, 0 when not (tailDone)
+	qBroke  bool         // the target takes nothing more: see upBroke
 	qLast   bool         // the flow is over: what is queued goes out, then the target is let go
 	written uint64       // DATA bytes the target has taken; counts like up
 }
@@ -383,11 +384,39 @@ func (se *session) writeRemote() {
 		se.qCond.Broadcast()
 		se.qMu.Unlock()
 		if err != nil {
+			if se.upBroke() {
+				continue
+			}
 			se.close()
 			se.drop() // a flow already over was only waiting for this
 			return
 		}
 	}
+}
+
+// upBroke notes that the target takes nothing more. What it said before that
+// is still on its way to the client, and readRemote tells of its end: the
+// flow lives till then, and what the client still sends goes nowhere. False
+// for a flow that is over: only its upload was waited for.
+func (se *session) upBroke() bool {
+	se.qMu.Lock()
+	defer se.qMu.Unlock()
+	if se.qDead || se.qLast {
+		return false
+	}
+	for _, p := range se.q {
+		se.written += uint64(len(p))
+	}
+	se.q, se.qLen, se.qBroke = nil, 0, true
+	se.qCond.Broadcast()
+	se.remote.SetReadDeadline(time.Now().Add(drainWait)) // a broken connection has only what came already
+	return true
+}
+
+func (se *session) broke() bool {
+	se.qMu.Lock()
+	defer se.qMu.Unlock()
+	return se.qBroke
 }
 
 // enqueue puts p (nil: half-close) in the target's queue, waiting while the
@@ -400,6 +429,11 @@ func (se *session) enqueue(p []byte) error {
 	}
 	if se.qDead || se.qLast {
 		return errSessionGone
+	}
+	if se.qBroke {
+		se.written += uint64(len(p))
+		se.qCond.Broadcast()
+		return nil
 	}
 	se.q = append(se.q, p)
 	se.qLen += len(p)
@@ -485,6 +519,9 @@ func (se *session) readRemote() {
 		}
 		if err != nil {
 			se.downEOF, se.downEnd = true, endCode(err)
+			if se.broke() { // a reset is told once, and the write has had it
+				se.downEnd = CloseReset
+			}
 		}
 		se.cond.Broadcast()
 		se.mu.Unlock()
@@ -782,6 +819,7 @@ func (s *Server) serve(ctx context.Context, se *session, gen, sent uint64, upDon
 			for {
 				if se.closed || se.gen != gen {
 					se.mu.Unlock()
+					closeBody(up) // nothing more will come this way: the stream ends, and the client hears of it
 					return
 				}
 				select {
@@ -905,8 +943,10 @@ loop:
 	}
 
 	se.mu.Lock()
-	if cut {
-		ended = true // the client had the whole flow and its CLOSE: nothing to resume
+	if cut && se.gen == gen {
+		// The client had the whole flow and its CLOSE: nothing to resume. Not
+		// so if it is back on another stream: the CLOSE went into a dead path.
+		ended = true
 	}
 	se.mu.Unlock()
 	if ended {

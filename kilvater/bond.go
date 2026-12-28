@@ -1379,10 +1379,15 @@ func (b *Bond) writer(l *bondLeg) {
 				return
 			}
 			if b.closed {
-				code := b.closeCode
+				rec := CloseFrames(b.closeCode)
+				if b.finSet && !l.finSent && b.closeCode == CloseOK {
+					// The end was told on no record of this leg yet: a CLOSE
+					// alone would pass a source that broke off for one that ended.
+					rec = append(AppendFrame(nil, FrameFin, b.finBodyLocked()), rec...)
+				}
 				l.endLocked("done")
 				b.mu.Unlock()
-				l.rw.Write(CloseFrames(code))
+				l.rw.Write(rec)
 				return
 			}
 			if l.ackDue {
