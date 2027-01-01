@@ -249,6 +249,13 @@ ends TLS. The key is `HKDF-SHA256(key, sid, "kilvater split seal " + direction)`
   `CLOSE(2)`; a target that did not answer gets `CLOSE(1)`. A client that sees either before any data knows
   the path itself is fine. Non-public means loopback, RFC 1918, RFC 6598 shared space, link-local (including cloud
   metadata at 169.254.169.254), unique-local, multicast and unspecified.
+- An OPEN or JOIN to an IP address on port 443 that refuses, or does not answer within 0.5 s, is also dialed by
+  name: the server reads the client's first frames ahead, takes the server name from the TLS ClientHello in them
+  and dials it, the address still being tried; whichever answers first is the target and gets the client's bytes
+  from the first one on. This is for an address the client did not get from the tunnel (a hosts file, a browser's
+  own DNS) and that is long dead. The name is not logged or kept. A hello with its name encrypted (ECH) gives the outer one. An address that answers in that half second is
+  never replaced; it is dialed twice in it, at once and after 0.3 s, so that one lost SYN does not replace it. Once the address has failed the name has one second more,
+  and without a name the client is told of the address's failure as before. All of it fits in the 10 s.
 - The check runs on the address actually dialed, after DNS resolution. A hostname that resolves to
   `127.0.0.1` is refused too.
 - The node's own addresses and those listed in `-deny-dst` (its sister nodes) are refused on every port but

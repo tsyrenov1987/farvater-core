@@ -61,6 +61,7 @@ type Metrics struct {
 	dialFails     atomic.Int64
 	dialWhy       [len(dialFailNames)]atomic.Int64
 	dialForbidden atomic.Int64
+	dialByName    atomic.Int64
 	upBytes       atomic.Int64
 	downBytes     atomic.Int64
 	whiteHosts    atomic.Int64
@@ -353,6 +354,13 @@ func (m *Metrics) dialFailed(err error) {
 	}
 }
 
+// dialedByName counts a target given as an address and reached by name.
+func (m *Metrics) dialedByName() {
+	if m != nil {
+		m.dialByName.Add(1)
+	}
+}
+
 // ConnOpened and ConnClosed count a connection from the listener's side, for
 // a server whose connections net/http stops reporting once they are hijacked
 // (the h2c path): there ConnState sees StateNew and never StateClosed, and the
@@ -436,6 +444,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		{"kilvater_limit_rejects_total", "counter", "streams refused by a per-key limit", m.limitRejects.Load()},
 		{"kilvater_dial_fails_total", "counter", "targets the server could not reach", m.dialFails.Load()},
 		{"kilvater_dial_forbidden_total", "counter", "targets the server refused to dial (private, denied address or port)", m.dialForbidden.Load()},
+		{"kilvater_dial_by_name_total", "counter", "targets given as an address and reached by the name in the client's TLS hello first: the address refused, was silent or was late", m.dialByName.Load()},
 		{"kilvater_up_bytes_total", "counter", "payload bytes from clients to targets", m.upBytes.Load()},
 		{"kilvater_down_bytes_total", "counter", "payload bytes from targets to clients", m.downBytes.Load()},
 		{"kilvater_white_hosts", "gauge", "metered CDN entrances loaded; 0 means kilvater_key_white_* counts nothing", m.whiteHosts.Load()},

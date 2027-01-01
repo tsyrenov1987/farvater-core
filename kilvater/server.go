@@ -201,7 +201,7 @@ func (s *Server) SetDenyExtra(list []netip.Prefix) {
 // dialer checks the address actually dialed, after name resolution, so a
 // hostname that resolves to a private or denied address is refused too.
 func (s *Server) dialer() *net.Dialer {
-	d := &net.Dialer{Timeout: 10 * time.Second}
+	d := &net.Dialer{Timeout: dialTimeout}
 	d.Control = func(_, address string, _ syscall.RawConn) error {
 		ap, err := netip.ParseAddrPort(address)
 		if err != nil || !s.allowed(ap) {
@@ -414,14 +414,12 @@ func (s *Server) open(ctx context.Context, label string, body []byte, up io.Read
 // tcpSession is tcp for a client that asked for a resumable flow: the
 // connection to the target belongs to a session, not to this stream.
 func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io.Reader, down io.Writer, ks *keyStat) {
-	dial := s.dialer().DialContext
-	if s.Dial != nil {
-		dial = s.Dial
-	}
 	// Said before the dial, so the client knows at once that the server keeps
 	// count and need not guess while the target is slow to answer.
 	writeAckPad(down, 0)
-	remote, err := dial(ctx, "tcp", addr)
+	var start flowStart
+	head := start.leg(up)
+	remote, err := s.dialTCP(ctx, addr, &start)
 	if err != nil {
 		s.log("dial %s: %v", addr, err)
 		s.Metrics.dialFailed(err)
@@ -437,7 +435,7 @@ func (s *Server) tcpSession(ctx context.Context, addr string, key sessKey, up io
 		se.close()
 		return
 	}
-	s.serve(ctx, se, gen, 0, upDone, up, down, ks)
+	s.serve(ctx, se, gen, 0, upDone, head, down, ks)
 }
 
 // resume continues a session on a new stream. A session only ever answers the
@@ -469,12 +467,10 @@ func (s *Server) resume(ctx context.Context, body []byte, label string, up io.Re
 	s.serve(ctx, se, gen, from, upDone, up, down, ks)
 }
 
-func (s *Server) tcp(ctx context.Context, addr string, up io.Reader, down io.Writer, ks *keyStat) {
-	dial := s.dialer().DialContext
-	if s.Dial != nil {
-		dial = s.Dial
-	}
-	remote, err := dial(ctx, "tcp", addr)
+func (s *Server) tcp(ctx context.Context, addr string, client io.Reader, down io.Writer, ks *keyStat) {
+	var start flowStart
+	up := start.leg(client)
+	remote, err := s.dialTCP(ctx, addr, &start)
 	if err != nil {
 		s.log("dial %s: %v", addr, err)
 		s.Metrics.dialFailed(err)

@@ -291,7 +291,8 @@ Per key (`key="<id>"` or `key="v1"`): `kilvater_key_up_bytes_total`, `kilvater_k
 actually connect (a rejected tag makes no series). Health, unlabelled: `kilvater_connections_total` /
 `_open`, `kilvater_handshake_failures_total`, `kilvater_streams_total` / `_open`, `kilvater_auth_failures_total`
 (a request whose tag cookie did not verify), `kilvater_replay_hits_total`, `kilvater_open_timeouts_total`,
-`kilvater_limit_rejects_total`, `kilvater_up_bytes_total` / `_down_bytes_total`. Resumable flows: `kilvater_resumed_total`,
+`kilvater_limit_rejects_total`, `kilvater_up_bytes_total` / `_down_bytes_total`. `kilvater_dial_by_name_total` counts
+the targets given as an address and reached first by the name in the client's TLS hello (the address refused, was silent or was late). Resumable flows: `kilvater_resumed_total`,
 `kilvater_resume_gone_total`, `kilvater_resume_lost_total`, `kilvater_resume_kept`, `kilvater_resume_held_bytes`. Counters are over the
 process's life and reset on restart.
 

@@ -28,6 +28,7 @@ type srvBond struct {
 	legs  int
 	white bool // a metered entrance has carried a leg of it (carriedWhite)
 	idle  *time.Timer
+	start flowStart // until ready: what its legs bring, not read by them before
 }
 
 type bondTable struct {
@@ -210,6 +211,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 		bonds.mu.Unlock()
 	}()
 
+	leg := sb.start.leg(up)
 	if creator {
 		go s.bondTarget(key, sb, addr, ks)
 	}
@@ -225,7 +227,7 @@ func (s *Server) join(label, route string, body []byte, up io.ReadCloser, down i
 		return
 	}
 	s.Metrics.bondLegStart(route)
-	sb.b.RunLegSpare(&legRW{Reader: up, Writer: down, body: up}, true, route, flags&JoinSpare != 0)
+	sb.b.RunLegSpare(&legRW{Reader: leg, Writer: down, body: leg}, true, route, flags&JoinSpare != 0)
 }
 
 // bondTailWait is how long the target may take over the client's last bytes
@@ -245,12 +247,8 @@ func (s *Server) bondTarget(key string, sb *srvBond, addr string, ks *keyStat) {
 		bonds.bury(key, sb, code, time.Now())
 		bonds.mu.Unlock()
 	}()
-	dial := s.dialer().DialContext
-	if s.Dial != nil {
-		dial = s.Dial
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	remote, err := dial(ctx, "tcp", addr)
+	remote, err := s.dialTCP(ctx, addr, &sb.start)
 	cancel()
 	if err != nil {
 		s.log("bond dial %s: %v", addr, err)

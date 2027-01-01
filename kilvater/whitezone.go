@@ -257,6 +257,9 @@ func (r *seenReader) note() {
 // noteGot takes the client's word that it has got n bytes on the stream whose
 // upload up is. Called by the stream's reader, only when n has grown.
 func noteGot(up io.Reader, n uint64) {
+	if h, ok := up.(*headReader); ok {
+		up = h.r
+	}
 	if r, ok := up.(*seenReader); ok && r.p.Addr.IsValid() && n >= whiteSeenDown {
 		r.note()
 	}

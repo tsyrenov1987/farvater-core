@@ -4,11 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
-	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tsyrenov1987/farvater-core/kilvater"
 	"github.com/tsyrenov1987/farvater-core/wire"
 )
 
@@ -206,15 +204,7 @@ func firstName(b []byte) (name string, whole bool) {
 		return "", false
 	}
 	if b[0] == 0x16 { // a TLS handshake record
-		err := tls.Server(helloConn{r: bytes.NewReader(b)}, &tls.Config{
-			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-				name, whole = h.ServerName, true
-				return nil, net.ErrClosed // read, not answered
-			},
-		}).Handshake()
-		// Cut short, more of it may come; anything else wrong with it stays wrong.
-		cut := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-		return name, whole || !cut
+		return kilvater.HelloName(b)
 	}
 	if !httpStart(b) {
 		return "", true // no protocol that names a site
@@ -248,16 +238,6 @@ func httpStart(b []byte) bool {
 	}
 	return false
 }
-
-// helloConn gives a TLS server the bytes already read and drops its answer.
-type helloConn struct {
-	net.Conn // nil: the handshake asks for nothing more
-	r        io.Reader
-}
-
-func (h helloConn) Read(p []byte) (int, error)  { return h.r.Read(p) }
-func (h helloConn) Write(p []byte) (int, error) { return len(p), nil }
-func (h helloConn) Close() error                { return nil }
 
 // pushNames are the phones' push channels, sent direct on RuDirect's terms:
 // Google's FCM connections (mtalk, port 5228) and Apple's APNs (*.push.apple.com,
